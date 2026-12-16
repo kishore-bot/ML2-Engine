@@ -170,6 +170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Result<Vec<_>, _>>()
         })?;
         eprintln!("prompt_ids={:?}", session.prompt_ids(input, limit)?);
+        eprintln!("stop_ids={:?}", session.stop_ids());
+        eprintln!("bos={}", session.bos_id().map_or(-1, |id| id as i64));
         session.replay(
             input,
             limit,

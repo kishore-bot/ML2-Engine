@@ -341,7 +341,7 @@ impl Model {
     }
     fn attend(
         &mut self,
-        layer: Attention,
+        (layer_index, layer): (usize, Attention),
         z: &[Vec<f32>],
         cache: &mut kv::PagedKv,
         scratch: &mut Workspace,
@@ -371,6 +371,12 @@ impl Model {
                 z,
                 [queries, keys, values],
             )?;
+        }
+        if self.audit && layer_index == 0 {
+            let last = z.len() - 1;
+            audit::row(0, "query", &queries[last])?;
+            audit::row(0, "key", &keys[last])?;
+            audit::row(0, "value", &values[last])?;
         }
         if let Some(t) = qkv_start {
             let m = &mut self.reader.timer.phases.math;
@@ -623,6 +629,9 @@ impl Model {
                     let start = self.reader.timer.start();
                     let projected = &mut scratch.projection;
                     self.linear(input, z, projected)?;
+                    if self.audit {
+                        audit::row(i, "conv_input", &projected[ids.len() - 1])?;
+                    }
                     let kernel = self.tensor(kernel)?;
                     let w = self.width;
                     for (row, abc) in z.iter_mut().zip(projected) {
@@ -648,7 +657,7 @@ impl Model {
                     }
                 }
                 (Mixer::Attention(a), Cache::Attention(cache)) => {
-                    self.attend(a, z, cache, scratch, x, first)?;
+                    self.attend((i, a), z, cache, scratch, x, first)?;
                     if self.audit {
                         audit::row(i, "attention", &scratch.outputs[ids.len() - 1])?;
                     }
@@ -683,6 +692,9 @@ impl Model {
             self.reader.timer.phases.math.normalization += since(start);
             let started = self.reader.timer.start();
             let gate = &mut scratch.projection[first..];
+            if self.audit {
+                audit::row(i, "ffn_norm", &z[z.len() - 1])?;
+            }
             self.feed_forward_residual([layer.gate, layer.up, layer.down], z, gate, x)?;
             if let Some(t) = started {
                 let m = &mut self.reader.timer.phases.math;
@@ -692,6 +704,9 @@ impl Model {
                 }
             }
             if self.audit {
+                if self.reader.accelerator.is_none() {
+                    audit::row(i, "swiglu", &gate[gate.len() - 1])?;
+                }
                 audit::row(i, "ffn", &x[x.len() - 1])?;
             }
         }

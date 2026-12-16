@@ -4,7 +4,7 @@
 
 **Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
 
-Phases 60–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. Phases 61–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -23,8 +23,9 @@ Phases 60–69 are planned. Keep Rust CPU execution available throughout. GPU an
 
 ## Phase 60 — Numerical correctness
 
-- [ ] Replay the library memo on Qwen3 1.7B, LFM2.5 1.2B and SmolLM2 135M. Match prompt IDs, templates, BOS, stop rules and teacher tokens against the reference.
-- [ ] Locate the first differing score and prediction. Compare the responsible layer, tensor, quantization, attention or convolution state. Record the score margin and add a fixture for every confirmed defect.
+- [x] Replay the library memo on Qwen3 1.7B, LFM2.5 1.2B and SmolLM2 135M. Match prompt IDs, templates, BOS, stop rules and teacher tokens against the reference.
+- [x] Locate the first differing score and prediction on the host. Compare corresponding activation rows, record margins and add a regression for the confirmed Qwen stop-rule defect.
+- [ ] Explain the remaining tensor and score differences. Repeat on Android ARM64 before approving the affected numerical paths.
 
 **Exit when** each model has a reproducible comparison and unexplained numerical changes block promotion of the affected path.
 

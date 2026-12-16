@@ -2,6 +2,30 @@ use ml2_runtime::{Config, Error, Input, Session};
 use std::sync::atomic::AtomicBool;
 
 #[test]
+#[ignore = "requires ML2_QWEN (1.7B)"]
+fn qwen_reference_end_markers_stop_replay_and_are_not_visible() {
+    let mut s = Session::open(std::env::var_os("ML2_QWEN").unwrap(), Config::default()).unwrap();
+    let stops = [128247, 151643, 151645, 151662, 151663, 151664];
+    assert_eq!(s.stop_ids(), stops);
+    assert_eq!(s.bos_id(), None);
+    for id in stops {
+        assert!(s.visible_token(id).is_none());
+    }
+    assert!(s.visible_token(279).is_some());
+    let result = s.replay(
+        Input::Completion("The library"),
+        2,
+        &[151662, 279],
+        &AtomicBool::new(false),
+        |_, _| true,
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Invalid("teacher continued after EOS"))
+    ));
+}
+
+#[test]
 #[ignore = "requires ML2_SMOL"]
 fn teacher_changes_history_and_invalid_inputs_do_not_poison_session() {
     let mut s = Session::open(

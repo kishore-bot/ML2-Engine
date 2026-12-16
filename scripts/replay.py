@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 
-def parse(stdout, stderr):
+def parse(stdout, stderr, *, details=False):
     layers, steps = {}, []
     for line in stderr.splitlines():
         if line.startswith("layer="):
@@ -16,7 +16,8 @@ def parse(stdout, stderr):
             # A prefill can contain multiple batches. Keep the last row only.
             if key == "0/input":
                 layers = {}
-            layers[key] = fields["hash"]
+            layers[key] = (dict(hash=fields["hash"], n=int(fields["n"]), rms=float(fields["rms"]))
+                           if details else fields["hash"])
         elif line.startswith("head_id="):
             head = dict(x.split("=", 1) for x in line.split())
             if not layers:

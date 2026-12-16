@@ -16,7 +16,7 @@ pub const MAX_BATCH: usize = 128;
 /// The shared runtime can keep reading this vocabulary while a request runs.
 pub struct RequestVocabulary {
     tokenizer: Arc<Tokenizer>,
-    eos: usize,
+    stops: Vec<usize>,
     template: Template,
 }
 
@@ -24,23 +24,15 @@ pub struct RequestVocabulary {
 enum Template {
     Smol,
     Lfm,
-    Qwen {
-        end_of_text: usize,
-        think: usize,
-        end_think: usize,
-    },
+    Qwen { think: usize, end_think: usize },
 }
 
 impl RequestVocabulary {
     pub fn stop_ids(&self) -> Vec<usize> {
-        let mut ids = match self.template {
-            Template::Smol => vec![self.eos, 0, 4],
-            Template::Lfm => vec![self.eos, 2],
-            Template::Qwen { end_of_text, .. } => vec![self.eos, end_of_text],
-        };
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+        self.stops.clone()
+    }
+    pub fn bos(&self) -> Option<usize> {
+        self.tokenizer.bos()
     }
     pub fn chat_tokens(&self, user: &str) -> Result<Vec<usize>> {
         if user.contains('\0') {
@@ -83,12 +75,7 @@ impl RequestVocabulary {
     }
 
     pub fn is_end(&self, id: usize) -> bool {
-        id == self.eos
-            || match self.template {
-                Template::Smol => matches!(id, 0 | 4),
-                Template::Lfm => id == 2,
-                Template::Qwen { end_of_text, .. } => id == end_of_text,
-            }
+        self.stops.contains(&id)
     }
 }
 
@@ -184,15 +171,34 @@ impl Model {
             "lfm2" => Template::Lfm,
             "llama" => Template::Smol,
             "qwen3" if self.eos == self.tokenizer.control_id("<|im_end|>")? => Template::Qwen {
-                end_of_text: self.tokenizer.control_id("<|endoftext|>")?,
                 think: self.tokenizer.control_id("<think>")?,
                 end_think: self.tokenizer.control_id("</think>")?,
             },
             _ => return Err("checkpoint has no verified instruction template".into()),
         };
+        // The verified Qwen vocabulary has additional EOG markers beyond
+        // the GGUF EOS token. Resolve their IDs once for every delivery path.
+        let mut stops = vec![self.eos];
+        match template {
+            Template::Smol => stops.extend([0, 4]),
+            Template::Lfm => stops.push(2),
+            Template::Qwen { .. } => {
+                for marker in [
+                    "</s>",
+                    "<|endoftext|>",
+                    "<|fim_pad|>",
+                    "<|repo_name|>",
+                    "<|file_sep|>",
+                ] {
+                    stops.push(self.tokenizer.control_id(marker)?);
+                }
+            }
+        }
+        stops.sort_unstable();
+        stops.dedup();
         Ok(RequestVocabulary {
             tokenizer: Arc::clone(&self.tokenizer),
-            eos: self.eos,
+            stops,
             template,
         })
     }

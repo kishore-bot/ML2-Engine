@@ -280,6 +280,10 @@ impl Session {
     pub fn stop_ids(&self) -> Vec<usize> {
         self.vocab.stop_ids()
     }
+    /// Automatic beginning-of-sequence marker for this checkpoint, if any.
+    pub fn bos_id(&self) -> Option<usize> {
+        self.vocab.bos()
+    }
     pub fn visible_token(&self, id: usize) -> Option<&[u8]> {
         if self.vocab.is_end(id) {
             None
