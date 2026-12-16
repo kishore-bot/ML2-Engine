@@ -1,0 +1,6 @@
+//! Quantized weights, GGUF indexing and CPU kernels.
+pub use ml2_hardware::{affinity, cpu_settings, hints, snapdragon, topology};
+pub mod cpu;
+pub mod gguf;
+pub mod q8;
+pub mod quant;

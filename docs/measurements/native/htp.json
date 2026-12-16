@@ -1,0 +1,179 @@
+{
+  "soc": "SM7635",
+  "graph": "model",
+  "context_sha256": "dca0aac1bc787b86041fecff3410ef037db5e42aae35dcd438307621575ca264",
+  "gguf_sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+  "runner_sha256": "6e58f6ef26bb4281e4912fad41390c0618d9c11412795b2a564f19fd3cf5a4c2",
+  "ml2_sha256": "a2e325d79f2ca7107f72bdd16728944b181c88e234e76b3fc9c39f27a43727fa",
+  "description": "Physical phone, batch=1 on both paths, sequential fresh CLI processes. HTP uses W8A16 graph. CLI request 8 tokens, 2 CPU threads and context 256. HTP timing excludes graph setup. Wall includes ADB and thermal guard waits.",
+  "trials": [
+    {
+      "prompt": "The board voted to",
+      "cpu": {
+        "exit": 0,
+        "wall_s": 1.203,
+        "stdout": " approve the new policy, which includes a\r\n",
+        "stdout_sha256": "a5ae01ce1c7d7c1ef2d7704b4ab0365191addd1352fb694d2412579406c322bf",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=145.19 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nMetrics { prompt_tokens: 4, generated: 8, ended: false, first_token: Some(87.507083ms), elapsed: 267.807291ms, workspace_bytes: 3016840, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }\r\nrepacked_bytes=0\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      },
+      "htp": {
+        "exit": 0,
+        "wall_s": 14.078,
+        "stdout": " approve the proposal, and the company is\r\n",
+        "stdout_sha256": "bd3b203c938b8e8cdbcdc4ef58ed4bdc088220faa56ac7f772ea05eddac7be88",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=145.08 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbackend=QNN_HTP prompt_tokens=4 generated=8 ended=0 setup_ms=1007.135 ttft_ms=4854.241 elapsed_ms=12094.538\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\n"
+      },
+      "text_match": false
+    },
+    {
+      "prompt": "The capital city of France is",
+      "cpu": {
+        "exit": 0,
+        "wall_s": 2.282,
+        "stdout": " Paris. Paris is a city that is\r\n",
+        "stdout_sha256": "fc93caca7ab026ee950b7fcd99d307922153cffcd65c147b715230fa38486461",
+        "battery_c": [
+          35.0,
+          35.0,
+          35.0,
+          35.0
+        ],
+        "stderr": "battery_deci_c=350\r\nload_ms=327.38 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nbattery_deci_c=350\r\nMetrics { prompt_tokens: 6, generated: 8, ended: false, first_token: Some(403.264791ms), elapsed: 651.270052ms, workspace_bytes: 3016840, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }\r\nrepacked_bytes=0\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\n"
+      },
+      "htp": {
+        "exit": 0,
+        "wall_s": 17.015,
+        "stdout": " Paris, which is a beautiful city with\r\n",
+        "stdout_sha256": "5480dece8c7cc2f620d1494a97a6789e82130ad69e1a64d53eb64bab27465dfd",
+        "battery_c": [
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          35.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=350\r\nload_ms=165.06 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=350\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbackend=QNN_HTP prompt_tokens=6 generated=8 ended=0 setup_ms=801.844 ttft_ms=6179.196 elapsed_ms=14319.164\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      },
+      "text_match": false
+    },
+    {
+      "prompt": "The board reviewed the financial report and the mayor requested another meeting. The board voted to",
+      "cpu": {
+        "exit": 0,
+        "wall_s": 1.391,
+        "stdout": " approve the new tax rate, which was\r\n",
+        "stdout_sha256": "6056049723a119bf3c3a12d652d946b4e8d11e176f9318970c6e406883e14dec",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=229.90 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nMetrics { prompt_tokens: 17, generated: 8, ended: false, first_token: Some(362.154167ms), elapsed: 546.636563ms, workspace_bytes: 3386200, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }\r\nrepacked_bytes=0\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      },
+      "htp": {
+        "exit": 0,
+        "wall_s": 32.032,
+        "stdout": " approve the proposal, and the mayor agreed\r\n",
+        "stdout_sha256": "fe0b2a064d4c5c983a9b52cd3f381a3ec20705b1e253c1f23bc43d0779f934f1",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=193.12 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\nbackend=QNN_HTP prompt_tokens=17 generated=8 ended=0 setup_ms=782.413 ttft_ms=21357.175 elapsed_ms=30170.151\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      },
+      "text_match": false
+    }
+  ],
+  "initial_batch32": [
+    {
+      "prompt": "The board voted to",
+      "cpu": {
+        "exit": 0,
+        "wall_s": 1.203,
+        "stdout": " approve the new policy, which includes a\r\n",
+        "stdout_sha256": "a5ae01ce1c7d7c1ef2d7704b4ab0365191addd1352fb694d2412579406c322bf",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=153.12 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nMetrics { prompt_tokens: 4, generated: 8, ended: false, first_token: Some(55.389323ms), elapsed: 235.868281ms, workspace_bytes: 3129088, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }\r\nrepacked_bytes=0\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      },
+      "htp": {
+        "exit": 1,
+        "wall_s": 1.219,
+        "stdout": "",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "battery_c": [
+          36.0,
+          36.0,
+          36.0
+        ],
+        "stderr": "battery_deci_c=360\r\nload_ms=157.70 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\r\narm_config decode=0 gemm=0 cache=0 l1_bytes=0\r\nError: \"native execution budget reduced\"\r\nbattery_deci_c=360\r\nbattery_deci_c=360\r\n"
+      }
+    }
+  ]
+}

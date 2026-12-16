@@ -1,0 +1,8 @@
+/target/
+*.gguf
+*.log
+*.profraw
+.idea/
+
+__pycache__/
+*.profdata

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/ml2-hardware", "crates/ml2-tensor", "crates/ml2-policy", "crates/ml2-decoder", "crates/ml2-runtime", "apps/cli", "native/adreno"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[profile.release]
+codegen-units = 1
+
+# Keep unwinding enabled for worker panic containment.
+[profile.thin]
+inherits = "release"
+lto = "thin"
+
+[profile.fat]
+inherits = "release"
+lto = "fat"

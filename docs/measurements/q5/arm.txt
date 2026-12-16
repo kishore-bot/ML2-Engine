@@ -1,0 +1,9 @@
+max
+test quant::arm::tests::affine_variants_match_neon ... ARM affine features dotprod=true i8mm=true
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+cortex-a76
+test quant::arm::tests::affine_variants_match_neon ... ARM affine features dotprod=true i8mm=false
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+cortex-a53
+test quant::arm::tests::affine_variants_match_neon ... ARM affine features dotprod=false i8mm=false
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s

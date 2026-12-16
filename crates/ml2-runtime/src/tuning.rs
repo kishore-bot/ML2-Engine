@@ -1,0 +1,264 @@
+//! Per-session tuning on an explicit representative prompt. Keep the user's
+//! thread cap, memory policy and thermal governor active for every candidate.
+use super::{Error, Input, Session};
+use ml2_decoder::CpuSettings;
+use std::{sync::atomic::AtomicBool, time::Duration};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Trial {
+    pub settings: CpuSettings,
+    pub first: Duration,
+    pub rest: Duration,
+    pub elapsed: Duration,
+}
+#[derive(Debug)]
+pub struct Calibration {
+    pub trials: Vec<Trial>,
+    pub selected: CpuSettings,
+}
+
+fn candidates(base: CpuSettings) -> Vec<CpuSettings> {
+    let mut result = vec![base];
+    for (decode_split, multi_token_kernel) in
+        [(false, false), (true, true), (true, false), (false, true)]
+    {
+        let c = CpuSettings {
+            decode_split,
+            multi_token_kernel,
+            ..base
+        };
+        if !result.contains(&c) {
+            result.push(c);
+        }
+    }
+    result
+}
+// The cache belongs to one verified model, process and device. It holds
+// timings, never prompt contents, tokens or accelerator approvals.
+#[derive(Default)]
+pub(super) struct Cache {
+    base: Option<CpuSettings>,
+    entries: Vec<Sample>,
+}
+struct Sample {
+    shape: (usize, usize, usize),
+    decode_steps: usize,
+    trials: Vec<Trial>,
+}
+impl Cache {
+    fn insert(&mut self, base: CpuSettings, sample: Sample) {
+        self.base.get_or_insert(base);
+        self.entries.retain(|e| e.shape != sample.shape);
+        if self.entries.len() >= 8 {
+            self.entries.remove(0);
+        }
+        self.entries.push(sample);
+    }
+    pub(super) fn lookup(
+        &self,
+        prompt: usize,
+        batch: usize,
+        threads: usize,
+        limit: usize,
+    ) -> Option<CpuSettings> {
+        let shape = (prompt.next_power_of_two(), batch, threads);
+        self.entries
+            .iter()
+            .find(|e| e.shape == shape)
+            .map(|e| choose(&e.trials, e.decode_steps, limit.saturating_sub(1)))
+            .or(self.base)
+    }
+}
+fn choose(trials: &[Trial], observed: usize, requested: usize) -> CpuSettings {
+    // Forecast first-token time plus the cost of the requested decode steps.
+    // Compare only combinations measured with identical score signatures.
+    let cost =
+        |t: Trial| t.first.as_nanos() * observed as u128 + t.rest.as_nanos() * requested as u128;
+    let mut best = trials[0];
+    for t in &trials[1..] {
+        // Small differences on short requests are usually scheduling noise.
+        if cost(*t) * 100 < cost(best) * 97 {
+            best = *t;
+        }
+    }
+    best.settings
+}
+
+impl Session {
+    pub(super) fn reset_tuning(&mut self) {
+        if let Some(original) = self.tuning.base.take() {
+            self.model.set_cpu(original);
+        }
+        self.tuning.entries.clear();
+    }
+    /// Calibrate an idle CPU-only session. The prompt is evaluated once for
+    /// warmup and three times per candidate, with no user-visible token sink.
+    /// Any failure restores the initial settings and profiling state.
+    pub fn calibrate(
+        &mut self,
+        input: Input<'_>,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Calibration, Error> {
+        if !(2..=32).contains(&limit) {
+            return Err(Error::Invalid("calibration needs 2..32 output tokens"));
+        }
+        if self.model.has_accelerator() {
+            return Err(Error::Invalid("calibrate before attaching an accelerator"));
+        }
+        let original = self.model.cpu_selection().clone();
+        let base = self.tuning.base.unwrap_or_else(|| original.settings());
+        let prompt = self.prompt_ids(input, limit)?.len();
+        let budget = self.control.budget()?;
+        let admitted = self.admission(prompt + limit, prompt, budget.batch)?;
+        let mut cache = std::mem::take(&mut self.tuning);
+        let timing = self.model.phase_timing_enabled();
+        self.model.enable_phase_timing();
+        let result = (|| {
+            let options = candidates(base);
+            let mut samples = vec![Vec::new(); options.len()];
+            let mut run = |settings| -> Result<_, Error> {
+                self.model.set_cpu(settings);
+                let metrics = self.generate(input, limit, cancel, |_| true)?;
+                let first = metrics
+                    .first_token
+                    .ok_or(Error::Invalid("calibration produced no token"))?;
+                if metrics.generated < 2 {
+                    return Err(Error::Invalid("insufficient calibration tokens"));
+                }
+                let p = metrics
+                    .prefill
+                    .ok_or(Error::Invalid("missing prefill profile"))?;
+                let d = metrics
+                    .decode
+                    .ok_or(Error::Invalid("missing decode profile"))?;
+                if metrics.workspace_bytes != admitted.workspace
+                    || self.control.budget()?.batch != budget.batch
+                {
+                    return Err(Error::Stopped("batch budget changed during calibration"));
+                }
+                if metrics.final_threads != base.threads
+                    || p.pool_threads != base.threads
+                    || d.pool_threads != base.threads
+                {
+                    return Err(Error::Stopped("thread budget changed during calibration"));
+                }
+                Ok((
+                    (
+                        p.logits_hash,
+                        d.logits_hash,
+                        metrics.generated,
+                        metrics.ended,
+                    ),
+                    Trial {
+                        settings,
+                        first,
+                        rest: metrics.elapsed.saturating_sub(first),
+                        elapsed: metrics.elapsed,
+                    },
+                ))
+            };
+            let reference = run(base)?.0;
+            for round in 0..3 {
+                for i in 0..options.len() {
+                    let j = (round + i) % options.len();
+                    let (signature, t) = run(options[j])?;
+                    if signature != reference {
+                        return Err(Error::Invalid("calibration score mismatch"));
+                    }
+                    samples[j].push(t);
+                }
+            }
+            let trials: Vec<_> = samples
+                .into_iter()
+                .map(|mut v| {
+                    v.sort_by_key(|t| t.first);
+                    let first = v[1].first;
+                    v.sort_by_key(|t| t.rest);
+                    let rest = v[1].rest;
+                    Trial {
+                        first,
+                        rest,
+                        elapsed: first + rest,
+                        ..v[1]
+                    }
+                })
+                .collect();
+            let steps = reference.2 - 1 + usize::from(reference.3);
+            cache.insert(
+                base,
+                Sample {
+                    shape: (prompt.next_power_of_two(), admitted.batch, budget.threads),
+                    decode_steps: steps,
+                    trials: trials.clone(),
+                },
+            );
+            Ok(Calibration {
+                selected: choose(&trials, steps, steps),
+                trials,
+            })
+        })();
+        self.tuning = cache;
+        if !timing {
+            self.model.disable_phase_timing();
+        }
+        match &result {
+            Ok(report) => self.model.set_cpu(report.selected),
+            Err(_) => self.model.set_cpu(original),
+        }
+        result
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chooses_by_phase_cost_only_for_matching_budgets() {
+        let base = CpuSettings {
+            threads: 2,
+            ..Default::default()
+        };
+        let alt = CpuSettings {
+            multi_token_kernel: true,
+            ..base
+        };
+        let trial = |settings, p, d| Trial {
+            settings,
+            first: Duration::from_millis(p),
+            rest: Duration::from_millis(d),
+            elapsed: Duration::from_millis(p + d),
+        };
+        let mut cache = Cache::default();
+        cache.insert(
+            base,
+            Sample {
+                shape: (64, 32, 2),
+                decode_steps: 4,
+                trials: vec![trial(base, 100, 40), trial(alt, 70, 80)],
+            },
+        );
+        assert_eq!(cache.lookup(50, 32, 2, 1), Some(alt));
+        assert_eq!(cache.lookup(50, 32, 2, 32), Some(base));
+        assert_eq!(cache.lookup(50, 16, 2, 1), Some(base));
+        assert_eq!(cache.lookup(50, 32, 1, 1), Some(base));
+        assert_eq!(cache.lookup(160, 32, 2, 1), Some(base));
+    }
+    #[test]
+    fn ignores_noise_and_respects_cap() {
+        let base = CpuSettings {
+            threads: 2,
+            ..Default::default()
+        };
+        let options = candidates(base);
+        assert_eq!(options.len(), 4);
+        assert!(options.iter().all(|o| o.threads == 2));
+        let trial = |i: usize, n| Trial {
+            settings: options[i],
+            first: Duration::from_millis(n),
+            rest: Duration::ZERO,
+            elapsed: Duration::from_millis(n),
+        };
+        assert_eq!(choose(&[trial(0, 100), trial(1, 98)], 1, 1), base);
+        assert_eq!(choose(&[trial(0, 100), trial(1, 90)], 1, 1), options[1]);
+    }
+}

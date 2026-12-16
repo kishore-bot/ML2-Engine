@@ -1,0 +1,158 @@
+[
+  {
+    "model": "smol",
+    "variant": "base",
+    "logits": [
+      "1472524759473926445",
+      "16698710306295200002"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.414542604s), elapsed: 2.577951458s, workspace_bytes: 8978416, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "smol",
+    "variant": "arm",
+    "logits": [
+      "1472524759473926445",
+      "16698710306295200002"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.404044895s), elapsed: 2.569435156s, workspace_bytes: 8978416, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "smol",
+    "variant": "tmac",
+    "logits": [
+      "1472524759473926445",
+      "16698710306295200002"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.435311145s), elapsed: 2.700723228s, workspace_bytes: 8978416, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "smol",
+    "variant": "tiled",
+    "logits": [
+      "7654653300640382018",
+      "11842902193029026905"
+    ],
+    "exact": false,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.330245364s), elapsed: 2.512387603s, workspace_bytes: 8978416, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "smol",
+    "variant": "kv4",
+    "logits": [
+      "1416481871352888057",
+      "9426456723550497196"
+    ],
+    "exact": false,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.426878384s), elapsed: 2.623394269s, workspace_bytes: 7450576, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "smol",
+    "variant": "kv2",
+    "logits": [
+      "13934171284049278337",
+      "3368547344679771267"
+    ],
+    "exact": false,
+    "text_equal": true,
+    "sha": "7e73b451a41029003f8a80e51b207e5be26488f9663ebe0801473f8807db0753",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 202, generated: 8, ended: false, first_token: Some(2.429529009s), elapsed: 2.623347707s, workspace_bytes: 6943696, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "base",
+    "logits": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "6216d806f82c6a68f4cb2396c66d0fb99f34f8c2e4c187a7f4833de89424070f",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 5, ended: true, first_token: Some(5.2282888s), elapsed: 5.557679894s, workspace_bytes: 10830976, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "arm",
+    "logits": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "6216d806f82c6a68f4cb2396c66d0fb99f34f8c2e4c187a7f4833de89424070f",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 5, ended: true, first_token: Some(5.805880988s), elapsed: 6.151702498s, workspace_bytes: 10830976, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "tmac",
+    "logits": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ],
+    "exact": true,
+    "text_equal": true,
+    "sha": "6216d806f82c6a68f4cb2396c66d0fb99f34f8c2e4c187a7f4833de89424070f",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 5, ended: true, first_token: Some(5.389236456s), elapsed: 8.133025153s, workspace_bytes: 10830976, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "tiled",
+    "logits": [
+      "10932847510493516502",
+      "1100448092401047431"
+    ],
+    "exact": false,
+    "text_equal": true,
+    "sha": "6216d806f82c6a68f4cb2396c66d0fb99f34f8c2e4c187a7f4833de89424070f",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 5, ended: true, first_token: Some(5.184681925s), elapsed: 5.526968592s, workspace_bytes: 10830976, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "kv4",
+    "logits": [
+      "12762957689221182844",
+      "569387196353721067"
+    ],
+    "exact": false,
+    "text_equal": true,
+    "sha": "6216d806f82c6a68f4cb2396c66d0fb99f34f8c2e4c187a7f4833de89424070f",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 5, ended: true, first_token: Some(5.222162759s), elapsed: 5.5594088s, workspace_bytes: 10010848, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  },
+  {
+    "model": "lfm",
+    "variant": "kv2",
+    "logits": [
+      "12433654113638698647",
+      "9856417153074419088"
+    ],
+    "exact": false,
+    "text_equal": false,
+    "sha": "12b74bef1c732715396b6d30e3df852d68b4ee780a66061822f926e8c86b18ad",
+    "temperature_c": 38.0,
+    "metrics": "Metrics { prompt_tokens: 203, generated: 8, ended: false, first_token: Some(5.219628696s), elapsed: 5.702841977s, workspace_bytes: 9740512, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, "
+  }
+]

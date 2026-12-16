@@ -1,0 +1,725 @@
+//! Streaming CPU reference for digest-verified plain text checkpoints.
+mod accelerator;
+mod attention;
+mod audit;
+pub use accelerator::Q5Backend;
+mod cache;
+mod document;
+mod fusion;
+mod kv;
+mod math;
+pub use math::MathProfile;
+mod phases;
+mod plan;
+mod workspace;
+use plan::{Attention, Mixer, Plan};
+use workspace::{BatchWorkspace, Workspace, append_angles, rotate};
+mod pool;
+pub use phases::Phases;
+pub use pool::Parallelism;
+mod repack;
+mod request;
+mod residency;
+use pool::Pool;
+pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
+mod smollm2;
+mod stream;
+mod verify;
+use crate::Tokenizer;
+pub use ml_tensor::cpu_settings::{CoreSet, CpuSelection, CpuSettings};
+use ml_tensor::gguf::{Span, Value, index, metadata};
+use phases::{Timer, since};
+use sha2::Digest;
+use std::{fs::File, path::Path, sync::Arc};
+use stream::Reader;
+type Result<T> = std::result::Result<T, String>;
+impl From<CpuSettings> for Parallelism {
+    fn from(s: CpuSettings) -> Self {
+        Self {
+            threads: s.threads,
+            pin_fast: s.core_set == CoreSet::FastCluster,
+            attention_min: s.attention_min,
+            split_decode: s.decode_split,
+            multi_token_kernel: s.multi_token_kernel,
+        }
+    }
+}
+impl From<Parallelism> for CpuSettings {
+    fn from(p: Parallelism) -> Self {
+        Self {
+            threads: p.threads,
+            core_set: if p.pin_fast {
+                CoreSet::FastCluster
+            } else {
+                CoreSet::OsPlacement
+            },
+            attention_min: p.attention_min,
+            decode_split: p.split_decode,
+            multi_token_kernel: p.multi_token_kernel,
+        }
+    }
+}
+enum Cache {
+    Attention(kv::PagedKv),
+    Convolution(Vec<f32>, Vec<f32>),
+}
+fn unpack(x: u16) -> f32 {
+    ml_tensor::cpu::decode_half(x.to_le_bytes())
+}
+pub struct Model {
+    audit: bool,
+    prune_last: bool,
+    file_bytes: u64,
+    reader: Reader,
+    pool: Pool,
+    cpu: CpuSelection,
+    hot: cache::Cache,
+    plan: Plan,
+    pub(crate) tokenizer: Arc<Tokenizer>,
+    digest: String,
+    arch: String,
+    instruct: bool,
+    context: usize,
+    width: usize,
+    head: usize,
+    rotary_inc: f32,
+    eps: f32,
+    eos: usize,
+
+    /// The caller's weight budget covers the file. The copy may be released
+    /// under pressure or by a trim, and is read again when memory allows.
+    retain_weights: bool,
+}
+// Range-reduced exponential for SwiGLU. Match the polynomial coefficients
+// of ggml-cpu vec.cpp so small errors do not move Q8_K rounding boundaries.
+fn gate_exp(x: f32) -> f32 {
+    if !(-86.0..=86.0).contains(&x) {
+        return x.exp();
+    }
+    let n = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let r = (-n).mul_add(
+        f32::from_bits(0x35bfbe8e),
+        (-n).mul_add(f32::from_bits(0x3f317200), x),
+    );
+    let power = f32::from_bits(((127 + n as i32) as u32) << 23);
+    let square = r * r;
+    let high = f32::from_bits(0x3c072010).mul_add(r, f32::from_bits(0x3d2b9f17));
+    let middle = f32::from_bits(0x3e2aaf33).mul_add(r, f32::from_bits(0x3efffedb));
+    let poly = high
+        .mul_add(square, middle)
+        .mul_add(square, r * f32::from_bits(0x3f7ffff6));
+    power.mul_add(poly, power)
+}
+fn norm(x: &mut [f32], w: &[f32], eps: f32) {
+    let scale = ((x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32 + eps)
+        .sqrt()
+        .recip();
+    for (y, a) in x.iter_mut().zip(w) {
+        *y = *y * scale * a;
+    }
+}
+impl Model {
+    pub fn open(path: &Path, tile: usize) -> Result<Self> {
+        Self::open_if_verified(path, tile)?.ok_or_else(|| "unverified streaming checkpoint".into())
+    }
+    pub(crate) fn open_if_verified(path: &Path, tile: usize) -> Result<Option<Self>> {
+        Self::load(path, tile, 0)
+    }
+    /// Like [`Self::open_with_weight_budget`] with the given CPU settings,
+    /// taken as they are. No environment variable is read unless the caller
+    /// applied [`CpuSelection::with_env_overrides`].
+    pub fn open_with_cpu(
+        path: &Path,
+        tile: usize,
+        budget: usize,
+        cpu: impl Into<CpuSelection>,
+    ) -> Result<Self> {
+        Self::load_with(path, tile, budget, cpu.into())?
+            .ok_or_else(|| "unverified streaming checkpoint".into())
+    }
+    /// Retain a verified checkpoint when both the caller budget and free RAM
+    /// allow it. A failed reservation keeps the original two-tile path.
+    pub fn open_with_weight_budget(path: &Path, tile: usize, budget: usize) -> Result<Self> {
+        Self::load(path, tile, budget)?.ok_or_else(|| "unverified streaming checkpoint".into())
+    }
+    /// The entry points without a settings argument: fixed defaults, with the
+    /// environment variables as overrides.
+    pub(crate) fn load(path: &Path, tile: usize, budget: usize) -> Result<Option<Self>> {
+        let cpu = CpuSelection::default().with_env_overrides()?;
+        Self::load_with(path, tile, budget, cpu)
+    }
+    pub(crate) fn load_with(
+        path: &Path,
+        tile: usize,
+        budget: usize,
+        cpu: CpuSelection,
+    ) -> Result<Option<Self>> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let mut prefix = Vec::new();
+        let length = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
+            .map_err(|_| "oversize model")?;
+        let wanted = length > 0 && length <= budget;
+        let retain = wanted
+            && crate::resources::available_memory().is_some_and(|free| {
+                free.saturating_sub(crate::resources::WEIGHT_HEADROOM) >= length as u64
+            })
+            && prefix.try_reserve_exact(length).is_ok();
+        let keep = if retain { length } else { 16 << 20 };
+        let size = length;
+        let (hash, pages) = verify::read(
+            &mut file,
+            size,
+            keep,
+            &mut prefix,
+            cpu.settings().threads > 1,
+        )?;
+        let digest = hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let arch = match digest.as_str() {
+            "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff" => "lfm2",
+            "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5" => "lfm2",
+            // unsloth/Qwen3-1.7B-GGUF, Q4_K_M (revision d7f544ee).
+            "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897" => "qwen3",
+            "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5" => "qwen3",
+            digest if Self::is_smollm2_digest(digest) => "llama",
+            _ => return Ok(None),
+        };
+        let spans = index(&prefix, size)?;
+        let m = metadata(&prefix)?;
+        let uint = |key: &str| match m.get(key) {
+            Some(Value::Uint(n)) => Ok(*n as usize),
+            _ => Err("missing integer"),
+        };
+        let float = |key: &str| match m.get(key) {
+            Some(Value::Float(v)) => Ok(*v),
+            _ => Err("missing float"),
+        };
+        if !matches!(m.get("general.architecture"), Some(Value::Text(name)) if *name == arch) {
+            return Err("checkpoint architecture mismatch".into());
+        }
+        let width = uint(&format!("{arch}.embedding_length"))?;
+        let head = if arch == "qwen3" {
+            uint("qwen3.attention.key_length")?
+        } else {
+            width / uint(&format!("{arch}.attention.head_count"))?
+        };
+        let tokenizer = Tokenizer::load(&prefix)?;
+        let mut model = Self {
+            prune_last: cfg!(target_arch = "aarch64")
+                && std::env::var("ML2_LAST_ONLY").as_deref() == Ok("1"),
+            audit: std::env::var("ML2_TRACE_LAYERS").as_deref() == Ok("1"),
+            reader: Reader::verified(file, tile, size, pages)?,
+            pool: Pool::new(cpu.settings().into()),
+            cpu,
+            file_bytes: size as u64,
+            hot: cache::Cache::new(tile.min(1 << 20)),
+            plan: Plan::compile(spans, arch, uint(&format!("{arch}.block_count"))?, head)?,
+            tokenizer: Arc::new(tokenizer),
+            arch: arch.into(),
+            instruct: digest != "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff",
+            digest,
+            context: uint(&format!("{arch}.context_length"))?.min(8192),
+            width,
+            head,
+            rotary_inc: float(&format!("{arch}.rope.freq_base"))?.powf(-2. / head as f32),
+            eps: float(&format!("{arch}.attention.layer_norm_rms_epsilon"))?,
+            eos: uint("tokenizer.ggml.eos_token_id")?,
+
+            retain_weights: wanted,
+        };
+        if retain && prefix.len() == size {
+            model.reader.resident = prefix;
+        }
+        Ok(Some(model))
+    }
+    /// SHA-256 of the digest-verified checkpoint.
+    pub fn model_sha256(&self) -> &str {
+        &self.digest
+    }
+
+    /// Whether this model currently holds a copy of the complete weight file.
+    pub fn weights_resident(&self) -> bool {
+        !self.reader.resident.is_empty()
+    }
+
+    /// Running hash of every scored vocabulary row in the latest generation.
+    pub fn generation_logits_hash(&self) -> Option<u64> {
+        self.reader
+            .timer
+            .enabled
+            .then_some(self.reader.timer.phases.logits_hash)
+    }
+
+    fn tensor(&mut self, span: Span) -> Result<Arc<[f32]>> {
+        self.hot.load(&mut self.reader, span)
+    }
+    fn linear(&mut self, s: Span, x: &[Vec<f32>], out: &mut [Vec<f32>]) -> Result<()> {
+        for row in out.iter_mut() {
+            row.resize(s.rows, 0.);
+        }
+        self.reader
+            .project_batch(&mut self.pool, s, x, out, |_, value| value)
+    }
+    fn residual(&mut self, s: Span, input: &[Vec<f32>], x: &mut [Vec<f32>]) -> Result<()> {
+        self.reader
+            .project_batch(&mut self.pool, s, input, x, |a, b| a + b)
+    }
+    fn attend(
+        &mut self,
+        layer: Attention,
+        z: &[Vec<f32>],
+        cache: &mut kv::PagedKv,
+        scratch: &mut Workspace,
+        x: &mut [Vec<f32>],
+        first: usize,
+    ) -> Result<()> {
+        let Workspace {
+            projection: queries,
+            keys,
+            values,
+            angles: rotations,
+            outputs,
+        } = scratch;
+        let qkv_start = self.reader.timer.start();
+        // Only the final layer can leave queries unevaluated. Keys and values
+        // always include every position, including intermediate prompt chunks.
+        if first > 0 {
+            self.linear(layer.key, z, keys)?;
+            self.linear(layer.value, z, values)?;
+            if first < z.len() {
+                self.linear(layer.query, &z[first..], &mut queries[first..])?;
+            }
+        } else if !self.overlap_qkv(layer, z, queries, keys, values)? {
+            self.reader.project_qkv(
+                &mut self.pool,
+                [layer.query, layer.key, layer.value],
+                z,
+                [queries, keys, values],
+            )?;
+        }
+        if let Some(t) = qkv_start {
+            let m = &mut self.reader.timer.phases.math;
+            m.qkv += t.elapsed();
+            m.projection(layer.key, z.len());
+            m.projection(layer.value, z.len());
+            m.projection(layer.query, z.len() - first);
+            m.skip(layer.query, first);
+            m.skip(layer.output, first);
+            m.attention(
+                cache.len() + z.len(),
+                z.len(),
+                z.len() - first,
+                layer.query.rows / self.head,
+                self.head,
+            );
+        }
+        let started = self.reader.timer.start();
+        let width = layer.key.rows;
+        let (qw, kw) = match layer.norms {
+            Some((q, k)) => (Some(self.tensor(q)?), Some(self.tensor(k)?)),
+            None => (None, None),
+        };
+        // Every attention layer has the same positions, head size and RoPE
+        // increment. prepare() invalidates the table at the next batch.
+        if crate::ablation::disabled("rope") {
+            rotations.clear();
+        }
+        if rotations.is_empty() {
+            for pos in cache.len()..cache.len() + queries.len() {
+                append_angles(rotations, self.head, pos, self.rotary_inc);
+            }
+        }
+        for (i, ((q, k), v)) in queries.iter_mut().zip(keys).zip(values).enumerate() {
+            let half = self.head / 2;
+            let rotations = &rotations[i * half..(i + 1) * half];
+            if i >= first {
+                rotate(
+                    q,
+                    qw.as_deref(),
+                    self.eps,
+                    rotations,
+                    self.reader.ggml_repack,
+                );
+                for val in q {
+                    *val = unpack(ml_tensor::quant::encode_half(*val)?);
+                }
+            }
+            rotate(
+                k,
+                kw.as_deref(),
+                self.eps,
+                rotations,
+                self.reader.ggml_repack,
+            );
+            cache.push(k, v)?;
+        }
+        self.reader.timer.phases.kv += since(started);
+        if first == z.len() {
+            return Ok(());
+        }
+        // prefill derives each query's position from cache.len()-queries.len().
+        let queries = &queries[first..];
+        let outputs = &mut outputs[first..];
+        let started = self.reader.timer.start();
+        // Cost grows with both, and a small job does not repay waking workers.
+        let parallel = queries.len() * cache.len() >= self.pool.config.attention_min;
+        if crate::ablation::disabled("scratch") {
+            for row in outputs.iter_mut() {
+                *row = Vec::new();
+            }
+        }
+        let threads = attention::prefill(
+            queries,
+            cache,
+            self.head,
+            width,
+            &mut self.pool,
+            parallel,
+            outputs,
+        )?;
+        if started.is_some() {
+            Timer::threads(&mut self.reader.timer.phases.attention_calls, threads);
+            self.reader.timer.phases.attention += since(started);
+        }
+        let start = self.reader.timer.start();
+        self.residual(layer.output, outputs, &mut x[first..])?;
+        if let Some(t) = start {
+            let m = &mut self.reader.timer.phases.math;
+            m.attention_output += t.elapsed();
+            m.projection(layer.output, z.len() - first);
+        }
+        Ok(())
+    }
+    /// Replace the prefill workers. Outputs are bit-identical for every setting.
+    pub fn set_parallelism(&mut self, config: Parallelism) {
+        self.set_cpu(CpuSettings::from(config));
+    }
+    /// The same, keeping the reasons for telemetry.
+    pub fn set_cpu(&mut self, cpu: impl Into<CpuSelection>) {
+        let cpu = cpu.into();
+        let settings = cpu.settings();
+        self.cpu = cpu;
+        let config = Parallelism::from(settings);
+        if config.threads == self.pool.config.threads
+            && config.pin_fast == self.pool.config.pin_fast
+        {
+            // Kernel selection and attention thresholds are caller-side decisions.
+            self.pool.config = config;
+        } else {
+            let timing = self.pool.timing.take();
+            self.pool = Pool::new(config);
+            self.pool.timing = timing;
+        }
+    }
+    /// The CPU settings in use and why each was chosen.
+    pub fn cpu_selection(&self) -> &CpuSelection {
+        &self.cpu
+    }
+    /// Configured ARM experiments and detected L1 capacity.
+    pub fn arm_config(&self) -> (bool, bool, bool, Option<usize>) {
+        let flags = ml_tensor::quant::ArmTiles::current();
+        (
+            flags.decode,
+            flags.gemm,
+            self.pool.cache_sizing,
+            self.pool.l1_bytes,
+        )
+    }
+
+    /// Collect a prefill breakdown for later requests. Off by default.
+    pub fn enable_phase_timing(&mut self) {
+        self.reader.timer.enabled = true;
+        self.pool.timing = Some(Default::default());
+    }
+    /// Use reference-style x86 Q4_K 8x8 GEMM for verified SmolLM2 and LFM2.5.
+    /// This deliberately makes results depend on prompt batch boundaries.
+    pub fn set_ggml_repack(&mut self, enabled: bool) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        let supported = (self.model_sha256()
+            == "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
+            || self.model_sha256()
+                == "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let supported = false;
+        if enabled && !supported {
+            return Err(
+                "ggml Q4_K repacking requires verified SmolLM2 or LFM2.5-1.2B Q4_K_M and x86 AVX2/FMA".into(),
+            );
+        }
+        self.reader.ggml_repack = enabled;
+        Ok(())
+    }
+    pub fn phase_timing_enabled(&self) -> bool {
+        self.reader.timer.enabled
+    }
+    pub fn has_accelerator(&self) -> bool {
+        self.reader.accelerator.is_some()
+    }
+    pub fn disable_phase_timing(&mut self) {
+        self.reader.timer.enabled = false;
+        self.pool.timing = None;
+    }
+    fn hidden(
+        &mut self,
+        ids: &[usize],
+        states: &mut [Cache],
+        workspace: &mut BatchWorkspace,
+        predict: bool,
+    ) -> Result<Vec<f32>> {
+        let _graph = self.pool.graph();
+        let available = workspace.memory.available();
+        // Stream the rest of this request. A later one may read them again.
+        if available.unwrap_or(0) < (512 << 20) {
+            self.reader.discard_resident();
+        }
+        if self
+            .reader
+            .accelerator
+            .as_ref()
+            .is_some_and(|gpu| available.is_none_or(|n| (n as u64) < gpu.floor))
+        {
+            self.reader.accelerator = None;
+        }
+        self.reader.partial.pressure(available);
+        self.reader.panels.pressure(available);
+        self.hot.pressure(available);
+        let emb = self.plan.embedding;
+        workspace.prepare(
+            ids.len(),
+            self.width,
+            self.plan.projection_rows,
+            self.plan.kv_rows,
+            self.head,
+        );
+        let BatchWorkspace { x, z, scratch, .. } = workspace;
+        let start = self.reader.timer.start();
+        for (&id, row) in ids.iter().zip(x.iter_mut()) {
+            self.reader
+                .rows(emb, id, 1, |_, src| row.copy_from_slice(src))?;
+        }
+        if let Some(t) = start {
+            let m = &mut self.reader.timer.phases.math;
+            m.batches += 1;
+            m.tokens += ids.len() as u64;
+            m.embedding += t.elapsed();
+        }
+        let allow_prune = self.prune_last
+            && !self.audit
+            && self.reader.accelerator.is_none()
+            && !self.reader.ggml_repack;
+        if self.audit {
+            audit::row(0, "input", &x[ids.len() - 1])?;
+        }
+        for (i, state) in states.iter_mut().enumerate() {
+            let layer = self.plan.blocks[i];
+            let final_layer = i + 1 == self.plan.blocks.len();
+            let first = if final_layer && allow_prune {
+                ids.len() - usize::from(predict)
+            } else {
+                0
+            };
+            let start = self.reader.timer.start();
+            let weights = self.tensor(layer.norm)?;
+            for (dst, src) in z.iter_mut().zip(x.iter()) {
+                dst.copy_from_slice(src);
+                norm(dst, &weights, self.eps);
+            }
+            self.reader.timer.phases.math.normalization += since(start);
+            if self.audit {
+                audit::row(i, "mixer_norm", &z[ids.len() - 1])?;
+            }
+            match (layer.mixer, state) {
+                (
+                    Mixer::Convolution {
+                        input,
+                        kernel,
+                        output,
+                    },
+                    Cache::Convolution(old, last),
+                ) => {
+                    let start = self.reader.timer.start();
+                    let projected = &mut scratch.projection;
+                    self.linear(input, z, projected)?;
+                    let kernel = self.tensor(kernel)?;
+                    let w = self.width;
+                    for (row, abc) in z.iter_mut().zip(projected) {
+                        for j in 0..w {
+                            let bx = abc[j] * abc[j + 2 * w];
+                            row[j] = bx.mul_add(
+                                kernel[3 * j + 2],
+                                last[j].mul_add(kernel[3 * j + 1], old[j] * kernel[3 * j]),
+                            ) * abc[j + w];
+                            old[j] = last[j];
+                            last[j] = bx;
+                        }
+                    }
+                    if first < ids.len() {
+                        self.residual(output, &z[first..], &mut x[first..])?;
+                    }
+                    if let Some(t) = start {
+                        let m = &mut self.reader.timer.phases.math;
+                        m.convolution += t.elapsed();
+                        m.projection(input, ids.len());
+                        m.projection(output, ids.len() - first);
+                        m.skip(output, first);
+                    }
+                }
+                (Mixer::Attention(a), Cache::Attention(cache)) => {
+                    self.attend(a, z, cache, scratch, x, first)?;
+                    if self.audit {
+                        audit::row(i, "attention", &scratch.outputs[ids.len() - 1])?;
+                    }
+                }
+                _ => return Err("layer cache mismatch".into()),
+            }
+            if self.audit {
+                audit::row(i, "mixer", &x[ids.len() - 1])?;
+            }
+            // The final FFN has no recurrent state. Once the final mixer has
+            // appended all positions, only the last row reaches the head.
+            if first == ids.len() {
+                if self.reader.timer.enabled {
+                    let m = &mut self.reader.timer.phases.math;
+                    // The reference already computes only one final FFN row.
+                    m.skipped_ffn_rows += 1;
+                    for span in [layer.gate, layer.up, layer.down] {
+                        m.skip(span, 1);
+                    }
+                }
+                break;
+            }
+            let first = if final_layer { ids.len() - 1 } else { 0 };
+            let x = &mut x[first..];
+            let z = &mut z[first..];
+            let start = self.reader.timer.start();
+            let weights = self.tensor(layer.ffn_norm)?;
+            for (dst, src) in z.iter_mut().zip(x.iter()) {
+                dst.copy_from_slice(src);
+                norm(dst, &weights, self.eps);
+            }
+            self.reader.timer.phases.math.normalization += since(start);
+            let started = self.reader.timer.start();
+            let gate = &mut scratch.projection[first..];
+            self.feed_forward_residual([layer.gate, layer.up, layer.down], z, gate, x)?;
+            if let Some(t) = started {
+                let m = &mut self.reader.timer.phases.math;
+                m.feed_forward += t.elapsed();
+                for span in [layer.gate, layer.up, layer.down] {
+                    m.projection(span, z.len());
+                }
+            }
+            if self.audit {
+                audit::row(i, "ffn", &x[x.len() - 1])?;
+            }
+        }
+        x.pop().ok_or_else(|| "empty batch".into())
+    }
+
+    fn head(&mut self, x: &mut Vec<f32>) -> Result<usize> {
+        let start = self.reader.timer.start();
+        norm(x, &self.tensor(self.plan.output_norm)?, self.eps);
+        if let Some(t) = start {
+            self.reader.timer.phases.math.normalization += t.elapsed();
+            self.reader
+                .timer
+                .phases
+                .math
+                .projection(self.plan.embedding, 1);
+        }
+        let emb = self.plan.embedding;
+
+        let started = self.reader.timer.start();
+        let mut hash = self.reader.timer.phases.logits_hash;
+        let best = self.reader.argmax(
+            &mut self.pool,
+            emb,
+            x,
+            started.is_some().then_some(&mut hash),
+        )?;
+        self.reader.timer.phases.logits_hash = hash;
+        self.reader.timer.phases.head += since(started);
+        if !best.0.is_finite() {
+            return Err("invalid logits".into());
+        }
+        if self.audit {
+            audit::head(&mut self.reader, emb, x, best)?;
+        }
+        Ok(best.1)
+    }
+    /// Restrict the decoded tensor cache. Shrinks apply immediately and growth
+    /// remains subject to the available-memory check at each execution step.
+    /// Zero also releases retained weights until a later request reads them.
+    pub fn set_cache_budget(&mut self, bytes: u64) {
+        if bytes == 0 {
+            self.reader.discard_resident();
+        }
+        self.set_hot_budget(bytes);
+    }
+
+    /// The same limit for decoded tensors, leaving retained weights alone.
+    pub(crate) fn set_hot_budget(&mut self, bytes: u64) {
+        self.hot
+            .set_budget(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+    fn fresh_state(&self, positions: usize, batch: usize) -> Result<Vec<Cache>> {
+        self.plan
+            .blocks
+            .iter()
+            .map(|layer| {
+                Ok(match layer.mixer {
+                    Mixer::Convolution { .. } => {
+                        Cache::Convolution(vec![0.; self.width], vec![0.; self.width])
+                    }
+                    Mixer::Attention(a) => {
+                        Cache::Attention(kv::PagedKv::new(a.key.rows, positions, batch)?)
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn sequence_bytes(&self, positions: usize, batch: usize) -> Result<(u64, u64)> {
+        let width = self.width as u128;
+        let mut state = self.plan.blocks.len() as u128 * size_of::<Cache>() as u128;
+        let mut transient = 0;
+        for layer in &self.plan.blocks {
+            let mixing = match layer.mixer {
+                Mixer::Convolution { .. } => {
+                    state += 2 * width * 4;
+                    width
+                }
+                Mixer::Attention(a) => {
+                    state += kv::PagedKv::projected_bytes(a.key.rows, positions, batch)? as u128;
+                    let q = a.query.rows as u128;
+                    q + q.max(width)
+                }
+            };
+            transient = transient
+                .max(mixing)
+                .max(layer.gate.rows as u128)
+                .max(width);
+        }
+        // Per-token projection + K/V allocations coexist with temporary
+        // packed activations and attention output. One angle table per batch.
+        let workspace = self.plan.projection_rows as u128
+            + 2 * self.plan.kv_rows as u128
+            + self.head as u128
+            + transient;
+        // Residual, normalized input and transient norm/conv weights (up to
+        // two copies of the 3-wide kernel). Packed rows cost less than FP32.
+        // The pending hidden row is moved out of x, never duplicated. Charge
+        // matrix headers and token IDs at the admitted maximum batch size.
+        let scratch = (10 * width + workspace) * 4
+            + 12 * size_of::<Vec<f32>>() as u128
+            + size_of::<usize>() as u128;
+        Ok((
+            state.try_into().map_err(|_| "KV cost overflow")?,
+            scratch.try_into().map_err(|_| "scratch cost overflow")?,
+        ))
+    }
+}

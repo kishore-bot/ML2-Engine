@@ -1,0 +1,549 @@
+//! Request-local paged KV. Only complete expired pages can be quantized.
+use super::{MAX_BATCH, Result, unpack};
+use ml_tensor::quant::encode_half;
+use std::sync::OnceLock;
+
+pub(super) const PAGE: usize = 16;
+// Four quantization levels are especially sensitive to local outliers.
+// Preserve a longer FP16 suffix for KV2 and halve the value-axis span.
+// Keys still use one axis per channel over an entire 16-token page.
+fn residual(bits: u8) -> usize {
+    if bits == 2 { 256 } else { 32 }
+}
+fn value_group(bits: u8) -> usize {
+    if bits == 2 { 16 } else { 32 }
+}
+
+fn packed_pages(visible: usize, bits: u8) -> usize {
+    if bits == 16 {
+        0
+    } else {
+        visible.saturating_sub(residual(bits)) / PAGE
+    }
+}
+
+// A batch pushes all rows before evaluating the first query. A page may need
+// both forms until the earliest possible query sees the same compressed prefix.
+fn keep(batch: usize, bits: u8) -> usize {
+    1 + (batch + residual(bits)).div_ceil(PAGE)
+}
+
+fn mode() -> Result<u8> {
+    static BITS: OnceLock<Option<u8>> = OnceLock::new();
+    BITS.get_or_init(|| match std::env::var("ML2_KV_BITS") {
+        Err(std::env::VarError::NotPresent) => Some(16),
+        Ok(v) if v == "16" => Some(16),
+        Ok(v) if v == "4" => Some(4),
+        Ok(v) if v == "2" => Some(2),
+        _ => None,
+    })
+    .ok_or_else(|| "ML2_KV_BITS must be 16, 4 or 2".into())
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    min: f32,
+    step: f32,
+}
+impl Axis {
+    fn fit(values: impl Iterator<Item = u16> + Clone, levels: u8, refine: bool) -> Self {
+        let (min, max) = values
+            .clone()
+            .map(unpack)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| {
+                (a.min(x), b.max(x))
+            });
+        let base = Self {
+            min,
+            step: (max - min) / f32::from(levels),
+        };
+        if !refine || base.step == 0.0 {
+            return base;
+        }
+
+        // Regress the retained half values on their original integer codes.
+        // One fit and one error check per cold group. No extra retained data.
+        // Re-encode before comparing: f32 rounding can move decision boundaries.
+        let (mut n, mut sx, mut sq, mut sqq, mut sqx, mut old_error) = (0., 0., 0., 0., 0., 0.);
+        for bits in values.clone() {
+            let code = base.encode(bits, levels);
+            let q = f64::from(code);
+            let x = f64::from(unpack(bits));
+            n += 1.;
+            sx += x;
+            sq += q;
+            sqq += q * q;
+            sqx += q * x;
+            old_error += (x - f64::from(base.decode(code))).powi(2);
+        }
+        let det = n * sqq - sq * sq;
+        if det <= 0. || old_error == 0. {
+            return base;
+        }
+        let slope = (n * sqx - sq * sx) / det;
+        let candidate = Self {
+            min: ((sx - slope * sq) / n) as f32,
+            step: slope as f32,
+        };
+        if candidate.step <= 0. || !candidate.step.is_finite() || !candidate.min.is_finite() {
+            return base;
+        }
+        let mut error = 0.;
+        for bits in values {
+            let y = candidate.decode(candidate.encode(bits, levels));
+            error += (f64::from(unpack(bits)) - f64::from(y)).powi(2);
+        }
+        if error < old_error { candidate } else { base }
+    }
+    fn encode(self, value: u16, levels: u8) -> u8 {
+        if self.step == 0.0 {
+            return 0;
+        }
+        (((unpack(value) - self.min) / self.step).round_ties_even() as u8).min(levels)
+    }
+    fn decode(self, q: u8) -> f32 {
+        self.step.mul_add(f32::from(q), self.min)
+    }
+}
+
+struct Packed {
+    bytes: Vec<u8>,
+    axes: Vec<Axis>,
+}
+
+fn reserved<T>(count: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+impl Packed {
+    fn pack(rows: &[u16], width: usize, bits: u8, refine: bool) -> Result<Self> {
+        let levels = (1u8 << bits) - 1;
+        let span = value_group(bits);
+        let mut axes = reserved(width + PAGE * (width / span))?;
+        for c in 0..width {
+            axes.push(Axis::fit(
+                rows.chunks_exact(2 * width).map(|row| row[c]),
+                levels,
+                refine,
+            ));
+        }
+        for row in rows.chunks_exact(2 * width) {
+            for group in row[width..].chunks_exact(span) {
+                axes.push(Axis::fit(group.iter().copied(), levels, refine));
+            }
+        }
+        let per_byte = 8 / bits as usize;
+        let mut bytes = reserved(rows.len() / per_byte)?;
+        for (r, row) in rows.chunks_exact(2 * width).enumerate() {
+            for block in 0..2 * width / per_byte {
+                let mut byte = 0;
+                for i in 0..per_byte {
+                    let c = block * per_byte + i;
+                    let axis = if c < width {
+                        c
+                    } else {
+                        width + (r * width + c - width) / span
+                    };
+                    byte |= axes[axis].encode(row[c], levels) << (bits as usize * i);
+                }
+                bytes.push(byte);
+            }
+        }
+        Ok(Self { bytes, axes })
+    }
+
+    fn group(
+        &self,
+        bits: u8,
+        width: usize,
+        row: usize,
+        start: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) {
+        let mask = (1u8 << bits) - 1;
+        let lanes = 8 / bits as usize;
+        let code = |i: usize| (self.bytes[i / lanes] >> (i % lanes * bits as usize)) & mask;
+        let base = 2 * row * width + start;
+        let span = value_group(bits);
+        for (i, (key, val)) in k.iter_mut().zip(v.iter_mut()).enumerate() {
+            *key = self.axes[start + i].decode(code(base + i));
+            *val =
+                self.axes[width + (row * width + start + i) / span].decode(code(base + width + i));
+        }
+    }
+}
+
+pub(super) struct PagedKv {
+    pages: Vec<Vec<u16>>,
+    packed: Vec<Packed>,
+    bits: u8,
+    refine: bool,
+    keep_pages: usize,
+    width: usize,
+    limit: usize,
+    len: usize,
+}
+
+impl PagedKv {
+    pub fn projected_bytes(width: usize, limit: usize, batch: usize) -> Result<usize> {
+        Self::estimate(width, limit, mode()?, batch)
+    }
+    fn estimate(width: usize, limit: usize, bits: u8, batch: usize) -> Result<usize> {
+        if width == 0
+            || limit == 0
+            || !(1..=MAX_BATCH).contains(&batch)
+            || !matches!(bits, 2 | 4 | 16)
+            || (bits != 16 && !width.is_multiple_of(value_group(bits)))
+        {
+            return Err("invalid KV shape or compression format".into());
+        }
+        let pages = limit.div_ceil(PAGE);
+        let full = if bits == 16 {
+            pages
+        } else {
+            pages.min(keep(batch, bits))
+        };
+        let cold = packed_pages(limit, bits);
+        let bytes = (|| {
+            let directory = pages.checked_mul(size_of::<Vec<u16>>())?;
+            let hot = full
+                .checked_mul(2 * PAGE * size_of::<u16>())?
+                .checked_mul(width)?;
+            let extra = if cold == 0 {
+                0
+            } else {
+                let per_channel = 2 * PAGE * bits as usize / 8 + size_of::<Axis>();
+                let data = per_channel.checked_mul(width)?;
+                let axes = (width / value_group(bits)).checked_mul(PAGE * size_of::<Axis>())?;
+                data.checked_add(axes)?
+                    .checked_add(size_of::<Packed>())?
+                    .checked_mul(cold)?
+            };
+            directory.checked_add(hot)?.checked_add(extra)
+        })();
+        bytes
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| "KV page size overflow".into())
+    }
+
+    pub fn new(width: usize, limit: usize, batch: usize) -> Result<Self> {
+        static REFINE: OnceLock<bool> = OnceLock::new();
+        let mut cache = Self::with_bits(width, limit, mode()?, batch)?;
+        cache.refine = cache.compressed()
+            && *REFINE.get_or_init(|| std::env::var("ML2_KV_REFINE").as_deref() == Ok("1"));
+        Ok(cache)
+    }
+    pub(super) fn with_bits(width: usize, limit: usize, bits: u8, batch: usize) -> Result<Self> {
+        Self::estimate(width, limit, bits, batch)?;
+        let cold = packed_pages(limit, bits);
+        Ok(Self {
+            pages: reserved(limit.div_ceil(PAGE))?,
+            packed: reserved(cold)?,
+            bits,
+            refine: false,
+            keep_pages: keep(batch, bits),
+            width,
+            limit,
+            len: 0,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn compressed(&self) -> bool {
+        self.bits != 16
+    }
+    pub fn visible_packed(&self, visible: usize) -> usize {
+        packed_pages(visible, self.bits)
+    }
+    pub fn has_first_page(&self) -> bool {
+        self.pages.first().is_some_and(|page| !page.is_empty())
+    }
+    // KV2 uses standard FP16 attention through the last wholly warm prefix.
+    // Decide from the query's own visibility even if a later query in this
+    // batch packed the first page. KV4 retains its existing tiled contract.
+    pub fn exact_prefix(&self, visible: usize) -> bool {
+        self.bits == 16 || (self.bits == 2 && self.visible_packed(visible) == 0)
+    }
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn push(&mut self, key: &[f32], value: &[f32]) -> Result<()> {
+        if self.len >= self.limit || key.len() != self.width || value.len() != self.width {
+            return Err("KV capacity or row shape mismatch".into());
+        }
+        let index = self.len / PAGE;
+        if index == self.pages.len() {
+            let page = if self.compressed() && index >= self.keep_pages {
+                let mut recycled = std::mem::take(&mut self.pages[index - self.keep_pages]);
+                recycled.clear();
+                recycled
+            } else {
+                reserved(2 * PAGE * self.width)?
+            };
+            self.pages.push(page);
+        }
+        let page = &mut self.pages[index];
+        let start = page.len();
+        for &x in key.iter().chain(value) {
+            match encode_half(x) {
+                Ok(bits) => page.push(bits),
+                Err(e) => {
+                    page.truncate(start);
+                    return Err(e.into());
+                }
+            }
+        }
+        if self.visible_packed(self.len + 1) > self.packed.len() {
+            let source = &self.pages[self.packed.len()];
+            match Packed::pack(source, self.width, self.bits, self.refine) {
+                Ok(p) => self.packed.push(p),
+                Err(e) => {
+                    self.pages[index].truncate(start);
+                    return Err(e);
+                }
+            }
+        }
+        self.len += 1;
+        Ok(())
+    }
+    /// Each query selects its own causal representation, even if later tokens
+    /// in a batch have already triggered compression of its most recent page.
+    pub fn group(
+        &self,
+        page: usize,
+        row: usize,
+        compressed: bool,
+        start: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) -> Result<()> {
+        if compressed {
+            self.packed[page].group(self.bits, self.width, row, start, k, v);
+        } else {
+            let base = row * 2 * self.width + start;
+            let data = &self.pages[page];
+            if data.len() < base + self.width + v.len() {
+                return Err("expired FP16 KV row".into());
+            }
+            for (i, (key, val)) in k.iter_mut().zip(v.iter_mut()).enumerate() {
+                *key = unpack(data[base + i]);
+                *val = unpack(data[base + self.width + i]);
+            }
+        }
+        Ok(())
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&[u16], &[u16])> {
+        // Never silently skip recycled pages when a caller requests a stale prefix.
+        debug_assert!(self.has_first_page() || self.len == 0);
+        let width = self.width;
+        self.pages
+            .iter()
+            .flat_map(move |p| p.chunks_exact(2 * width))
+            .map(move |row| row.split_at(width))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_accounting_rounds_up_and_checks_overflow() {
+        let one = 64 * 2 * PAGE * size_of::<u16>() + size_of::<Vec<u16>>();
+        for n in [1, PAGE - 1, PAGE, PAGE + 1, 8191, 8192] {
+            assert_eq!(
+                PagedKv::estimate(64, n, 16, MAX_BATCH).unwrap(),
+                one * n.div_ceil(PAGE)
+            );
+        }
+        for (width, n) in [(0, 1), (1, 0), (usize::MAX, 1), (64, usize::MAX)] {
+            assert!(PagedKv::with_bits(width, n, 16, MAX_BATCH).is_err());
+        }
+    }
+
+    #[test]
+    fn causal_iteration_and_rollback_at_page_boundary() {
+        let mut kv = PagedKv::with_bits(2, PAGE + 1, 16, MAX_BATCH).unwrap();
+        assert!(kv.pages.is_empty());
+        assert!(kv.push(&[1.], &[1., 2.]).is_err());
+        assert!(kv.pages.is_empty());
+        for i in 0..=PAGE {
+            let f = i as f32;
+            if i == PAGE {
+                assert!(kv.push(&[f, -f], &[1., f32::NAN]).is_err());
+                assert_eq!((kv.len(), kv.iter().count()), (PAGE, PAGE));
+            }
+            kv.push(&[f, -f], &[f + 1., f + 2.]).unwrap();
+            assert_eq!(kv.pages.len(), i / PAGE + 1);
+            assert_eq!(kv.iter().count(), i + 1);
+        }
+        assert!(kv.push(&[0.; 2], &[0.; 2]).is_err());
+        assert_eq!(kv.len(), PAGE + 1);
+        for (i, (k, v)) in kv.iter().enumerate() {
+            let f = i as f32;
+            assert_eq!(k, &[encode_half(f).unwrap(), encode_half(-f).unwrap()]);
+            assert_eq!(
+                v,
+                &[encode_half(f + 1.).unwrap(), encode_half(f + 2.).unwrap()]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod compressed_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_payload_and_directory_bound_peak_across_recycling() {
+        for bits in [2, 4] {
+            for batch in [1, 32, MAX_BATCH] {
+                for limit in [1, 47, 48, 49, 176, 177, 271, 272, 273, 8192] {
+                    let mut kv = PagedKv::with_bits(64, limit, bits, batch).unwrap();
+                    let projected = PagedKv::estimate(64, limit, bits, batch).unwrap();
+                    for t in 0..limit {
+                        if t % PAGE == 0 {
+                            assert!(kv.push(&[f32::NAN; 64], &[1.; 64]).is_err());
+                            assert_eq!(kv.len(), t);
+                        }
+                        kv.push(&[t as f32; 64], &[1.; 64]).unwrap();
+                    }
+                    let actual = kv.pages.capacity() * size_of::<Vec<u16>>()
+                        + kv.pages.iter().map(|v| v.capacity() * 2).sum::<usize>()
+                        + kv.packed.capacity() * size_of::<Packed>()
+                        + kv.packed
+                            .iter()
+                            .map(|p| p.bytes.capacity() + p.axes.capacity() * size_of::<Axis>())
+                            .sum::<usize>();
+                    assert_eq!(actual, projected);
+                    if limit == 8192 {
+                        assert!(actual * 2 < PagedKv::estimate(64, limit, 16, batch).unwrap());
+                    }
+                }
+            }
+            assert!(PagedKv::with_bits(33, 99, bits, 32).is_err());
+            assert!(PagedKv::estimate(usize::MAX - 31, usize::MAX, bits, 32).is_err());
+        }
+    }
+
+    #[test]
+    fn two_bit_history_keeps_recent_rows_and_separates_value_outliers() {
+        let mut kv = PagedKv::with_bits(64, 288, 2, 32).unwrap();
+        let mut k = [0.; 64];
+        let mut v = [0.; 64];
+        for t in 0..288 {
+            // First and second half of every 32-value region have very
+            // different ranges. Each is exactly representable on its own.
+            let values = std::array::from_fn::<_, 64, _>(|c| {
+                (c / 16) as f32 * 128. + (c % 4) as f32 + t as f32
+            });
+            kv.push(&[t as f32; 64], &values).unwrap();
+        }
+        assert_eq!(kv.visible_packed(271), 0);
+        assert_eq!(kv.visible_packed(272), 1);
+        assert_eq!(kv.visible_packed(287), 1);
+        assert_eq!(kv.visible_packed(288), 2);
+        assert_eq!(kv.packed.len(), 2);
+        assert_eq!(kv.packed[0].bytes.len(), 2 * 64 * PAGE / 4);
+        for page in 0..2 {
+            // Page 0 row 1 is between key levels. Earlier queries still
+            // access the exact row in a batch that crossed compression.
+            let base = (page * PAGE) as f32;
+            kv.group(page, 1, false, 0, &mut k, &mut v).unwrap();
+            assert_eq!(k, [base + 1.; 64]);
+            kv.group(page, 1, true, 0, &mut k, &mut v).unwrap();
+            assert_eq!(k, [base; 64]);
+            for (c, x) in v.iter().enumerate() {
+                assert_eq!(*x, (c / 16) as f32 * 128. + (c % 4) as f32 + base + 1.);
+            }
+            kv.group(page, 0, true, 32, &mut k[..32], &mut v[..32])
+                .unwrap();
+            assert_eq!(k[..32], [base; 32]);
+            assert_eq!(v[0], 256. + base);
+            assert_eq!(v[31], 387. + base);
+        }
+    }
+
+    #[test]
+    fn refinement_reduces_cold_page_error_without_payload_growth() {
+        let mut rows = vec![];
+        for t in 0..PAGE {
+            for i in 0..128 {
+                let x = if i == 0 {
+                    2.
+                } else {
+                    ((i + t * 3) % 19) as f32 / 7.
+                };
+                rows.push(encode_half(x).unwrap());
+            }
+        }
+        for bits in [2, 4] {
+            let base = Packed::pack(&rows, 64, bits, false).unwrap();
+            let refined = Packed::pack(&rows, 64, bits, true).unwrap();
+            assert_eq!(base.bytes.len(), refined.bytes.len());
+            assert_eq!(base.axes.len(), refined.axes.len());
+            let errors = |p: &Packed| {
+                let mut sum = [0f64; 2];
+                for (r, row) in rows.as_chunks::<128>().0.iter().enumerate() {
+                    let (mut k, mut v) = ([0.; 64], [0.; 64]);
+                    p.group(bits, 64, r, 0, &mut k, &mut v);
+                    assert_eq!(k[0], 2.);
+                    for (i, (&x, y)) in row.iter().zip(k.into_iter().chain(v)).enumerate() {
+                        sum[i / 64] += (f64::from(unpack(x)) - f64::from(y)).powi(2);
+                    }
+                }
+                sum
+            };
+            let before = errors(&base);
+            let after = errors(&refined);
+            eprintln!("kv_bits={bits} squared_error_before={before:?} after={after:?}");
+            assert!(after[0] < before[0] && after[1] < before[1]);
+        }
+    }
+
+    #[test]
+    fn asymmetric_axes_include_constant_groups_and_bounds() {
+        for bits in [2, 4] {
+            let limit = residual(bits) + PAGE;
+            let mut kv = PagedKv::with_bits(64, limit, bits, 32).unwrap();
+            for t in 0..limit {
+                let k: [f32; 64] = std::array::from_fn(|c| {
+                    if c == 1 {
+                        -2.
+                    } else {
+                        c as f32 * 32. + t as f32
+                    }
+                });
+                let v: [f32; 64] = std::array::from_fn(|c| {
+                    if c < 32 {
+                        c as f32 - t as f32 * 128.
+                    } else {
+                        5.
+                    }
+                });
+                kv.push(&k, &v).unwrap();
+            }
+            for t in 0..16 {
+                let (mut k, mut v) = ([0.; 64], [0.; 64]);
+                kv.group(0, t, true, 0, &mut k, &mut v).unwrap();
+                let step = 1.0 / ((1 << bits) - 1) as f32;
+                for c in 0..64 {
+                    if c == 1 {
+                        assert_eq!(k[c], -2.);
+                    } else {
+                        assert!((k[c] - (c * 32 + t) as f32).abs() <= 7.5 * step + 0.001);
+                    }
+                    if c >= 32 {
+                        assert_eq!(v[c], 5.);
+                    } else {
+                        assert!((v[c] - (c as f32 - t as f32 * 128.)).abs() <= 15.5 * step + 0.001);
+                    }
+                }
+            }
+        }
+    }
+}

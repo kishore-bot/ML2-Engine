@@ -1,0 +1,453 @@
+//! Step-wise CPU execution for the shared runtime's verified chat profiles.
+use super::{Cache, CpuSettings, Model, Phases, Result, Tokenizer, document};
+use crate::resources::{WEIGHT_HEADROOM, available_memory};
+use std::{path::Path, sync::Arc};
+
+/// Hard bound for the dynamic request API. Normal app opens still cap at 32.
+pub const MAX_BATCH: usize = 128;
+
+/// The shared runtime can keep reading this vocabulary while a request runs.
+pub struct RequestVocabulary {
+    tokenizer: Arc<Tokenizer>,
+    eos: usize,
+    template: Template,
+}
+
+#[derive(Clone, Copy)]
+enum Template {
+    Smol,
+    Lfm,
+    Qwen {
+        end_of_text: usize,
+        think: usize,
+        end_think: usize,
+    },
+}
+
+impl RequestVocabulary {
+    pub fn stop_ids(&self) -> Vec<usize> {
+        let mut ids = match self.template {
+            Template::Smol => vec![self.eos, 0, 4],
+            Template::Lfm => vec![self.eos, 2],
+            Template::Qwen { end_of_text, .. } => vec![self.eos, end_of_text],
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    pub fn chat_tokens(&self, user: &str) -> Result<Vec<usize>> {
+        if user.contains('\0') {
+            return Err("NUL in document".into());
+        }
+        let mut ids = document::chat_ids(&self.tokenizer, user, true)?;
+        // Qwen3's bundled enable_thinking=false template appends an empty
+        // reasoning turn. Only the runtime inserts these control tokens.
+        if let Template::Qwen {
+            think, end_think, ..
+        } = self.template
+        {
+            let separator = self.tokenizer.encode_part("\n\n", false)?;
+            ids.push(think);
+            ids.extend_from_slice(&separator);
+            ids.push(end_think);
+            ids.extend(separator);
+        }
+        Ok(ids)
+    }
+
+    pub fn tokenize(&self, text: &str, limit: usize) -> Result<Vec<usize>> {
+        if text.is_empty() || text.len() > 1 << 20 {
+            return Err("prompt must contain 1..1048576 bytes".into());
+        }
+        let ids = self.tokenizer.encode_part_with_fallback(text, true, true)?;
+        if ids.is_empty() || ids.len() > limit {
+            return Err("tokenized prompt is empty or exceeds the context budget".into());
+        }
+        Ok(ids)
+    }
+
+    pub fn piece(&self, id: usize) -> Option<&[u8]> {
+        // llama.cpp recognizes these generation markers as control tokens
+        // even when the underlying GGUF type marks them as user-defined.
+        if self.is_end(id) && self.tokenizer.piece(id).is_some() {
+            return Some(&[]);
+        }
+        self.tokenizer.visible_piece(id)
+    }
+
+    pub fn is_end(&self, id: usize) -> bool {
+        id == self.eos
+            || match self.template {
+                Template::Smol => matches!(id, 0 | 4),
+                Template::Lfm => id == 2,
+                Template::Qwen { end_of_text, .. } => id == end_of_text,
+            }
+    }
+}
+
+/// One sequence with private attention, convolution, and logit state.
+pub struct RequestContext<'a> {
+    model: &'a mut Model,
+    states: Vec<Cache>,
+    workspace: super::BatchWorkspace,
+    context: usize,
+    batch: usize,
+    position: usize,
+    ids: Vec<usize>,
+    hidden: Option<Vec<f32>>,
+    scores: Vec<f32>,
+    failed: bool,
+}
+
+impl Model {
+    /// Verify the checkpoints before request admission decides whether to
+    /// retain a full weight copy. Until then the reader uses two bounded tiles.
+    pub fn open_for_requests(path: &Path, tile: usize, cpu: CpuSettings) -> Result<Self> {
+        let mut model = Self::open_with_cpu(path, tile, 0, cpu)?;
+        model.retain_weights = true;
+        Ok(model)
+    }
+
+    /// Keep the verified bytes during the initial hash pass when RAM permits.
+    /// Recheck the actual sequence workspace before the first evaluation.
+    pub fn open_for_session(
+        path: &Path,
+        tile: usize,
+        cpu: CpuSettings,
+        reserve: u64,
+        stream: bool,
+    ) -> Result<Self> {
+        let budget = if stream {
+            0
+        } else {
+            let headroom = reserve
+                .max(WEIGHT_HEADROOM)
+                .saturating_add((tile as u64).saturating_mul(2));
+            let free = available_memory().unwrap_or(0).saturating_sub(headroom);
+            // Never preallocate arbitrary file sizes before identity is known.
+            free.min(1 << 30) as usize
+        };
+        let mut model = Self::open_with_cpu(path, tile, budget, cpu)?;
+        model.retain_weights = !stream;
+        let mib = std::env::var("ML2_RESIDENT_MIB").ok();
+        model.reader.partial.configure(mib.as_deref())?;
+        Ok(model)
+    }
+
+    /// Select the instruction template for each digest-pinned checkpoint.
+    pub fn request_vocabulary(&self) -> Result<RequestVocabulary> {
+        if !self.instruct {
+            return Err("checkpoint has no verified instruction template".into());
+        }
+        let template = match self.arch.as_str() {
+            "lfm2" => Template::Lfm,
+            "llama" => Template::Smol,
+            "qwen3" if self.eos == self.tokenizer.control_id("<|im_end|>")? => Template::Qwen {
+                end_of_text: self.tokenizer.control_id("<|endoftext|>")?,
+                think: self.tokenizer.control_id("<think>")?,
+                end_think: self.tokenizer.control_id("</think>")?,
+            },
+            _ => return Err("checkpoint has no verified instruction template".into()),
+        };
+        Ok(RequestVocabulary {
+            tokenizer: Arc::clone(&self.tokenizer),
+            eos: self.eos,
+            template,
+        })
+    }
+
+    pub fn request_context_limit(&self) -> usize {
+        self.context
+    }
+
+    /// In-memory copies of model data and prompt state, separate from request workspace.
+    pub fn retained_bytes(&self) -> u64 {
+        self.reclaimable_bytes() + self.hot.bytes as u64
+    }
+
+    pub fn reclaimable_bytes(&self) -> u64 {
+        self.reader.resident.capacity() as u64
+            + self.reader.partial.bytes() as u64
+            + self.reader.panels.bytes() as u64
+            + self
+                .reader
+                .accelerator
+                .as_ref()
+                .map_or(0, |gpu| gpu.backend.bytes() as u64)
+    }
+
+    /// The backend belongs to this verified model and is dropped on trim.
+    pub fn set_q5_backend(&mut self, backend: Box<dyn super::Q5Backend>) {
+        self.reader.panels.configure(0);
+        self.reader.accelerator = Some(super::accelerator::Accelerator::new(backend));
+    }
+    /// Configure CPU panels independently of the optional accelerator.
+    pub fn set_repack_budget(&mut self, bytes: usize) {
+        if bytes != 0 {
+            self.reader.accelerator = None;
+        }
+        self.reader.panels.configure(bytes);
+    }
+
+    pub fn repacked_bytes(&self) -> usize {
+        self.reader.panels.bytes()
+    }
+
+    pub fn request_workspace(&self, context: usize, batch: usize) -> Result<u64> {
+        self.check_shape(context, batch)?;
+        let (state, scratch) = self.sequence_bytes(context, batch)?;
+        // The capture buffer and, with split decode, the temporary head row.
+        let scores = (self.tokenizer.size() * 2 * size_of::<f32>()) as u64;
+        state
+            .checked_add(
+                scratch
+                    .checked_mul(batch as u64)
+                    .ok_or("scratch cost overflow")?,
+            )
+            .and_then(|n| n.checked_add(scores))
+            .and_then(|n| n.checked_add(self.reader.tile_bytes() as u64))
+            .ok_or_else(|| "request cost overflow".into())
+    }
+
+    fn check_shape(&self, context: usize, batch: usize) -> Result<()> {
+        if !(1..=self.context).contains(&context) {
+            return Err(format!(
+                "context must be in 1..={} for this checkpoint",
+                self.context
+            ));
+        }
+        if !(1..=MAX_BATCH.min(context)).contains(&batch) {
+            return Err("expected a prefill batch of 1 to 128 within the context".into());
+        }
+        Ok(())
+    }
+
+    pub fn open_request(
+        &mut self,
+        context: usize,
+        batch: usize,
+        threads: usize,
+        reserve_bytes: u64,
+    ) -> Result<RequestContext<'_>> {
+        let workspace = self.request_workspace(context, batch)?;
+        if threads == 0 {
+            return Err("request needs at least one thread".into());
+        }
+        self.prepare_request_weights(workspace, reserve_bytes)?;
+        let resident = self.weights_resident();
+        if let Some(gpu) = self.reader.accelerator.as_mut() {
+            gpu.floor = reserve_bytes.saturating_add(workspace).max(WEIGHT_HEADROOM);
+            let remaining = gpu.backend.budget().saturating_sub(gpu.backend.bytes()) as u64;
+            if !resident
+                || available_memory().is_none_or(|free| free < gpu.floor.saturating_add(remaining))
+            {
+                self.reader.accelerator = None;
+            }
+        }
+        if self.weights_resident() && self.reader.panels.enabled() {
+            self.reader
+                .panels
+                .begin(available_memory(), workspace.saturating_add(reserve_bytes));
+        }
+        let states = self.fresh_state(context, batch)?;
+        self.reader.begin_request()?;
+        self.hot.begin_request();
+        self.reader.capture = None;
+        self.reader.timer.phases = Phases::default();
+        if self.reader.timer.enabled {
+            self.pool.timing = Some(Default::default());
+        }
+
+        let mut request = RequestContext {
+            model: self,
+            states,
+            workspace: super::BatchWorkspace::default(),
+            context,
+            batch,
+            position: 0,
+            ids: Vec::with_capacity(batch),
+            hidden: None,
+            scores: Vec::new(),
+            failed: false,
+        };
+        request.set_threads(threads);
+        Ok(request)
+    }
+
+    fn prepare_request_weights(&mut self, workspace: u64, reserve: u64) -> Result<()> {
+        let needed = workspace
+            .checked_add(reserve)
+            .ok_or("request cost overflow")?;
+        let mut available = available_memory();
+        if (self.weights_resident() || self.reader.partial.bytes() != 0)
+            && available.is_none_or(|bytes| bytes < needed)
+        {
+            self.reader.discard_resident();
+            available = available_memory();
+        }
+        let Some(available) = available else {
+            self.reader.partial.clear();
+            return Ok(());
+        };
+        if available < needed {
+            return Err("insufficient memory for KV, scratch and reserve".into());
+        }
+        if self.retain_weights
+            && !self.weights_resident()
+            && available.saturating_sub(needed.max(WEIGHT_HEADROOM)) >= self.file_bytes
+            && let Ok(length) = usize::try_from(self.file_bytes)
+        {
+            self.reader.retain(length);
+        }
+        if !self.weights_resident() && self.reader.partial.ceiling != 0 {
+            self.reader.partial.admit(available, needed, reserve);
+        }
+        Ok(())
+    }
+}
+
+impl RequestContext<'_> {
+    /// Pause dispatch at a completed batch boundary. Keep the device allocation
+    /// visible to accounting, pressure handling and normal request cleanup.
+    pub fn enable_accelerator(&mut self, enabled: bool) {
+        if let Some(gpu) = self.model.reader.accelerator.as_mut() {
+            gpu.enabled = enabled;
+        }
+    }
+    pub fn evaluate(&mut self, ids: &[i32]) -> Result<()> {
+        self.evaluate_chunk(ids, true)
+    }
+    /// Append state for an intermediate prompt batch. It cannot be scored.
+    /// Use evaluate for the last prompt batch and each generated token.
+    pub fn append_prefix(&mut self, ids: &[i32]) -> Result<()> {
+        self.evaluate_chunk(ids, false)
+    }
+    fn evaluate_chunk(&mut self, ids: &[i32], predict: bool) -> Result<()> {
+        if self.failed {
+            return Err("context stopped after a model evaluation error".into());
+        }
+        if ids.is_empty() || ids.len() > self.batch || ids.len() > self.context - self.position {
+            return Err("token batch is empty, too large, or would exceed the context".into());
+        }
+        let size = self.model.tokenizer.size();
+        self.ids.clear();
+        for &id in ids {
+            let id = usize::try_from(id)
+                .ok()
+                .filter(|&id| id < size)
+                .ok_or("invalid input token")?;
+            self.ids.push(id);
+        }
+        if let Some(row) = self.hidden.take() {
+            self.workspace.recycle(row);
+        }
+        self.scores.clear();
+        match self
+            .model
+            .hidden(&self.ids, &mut self.states, &mut self.workspace, predict)
+        {
+            Ok(hidden) => {
+                if predict {
+                    self.hidden = Some(hidden);
+                } else {
+                    self.workspace.recycle(hidden);
+                }
+                self.position += ids.len();
+                Ok(())
+            }
+            Err(error) => {
+                // A layer may have appended some positions before failing.
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Consume the last hidden row without materializing a second vocabulary
+    /// vector. Call evaluate again before requesting another prediction.
+    pub fn greedy_token(&mut self) -> Result<usize> {
+        let mut hidden = self.hidden.take().ok_or("no hidden state available")?;
+        let result = self.model.head(&mut hidden);
+        self.workspace.recycle(hidden);
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn logits(&mut self) -> Result<&[f32]> {
+        let size = self.model.tokenizer.size();
+        if self.hidden.is_some() {
+            self.scores
+                .try_reserve_exact(size)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(mut hidden) = self.hidden.take() {
+            self.model.reader.capture = Some(std::mem::take(&mut self.scores));
+            let result = self.model.head(&mut hidden);
+            self.workspace.recycle(hidden);
+            self.scores = self.model.reader.capture.take().unwrap_or_default();
+            if let Err(error) = result {
+                self.scores.clear();
+                self.failed = true;
+                return Err(error);
+            }
+        }
+        if self.scores.len() != size {
+            return Err("no logits available for this context".into());
+        }
+        Ok(&self.scores)
+    }
+
+    /// Split the counters at a token boundary without disturbing sequence state.
+    pub fn take_profile(&mut self) -> Option<Phases> {
+        let timer = &mut self.model.reader.timer;
+        timer.enabled.then(|| {
+            let mut phases = std::mem::take(&mut timer.phases);
+            phases.pool_threads = self.model.pool.threads();
+            phases.pinned_workers = self.model.pool.pinned();
+            if let Some(workers) = &mut self.model.pool.timing {
+                phases.workers = std::mem::take(workers);
+            }
+            phases
+        })
+    }
+
+    pub fn worker_ids(&self) -> Vec<i32> {
+        self.model.pool.worker_ids()
+    }
+    pub fn set_threads(&mut self, threads: usize) {
+        let settings = self.model.cpu.settings();
+        let threads = threads.max(1);
+        if settings.threads != threads {
+            self.model.set_cpu(CpuSettings {
+                threads,
+                ..settings
+            });
+        }
+    }
+
+    pub fn weight_bytes_read(&self) -> u64 {
+        self.model.reader.bytes as u64
+    }
+
+    pub fn release_reclaimable_weights(&mut self) {
+        self.model.reader.discard_resident();
+    }
+
+    pub fn kernel_settings(&self) -> String {
+        let settings = self.model.cpu.settings();
+        format!(
+            "threads={},attention_min={},decode_split={},multi_token_kernel={}",
+            self.model.pool.threads(),
+            settings.attention_min,
+            settings.decode_split,
+            settings.multi_token_kernel
+        )
+    }
+}
+
+impl Drop for RequestContext<'_> {
+    fn drop(&mut self) {
+        self.enable_accelerator(true);
+        self.model.reader.clear_head_scratch();
+    }
+}

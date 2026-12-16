@@ -1,0 +1,42 @@
+[
+  {
+    "config": "arm_config decode=0 gemm=0 cache=0 l1_bytes=0",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "scores": [
+      "12882193134233209709",
+      "455103196268406059"
+    ]
+  },
+  {
+    "config": "arm_config decode=1 gemm=0 cache=0 l1_bytes=0",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "scores": [
+      "12882193134233209709",
+      "455103196268406059"
+    ]
+  },
+  {
+    "config": "arm_config decode=0 gemm=1 cache=0 l1_bytes=0",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "scores": [
+      "12882193134233209709",
+      "455103196268406059"
+    ]
+  },
+  {
+    "config": "arm_config decode=0 gemm=0 cache=1 l1_bytes=49152",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "scores": [
+      "12882193134233209709",
+      "455103196268406059"
+    ]
+  },
+  {
+    "config": "arm_config decode=1 gemm=1 cache=1 l1_bytes=49152",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "scores": [
+      "12882193134233209709",
+      "455103196268406059"
+    ]
+  }
+]

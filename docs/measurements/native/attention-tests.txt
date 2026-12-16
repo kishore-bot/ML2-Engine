@@ -1,0 +1,15 @@
+
+running 10 tests
+test profiles::attention::arm::tests::neon_scores_match_scalar_order ... ok
+test profiles::attention::arm::tests::round_trip_and_overflow ... ok
+test profiles::attention::batched_queries_cannot_see_future_pages ... ok
+test profiles::attention::parallel_decode_preserves_group_order_and_reuses_output ... ok
+test profiles::attention::tests::benchmark_8k_grouped ... ignored, host microbenchmark
+test profiles::attention::tests::fp32_stays_stable_across_pages_and_rescales ... ok
+test profiles::attention::tests::last_position_and_multiple_groups_match_head_scans ... ok
+test profiles::attention::tile::tests::compressed_queries_are_batch_independent_across_visibility_boundaries ... ok
+test profiles::attention::tile::tests::last_of_8192_tokens_normalizes_across_evicted_pages ... ok
+test profiles::attention::tile::tests::tiled_group_splits_match_streaming_fp32_with_causal_tails ... ok
+
+test result: ok. 9 passed; 0 failed; 1 ignored; 0 measured; 37 filtered out; finished in 0.19s
+

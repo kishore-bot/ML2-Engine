@@ -1,0 +1,12 @@
+The store was originally scheduled for 8 May. A storm delayed the move. The team approved 12 May. It has 20 desks.
+A storm delayed the move, and the team approved 12 May, and the store has 20 desks.
+load_ms=2216.00 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d
+summary_mode=edited_generation
+The team initially planned a 5 July move. A storm delayed the opening. The team approved 19 July. The new site has 36 desks.
+A storm delayed the opening, and the team approved 19 July, and the new site has 36 desks.
+load_ms=1979.26 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d
+summary_mode=edited_generation
+The new library was originally scheduled to open on 3 May. Delivery delays for the shelves forced a change. The committee approved 17 May as the new opening date. The library will lend 24 laptops to students.
+However, due to delivery delays, the committee approved 17 May as the new opening date, and the library will lend 24 laptops to students.
+load_ms=2445.67 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d
+summary_mode=edited_generation

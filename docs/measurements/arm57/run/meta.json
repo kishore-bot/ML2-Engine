@@ -1,0 +1,38 @@
+{
+  "start": "2026-12-16T13:44:25+05:30",
+  "device": "A059P\r\nSM7635\r\n37\r\n  AC powered: false\r\n  USB powered: true\r\n  Wireless powered: false\r\n  Dock powered: false\r\n  level: 76\r\n  temperature: 310\r\n  Capacity level: -1\r\n",
+  "hashes": {
+    "qwen.gguf": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+    "lfm.gguf": "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+    "smol.gguf": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+    "ref-i8mm": "423c6f57117b5109adddd02c2a94889d1687c335325a45c0e348c9eccf80459a",
+    "ml2": "901a54f77296ca0929a4de65b8901187418ada049c9a1f8f6d9b6a0efa15af74"
+  },
+  "cases": {
+    "short": [
+      "The board voted to",
+      12
+    ],
+    "sequence": [
+      "Counting in ascending order: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,",
+      32
+    ],
+    "memo": [
+      "Meeting notes. The new library was originally scheduled to open on 3 May. Delivery delays for the shelves forced a change. The committee approved 17 May as the new opening date. The library will lend 24 laptops to students. The library staff will provide free training to students every Saturday. A report on progress will be published at the end of the month. A summary of the decision and reasons follows.\n\nThe library",
+      32
+    ]
+  },
+  "batch": 32,
+  "context": 1024,
+  "threads": 4,
+  "cutoff": 42,
+  "switches": [
+    "ML2_ARM_ATTN_PAIR",
+    "ML2_ARM_Q5PAIR",
+    "ML2_LAST_ONLY",
+    "ML2_ARM_LAYOUT"
+  ],
+  "status": "completed",
+  "end": "2026-12-16T14:04:25+05:30",
+  "seconds": 1200.0
+}

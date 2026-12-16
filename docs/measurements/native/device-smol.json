@@ -1,0 +1,97 @@
+{
+  "device": [
+    "soc=SM7635",
+    "abi=arm64-v8a",
+    "sdk=37",
+    "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb paca pacg dcpodp flagm2 frint i8mm bf16 dgh bti ecv afp",
+    "Cpus_allowed_list:\t0-7",
+    "MemTotal:        7607072 kB",
+    "MemAvailable:    3092540 kB",
+    "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq=1804800",
+    "/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq=1804800",
+    "/sys/devices/system/cpu/cpu2/cpufreq/cpuinfo_max_freq=1804800",
+    "/sys/devices/system/cpu/cpu3/cpufreq/cpuinfo_max_freq=1804800",
+    "/sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_max_freq=2400000",
+    "/sys/devices/system/cpu/cpu5/cpufreq/cpuinfo_max_freq=2400000",
+    "/sys/devices/system/cpu/cpu6/cpufreq/cpuinfo_max_freq=2400000",
+    "/sys/devices/system/cpu/cpu7/cpufreq/cpuinfo_max_freq=2496000"
+  ],
+  "workload": "short",
+  "requested_sustain": null,
+  "trials": [
+    {
+      "engine": "cpu",
+      "profile": {
+        "model_sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+        "pool_threads": {
+          "prefill": 2,
+          "decode": 2
+        },
+        "pinned_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "jobs": {
+          "prefill": 149,
+          "decode": 495
+        },
+        "shared_qkv_calls": {
+          "prefill": 30,
+          "decode": 330
+        },
+        "logits_hash": {
+          "prefill": 12882193134233209709,
+          "decode": 1341623465829803795
+        }
+      },
+      "prompt_tokens": 4,
+      "generated": 12,
+      "sha256": "4ff20fd604717eb1b419eb4be6ecc48c16003b449b5e18555d3953815b2564ea",
+      "load_ms": 150.08,
+      "ttft_ms": 51.613802,
+      "elapsed_ms": 262.035469,
+      "peak_battery_c": 35.0,
+      "post_first_tokens_s": 52.27598543832466,
+      "decode_calls": 0,
+      "prompt_sha256": "f6c133fbfbc2d30245cda32be11d3394121dd9ec11a767817541a2ec77ac3087"
+    },
+    {
+      "engine": "adreno",
+      "profile": {
+        "model_sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+        "pool_threads": {
+          "prefill": 2,
+          "decode": 2
+        },
+        "pinned_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "jobs": {
+          "prefill": 148,
+          "decode": 165
+        },
+        "shared_qkv_calls": {
+          "prefill": 30,
+          "decode": 0
+        },
+        "logits_hash": {
+          "prefill": 12882193134233209709,
+          "decode": 1341623465829803795
+        }
+      },
+      "prompt_tokens": 4,
+      "generated": 12,
+      "sha256": "4ff20fd604717eb1b419eb4be6ecc48c16003b449b5e18555d3953815b2564ea",
+      "load_ms": 149.08,
+      "ttft_ms": 71.445938,
+      "elapsed_ms": 3009.343228,
+      "peak_battery_c": 35.0,
+      "post_first_tokens_s": 3.7441744602310445,
+      "decode_calls": 1320,
+      "prompt_sha256": "f6c133fbfbc2d30245cda32be11d3394121dd9ec11a767817541a2ec77ac3087"
+    }
+  ],
+  "parity": true,
+  "sustained_pass": false
+}

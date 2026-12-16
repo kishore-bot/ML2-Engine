@@ -1,0 +1,16 @@
+tests-cortex-a53-0
+kv_bits=2 squared_error_before=[58.08125512398615, 55.96551506957299] after=[43.08471056716189, 39.47846828153767]
+kv_bits=4 squared_error_before=[2.3076048976371464, 2.4908853944770373] after=[2.1022896771106203, 2.2963829014632617]
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 39 filtered out; finished in 9.40s
+tests-cortex-a53-1
+kv_bits=2 squared_error_before=[58.08125512398615, 55.96551506957299] after=[43.08471056716189, 39.47846828153767]
+kv_bits=4 squared_error_before=[2.3076048976371464, 2.4908853944770373] after=[2.1022896771106203, 2.2963829014632617]
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 39 filtered out; finished in 10.86s
+tests-max-0
+kv_bits=2 squared_error_before=[58.08125512398615, 55.96551506957299] after=[43.08471056716189, 39.47846828153767]
+kv_bits=4 squared_error_before=[2.3076048976371464, 2.4908853944770373] after=[2.1022896771106203, 2.2963829014632617]
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 39 filtered out; finished in 11.11s
+tests-max-1
+kv_bits=2 squared_error_before=[58.08125512398615, 55.96551506957299] after=[43.08471056716189, 39.47846828153767]
+kv_bits=4 squared_error_before=[2.3076048976371464, 2.4908853944770373] after=[2.1022896771106203, 2.2963829014632617]
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 39 filtered out; finished in 9.57s

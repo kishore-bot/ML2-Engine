@@ -1,0 +1,25 @@
+[
+  {
+    "command": "ml2",
+    "output": " approve the purchase of a new 10,000 square foot\n",
+    "metrics": [
+      "battery_deci_c=340",
+      "load_ms=790.74 sha256=b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+      "battery_deci_c=340",
+      "Metrics { prompt_tokens: 5, generated: 12, ended: false, first_token: Some(158.996042ms), elapsed: 849.493229ms, workspace_bytes: 4363144, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }",
+      "battery_deci_c=340",
+      "battery_deci_c=340"
+    ]
+  },
+  {
+    "command": "ml-engine",
+    "output": " approve the purchase of a new office building in the city center\n",
+    "metrics": [
+      "battery_deci_c=340",
+      "battery_deci_c=340",
+      "{\"adaptive\":false,\"base_threads\":2,\"batch\":32,\"completed_boot_ms\":null,\"context\":256,\"decode_compute_ms\":773.077393,\"decode_steps\":11,\"device\":\"CPU\",\"elapsed_ms\":1069.886875,\"end_of_generation\":false,\"generated\":12,\"load_ms\":199,\"prefill_ms\":283.52317700000003,\"process_peak_rss_bytes\":810663936,\"prompt_tokens\":5,\"thermal_budget_changes\":0,\"trial\":1,\"ttft_ms\":292.945937}",
+      "battery_deci_c=340",
+      "battery_deci_c=340"
+    ]
+  }
+]

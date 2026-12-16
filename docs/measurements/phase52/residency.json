@@ -1,0 +1,18 @@
+[
+  {
+    "resident_mib": 0,
+    "weight_bytes_read": 517644576,
+    "retained_bytes": 140544,
+    "generated": 5,
+    "prompt_tokens": 4,
+    "output_sha256": "7cf430be4a8aedd1acbcb0b0addcf7cb41d34984b0ab4c5db5fc832f7647bffe"
+  },
+  {
+    "resident_mib": 16,
+    "weight_bytes_read": 434216736,
+    "retained_bytes": 16858880,
+    "generated": 5,
+    "prompt_tokens": 4,
+    "output_sha256": "7cf430be4a8aedd1acbcb0b0addcf7cb41d34984b0ab4c5db5fc832f7647bffe"
+  }
+]

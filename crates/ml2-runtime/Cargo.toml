@@ -1,0 +1,18 @@
+[package]
+name = "ml2-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ml2-hardware = { path = "../ml2-hardware" }
+ml2-policy = { path = "../ml2-policy" }
+ml2-decoder = { path = "../ml2-decoder" }
+tokio = { version = "1.54.2", features = ["sync"], optional = true }
+
+[features]
+ablation = ["ml2-decoder/ablation"]
+async-stream = ["dep:tokio"]
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["rt", "macros"] }

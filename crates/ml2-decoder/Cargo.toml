@@ -1,0 +1,14 @@
+[package]
+name = "ml2-decoder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+ml-tensor = { package="ml2-tensor", path="../ml2-tensor" }
+sha2 = "0.11"
+regex = "1"
+ml2-policy = { path = "../ml2-policy" }
+
+[features]
+ablation = []

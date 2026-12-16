@@ -1,0 +1,14 @@
+[package]
+name = "ml2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2 = "0.11"
+ml2-runtime = { path = "../../crates/ml2-runtime" }
+ml2-adreno = { path = "../../native/adreno", optional = true }
+
+[features]
+adreno = ["dep:ml2-adreno"]
+ablation = ["ml2-runtime/ablation"]

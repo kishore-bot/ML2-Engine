@@ -1,0 +1,86 @@
+{
+  "prompt": "The library committee approved the new date after the storm. It approved twenty new desks for the site. The board voted to approve the new policy. The board voted to approve the new policy. The board voted to approve the new policy. The board voted to approve the new policy. The board voted to",
+  "model": "SmolLM2 135M Instruct Q4_K_M",
+  "flags": "QEMU max, ML2_ARM_ATTN_BLOCK=1, 2 threads, 256 positions",
+  "runs": {
+    "exact": [
+      {
+        "best": 25312,
+        "target": 25312,
+        "target_score": 30.266165,
+        "score_hash": "25ae22a540dbf786"
+      },
+      {
+        "best": 260,
+        "target": 260,
+        "target_score": 27.72583,
+        "score_hash": "6c45d9233459aef7"
+      },
+      {
+        "best": 725,
+        "target": 725,
+        "target_score": 28.089216,
+        "score_hash": "4efd7d63323ab5d1"
+      },
+      {
+        "best": 2983,
+        "target": 253,
+        "target_score": 17.430408,
+        "score_hash": "ea814849626237ea"
+      }
+    ],
+    "base": [
+      {
+        "best": 25312,
+        "target": 25312,
+        "target_score": 30.194622,
+        "score_hash": "2f6c542100992cbd"
+      },
+      {
+        "best": 260,
+        "target": 260,
+        "target_score": 27.84475,
+        "score_hash": "b908bc3dbd517f95"
+      },
+      {
+        "best": 725,
+        "target": 725,
+        "target_score": 27.912643,
+        "score_hash": "6ce1ba515841c2a8"
+      },
+      {
+        "best": 2983,
+        "target": 253,
+        "target_score": 17.654228,
+        "score_hash": "44d81f87ff5bd23a"
+      }
+    ],
+    "refined": [
+      {
+        "best": 25312,
+        "target": 25312,
+        "target_score": 30.54129,
+        "score_hash": "2fa8499d04c86e14"
+      },
+      {
+        "best": 260,
+        "target": 260,
+        "target_score": 28.028599,
+        "score_hash": "3336a71d33e3b3db"
+      },
+      {
+        "best": 725,
+        "target": 725,
+        "target_score": 27.919846,
+        "score_hash": "fa69ad8d2e6f2103"
+      },
+      {
+        "best": 2983,
+        "target": 253,
+        "target_score": 17.424171,
+        "score_hash": "0c11ffb0d9d3a4b8"
+      }
+    ]
+  },
+  "prompt_tokens": 60
+}

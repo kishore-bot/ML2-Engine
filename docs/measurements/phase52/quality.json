@@ -1,0 +1,608 @@
+[
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "summarize",
+    "settings": {},
+    "prompt_sha256": "34571481c6f77d8eba687b278c80c8e0b10598f9dd9fc244ed8683681060a228",
+    "output": "However, due to delivery delays, the committee approved 17 May as the new opening date, and the library will lend 24 laptops to students.",
+    "prompt_tokens": 66,
+    "generated_ids": [
+      "4590",
+      "506",
+      "253",
+      "7127",
+      "282",
+      "260",
+      "1694",
+      "42",
+      "198",
+      "198",
+      "504",
+      "725",
+      "4971",
+      "436",
+      "6909",
+      "13831",
+      "288",
+      "1440",
+      "335",
+      "216",
+      "35",
+      "2405",
+      "30",
+      "1423",
+      "28",
+      "1568",
+      "288",
+      "7037",
+      "16846",
+      "28",
+      "260",
+      "8572",
+      "8159",
+      "216",
+      "33",
+      "39",
+      "2405",
+      "347",
+      "260",
+      "725",
+      "6021",
+      "3688",
+      "30",
+      "378",
+      "4971",
+      "523",
+      "20329",
+      "216",
+      "34",
+      "36",
+      "24808",
+      "288",
+      "1058",
+      "30",
+      "198",
+      "198",
+      "504",
+      "1694",
+      "2433",
+      "253",
+      "5453",
+      "9912",
+      "282",
+      "260",
+      "4971",
+      "506",
+      "4406",
+      "284",
+      "260",
+      "3710",
+      "2893",
+      "260",
+      "1363",
+      "30",
+      "657",
+      "16875",
+      "338",
+      "260",
+      "4971",
+      "523",
+      "1538",
+      "216",
+      "34",
+      "36",
+      "24808",
+      "288",
+      "1058",
+      "28",
+      "284",
+      "260",
+      "8572",
+      "8159",
+      "260",
+      "725",
+      "3688",
+      "30"
+    ],
+    "scores": [
+      "1675266435558525743",
+      "14278506284706534134"
+    ],
+    "source": "edited_generation",
+    "facts_present": true
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "summarize",
+    "settings": {},
+    "prompt_sha256": "a216b2fc72076f3115d8569eeb094c6f7aac39a87b8f9f790f2e63fd77d6f155",
+    "output": "A storm delayed the opening, the team approved 19 July, and the new site has 36 desks.",
+    "prompt_tokens": 53,
+    "generated_ids": [
+      "4590",
+      "506",
+      "253",
+      "7127",
+      "282",
+      "260",
+      "1694",
+      "42",
+      "198",
+      "198",
+      "504",
+      "2299",
+      "7083",
+      "8176",
+      "253",
+      "216",
+      "37",
+      "4185",
+      "1485",
+      "30",
+      "330",
+      "5670",
+      "14774",
+      "260",
+      "6021",
+      "30",
+      "378",
+      "2299",
+      "8159",
+      "216",
+      "33",
+      "41",
+      "4185",
+      "30",
+      "378",
+      "725",
+      "2530",
+      "553",
+      "216",
+      "35",
+      "38",
+      "36115",
+      "30",
+      "198",
+      "198",
+      "504",
+      "1694",
+      "2433",
+      "253",
+      "7127",
+      "282",
+      "260",
+      "2299",
+      "506",
+      "3791",
+      "1252",
+      "327",
+      "260",
+      "216",
+      "37",
+      "4185",
+      "1485",
+      "30",
+      "657",
+      "16875",
+      "338",
+      "260",
+      "2299",
+      "8159",
+      "216",
+      "33",
+      "41",
+      "4185",
+      "28",
+      "527",
+      "314",
+      "260",
+      "3688",
+      "282",
+      "260",
+      "1485",
+      "30",
+      "378",
+      "2299",
+      "597",
+      "16875",
+      "338",
+      "260",
+      "725",
+      "2530",
+      "553",
+      "216",
+      "35",
+      "38",
+      "36115",
+      "30"
+    ],
+    "scores": [
+      "17111722680387139715",
+      "11967168129387458619"
+    ],
+    "source": "edited_generation",
+    "facts_present": true
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "0"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 202,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "16733052942195313664",
+      "6015724693542414976"
+    ]
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "1"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 202,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "16733052942195313664",
+      "6015724693542414976"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_KV_BITS": "2"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 202,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "16733052942195313664",
+      "6015724693542414976"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "0"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 310,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "1936714992813178082",
+      "4291255724547572349"
+    ]
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "1"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 310,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "1936714992813178082",
+      "4291255724547572349"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_KV_BITS": "2"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy. The board voted",
+    "prompt_tokens": 310,
+    "generated_ids": [
+      "25312",
+      "260",
+      "725",
+      "2983",
+      "30",
+      "378",
+      "4411",
+      "17845"
+    ],
+    "scores": [
+      "16403951012845208452",
+      "3824299985072255722"
+    ],
+    "exact": false,
+    "same_tokens": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "summarize",
+    "settings": {},
+    "prompt_sha256": "34571481c6f77d8eba687b278c80c8e0b10598f9dd9fc244ed8683681060a228",
+    "output": "The new library, originally set to open on 3 May, was delayed to 17 May due to shelf delivery issues, and will lend 24 laptops to students.",
+    "prompt_tokens": 79,
+    "generated_ids": [
+      "1098",
+      "1361",
+      "10299",
+      "521",
+      "10234",
+      "2021",
+      "811",
+      "2714",
+      "884",
+      "730",
+      "528",
+      "3354",
+      "521",
+      "953",
+      "24409",
+      "811",
+      "730",
+      "1417",
+      "3354",
+      "2888",
+      "811",
+      "33065",
+      "11746",
+      "4662",
+      "521",
+      "810",
+      "1188",
+      "35478",
+      "730",
+      "1826",
+      "62697",
+      "811",
+      "2408",
+      "523"
+    ],
+    "scores": [
+      "5278048479146189744",
+      "11164018382580538641"
+    ],
+    "source": "generated",
+    "facts_present": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "summarize",
+    "settings": {},
+    "prompt_sha256": "a216b2fc72076f3115d8569eeb094c6f7aac39a87b8f9f790f2e63fd77d6f155",
+    "output": "The team rescheduled the move from 5 July to 19 July due to a storm, and the new site will accommodate 36 desks.",
+    "prompt_tokens": 67,
+    "generated_ids": [
+      "1098",
+      "3410",
+      "1039",
+      "50088",
+      "779",
+      "4876",
+      "988",
+      "730",
+      "530",
+      "5105",
+      "811",
+      "730",
+      "913",
+      "5105",
+      "2888",
+      "811",
+      "768",
+      "10320",
+      "521",
+      "810",
+      "779",
+      "1361",
+      "3475",
+      "1188",
+      "28178",
+      "730",
+      "3024",
+      "1034",
+      "2824",
+      "523"
+    ],
+    "scores": [
+      "907457596668925907",
+      "16951925858922910213"
+    ],
+    "source": "generated",
+    "facts_present": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "0"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy.",
+    "prompt_tokens": 203,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ]
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "1"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy.",
+    "prompt_tokens": 203,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_KV_BITS": "2"
+    },
+    "prompt_sha256": "4c6c1b6f8c3ecee78c0ba3b0f5f2bd4c201510a16f141859c2f258b672dc89a4",
+    "output": "approve the new policy.",
+    "prompt_tokens": 203,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "10761752056697267806",
+      "5754561976516284256"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "0"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy.",
+    "prompt_tokens": 311,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "600629572371977077",
+      "12483864432715417678"
+    ]
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_ATTN_REUSE": "1"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy.",
+    "prompt_tokens": 311,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "600629572371977077",
+      "12483864432715417678"
+    ],
+    "exact": true,
+    "same_tokens": true
+  },
+  {
+    "model": "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+    "mode": "complete",
+    "settings": {
+      "ML2_KV_BITS": "2"
+    },
+    "prompt_sha256": "b9525c70bf4de3534597415cfc74cb49d7d03737df96278fbc74148be28f0598",
+    "output": "approve the new policy.",
+    "prompt_tokens": 311,
+    "generated_ids": [
+      "51132",
+      "779",
+      "1361",
+      "5792",
+      "523"
+    ],
+    "scores": [
+      "4538785774878297140",
+      "9099002858629789070"
+    ],
+    "exact": false,
+    "same_tokens": true
+  }
+]

@@ -1,0 +1,30 @@
+[
+  {
+    "binary": "/tmp/ml2-perf/ml2-pre26",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "prompt_tokens": 2074,
+    "generated": 4,
+    "scores": [
+      "13176180461933423939",
+      "7997209431790504139"
+    ],
+    "attention_calls": [
+      "[0, 30, 1920, 0, 0]",
+      "[0, 90, 0, 0, 0]"
+    ]
+  },
+  {
+    "binary": "target/release/ml2",
+    "sha256": "4c2c3924666e6135009700543ddd91546fa8fea81b3ed2a95b33ee0b7243a495",
+    "prompt_tokens": 2074,
+    "generated": 4,
+    "scores": [
+      "13176180461933423939",
+      "7997209431790504139"
+    ],
+    "attention_calls": [
+      "[0, 30, 1920, 0, 0]",
+      "[0, 0, 90, 0, 0]"
+    ]
+  }
+]

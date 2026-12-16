@@ -1,0 +1,17 @@
+{
+  "loaded_once": true,
+  "matched_fresh_requests": [
+    {
+      "size": 41,
+      "digest": "c6a0f80e7f4d77164f1b98a2985c5a021815778a490e4b0e43ea2fbaa655f382"
+    },
+    {
+      "size": 33,
+      "digest": "89e07c4769e6531de0bab0d1f9e81b9c28b155d7f0f5d6292cedb771f22a73d2"
+    },
+    {
+      "size": 41,
+      "digest": "c6a0f80e7f4d77164f1b98a2985c5a021815778a490e4b0e43ea2fbaa655f382"
+    }
+  ]
+}

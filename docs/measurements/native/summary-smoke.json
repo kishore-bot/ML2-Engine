@@ -1,0 +1,34 @@
+[
+  {
+    "model": "smol",
+    "prompt": "Summarize the meeting notes in one sentence. Include the new opening date, the reason for the delay and the number of laptops.\n\nMeeting notes: The new library was originally scheduled to open on 3 May. Delivery delays for the shelves forced a change. The committee approved 17 May as the new opening date. The library will lend 24 laptops to students.",
+    "output": "I summarized the meeting notes in one sentence.\n",
+    "log": [
+      "battery_deci_c=380",
+      "load_ms=149.61 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+      "arm_config decode=0 gemm=0 cache=0 l1_bytes=0",
+      "battery_deci_c=380",
+      "Metrics { prompt_tokens: 88, generated: 9, ended: true, first_token: Some(742.892761ms), elapsed: 905.845886ms, workspace_bytes: 8239696, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 4, prefill: None, decode: None }",
+      "repacked_bytes=0",
+      "battery_deci_c=380",
+      "battery_deci_c=380"
+    ]
+  },
+  {
+    "model": "lfm",
+    "prompt": "Summarize the meeting notes in one sentence. Include the new opening date, the reason for the delay and the number of laptops.\n\nMeeting notes: The new library was originally scheduled to open on 3 May. Delivery delays for the shelves forced a change. The committee approved 17 May as the new opening date. The library will lend 24 laptops to students.",
+    "output": "The new library opening was delayed to 17 May due to shelf delivery issues, and it will provide 24 laptops for student use.\n",
+    "log": [
+      "battery_deci_c=380",
+      "load_ms=838.07 sha256=b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+      "arm_config decode=0 gemm=0 cache=0 l1_bytes=0",
+      "battery_deci_c=380",
+      "battery_deci_c=380",
+      "battery_deci_c=380",
+      "Metrics { prompt_tokens: 85, generated: 27, ended: true, first_token: Some(1.564771197s), elapsed: 3.11518828s, workspace_bytes: 10437472, retained_bytes: 731414336, weight_bytes_read: 0, final_threads: 4, prefill: None, decode: None }",
+      "repacked_bytes=0",
+      "battery_deci_c=380",
+      "battery_deci_c=380"
+    ]
+  }
+]

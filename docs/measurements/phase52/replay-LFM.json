@@ -1,0 +1,178 @@
+{
+  "model": "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+  "prompt_tokens": 36,
+  "steps": 8,
+  "first_activation": null,
+  "score_mismatches": 0,
+  "token_mismatches": 0,
+  "reference": [
+    {
+      "head_delta": -0.02756106306470585,
+      "best": 13815,
+      "second": 1098,
+      "margin": 2.3036136627197266,
+      "score": 17.958355,
+      "forced": 13815,
+      "target": 17.958355,
+      "hash": "747c1b424029449b"
+    },
+    {
+      "head_delta": -0.007689643025742043,
+      "best": 1334,
+      "second": 7290,
+      "margin": 7.53257942199707,
+      "score": 23.194431,
+      "forced": 1334,
+      "target": 23.194431,
+      "hash": "44fc09c76b750506"
+    },
+    {
+      "head_delta": -0.011155877694438487,
+      "best": 542,
+      "second": 526,
+      "margin": 1.8667221069335938,
+      "score": 23.363462,
+      "forced": 542,
+      "target": 23.363462,
+      "hash": "557779097e3ec201"
+    },
+    {
+      "head_delta": -0.009179446659686619,
+      "best": 523,
+      "second": 518,
+      "margin": 1.5949230194091797,
+      "score": 20.557482,
+      "forced": 523,
+      "target": 20.557482,
+      "hash": "9c65b56bab5b3ee7"
+    },
+    {
+      "head_delta": 0.005141319098466823,
+      "best": 941,
+      "second": 2989,
+      "margin": 1.601639747619629,
+      "score": 16.68182,
+      "forced": 941,
+      "target": 16.68182,
+      "hash": "2584147f36036b7b"
+    },
+    {
+      "head_delta": -0.008390494702073426,
+      "best": 7406,
+      "second": 13434,
+      "margin": 0.16367340087890625,
+      "score": 16.66713,
+      "forced": 7406,
+      "target": 16.66713,
+      "hash": "cbd7035ccf30a94e"
+    },
+    {
+      "head_delta": 0.02596409448639747,
+      "best": 8091,
+      "second": 12043,
+      "margin": 0.4748268127441406,
+      "score": 16.65414,
+      "forced": 8091,
+      "target": 16.65414,
+      "hash": "a9331bf3ac792a3a"
+    },
+    {
+      "head_delta": -0.017688517452150165,
+      "best": 811,
+      "second": 896,
+      "margin": 2.373394012451172,
+      "score": 19.998138,
+      "forced": 811,
+      "target": 19.998138,
+      "hash": "b3f4c1e9e9cf066e"
+    }
+  ],
+  "candidate": [
+    {
+      "head_delta": -0.02756106306470585,
+      "best": 13815,
+      "second": 1098,
+      "margin": 2.3036136627197266,
+      "score": 17.958355,
+      "forced": 13815,
+      "target": 17.958355,
+      "hash": "747c1b424029449b"
+    },
+    {
+      "head_delta": -0.007689643025742043,
+      "best": 1334,
+      "second": 7290,
+      "margin": 7.53257942199707,
+      "score": 23.194431,
+      "forced": 1334,
+      "target": 23.194431,
+      "hash": "44fc09c76b750506"
+    },
+    {
+      "head_delta": -0.011155877694438487,
+      "best": 542,
+      "second": 526,
+      "margin": 1.8667221069335938,
+      "score": 23.363462,
+      "forced": 542,
+      "target": 23.363462,
+      "hash": "557779097e3ec201"
+    },
+    {
+      "head_delta": -0.009179446659686619,
+      "best": 523,
+      "second": 518,
+      "margin": 1.5949230194091797,
+      "score": 20.557482,
+      "forced": 523,
+      "target": 20.557482,
+      "hash": "9c65b56bab5b3ee7"
+    },
+    {
+      "head_delta": 0.005141319098466823,
+      "best": 941,
+      "second": 2989,
+      "margin": 1.601639747619629,
+      "score": 16.68182,
+      "forced": 941,
+      "target": 16.68182,
+      "hash": "2584147f36036b7b"
+    },
+    {
+      "head_delta": -0.008390494702073426,
+      "best": 7406,
+      "second": 13434,
+      "margin": 0.16367340087890625,
+      "score": 16.66713,
+      "forced": 7406,
+      "target": 16.66713,
+      "hash": "cbd7035ccf30a94e"
+    },
+    {
+      "head_delta": 0.02596409448639747,
+      "best": 8091,
+      "second": 12043,
+      "margin": 0.4748268127441406,
+      "score": 16.65414,
+      "forced": 8091,
+      "target": 16.65414,
+      "hash": "a9331bf3ac792a3a"
+    },
+    {
+      "head_delta": -0.017688517452150165,
+      "best": 811,
+      "second": 896,
+      "margin": 2.373394012451172,
+      "score": 19.998138,
+      "forced": 811,
+      "target": 19.998138,
+      "hash": "b3f4c1e9e9cf066e"
+    }
+  ],
+  "batch": 128,
+  "threads": 2,
+  "overrides": [
+    "ML2_QUERY_TILE=8",
+    "ML2_ATTN_REUSE=1"
+  ]
+}

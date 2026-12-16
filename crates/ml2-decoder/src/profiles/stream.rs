@@ -1,0 +1,1477 @@
+//! A bounded two-tile reader. Only the worker owns the file cursor.
+use super::{
+    phases::{Timer, kind_index, since},
+    pool::Pool,
+};
+use ml_tensor::{
+    gguf::{Kind, Span},
+    quant,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+};
+
+pub(super) const PAGE: usize = 64 << 10;
+pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+struct Integrity {
+    size: usize,
+    pages: Vec<[u8; 32]>,
+}
+
+impl Integrity {
+    // Read complete boundary pages even for a single embedding. Verify exactly
+    // the bytes that will be consumed, never a second read from a mutable file.
+    fn read(
+        &self,
+        file: &mut (impl Read + Seek),
+        at: usize,
+        buf: &mut [u8],
+        scratch: &mut [u8],
+    ) -> Result<(), String> {
+        let end = at.checked_add(buf.len()).ok_or("invalid read offset")?;
+        if end > self.size {
+            return Err("read past verified checkpoint".into());
+        }
+        let first = at / PAGE * PAGE;
+        file.seek(SeekFrom::Start(first as u64))
+            .map_err(|e| e.to_string())?;
+        for start in (first..end).step_by(PAGE) {
+            let size = PAGE.min(self.size - start);
+            let lo = at.saturating_sub(start);
+            let hi = size.min(end - start);
+            let dst = &mut buf[start.max(at) - at..start + hi - at];
+            let block = if dst.len() == size {
+                &mut *dst
+            } else {
+                &mut scratch[..size]
+            };
+            file.read_exact(block).map_err(|e| e.to_string())?;
+            if digest(block) != self.pages[start / PAGE] {
+                return Err("checkpoint weights changed, reopen model".into());
+            }
+            if dst.len() != size {
+                dst.copy_from_slice(&scratch[lo..hi]);
+            }
+        }
+        Ok(())
+    }
+}
+
+type Job = (usize, usize, Vec<u8>);
+// Weight bytes times tokens from which waking the workers pays.
+const PARALLEL_BYTES: usize = 1 << 19;
+pub(super) struct Reader {
+    pub(super) ggml_repack: bool,
+    pub(super) resident: Vec<u8>,
+    pub(super) partial: super::residency::Residency,
+    pub(super) accelerator: Option<super::accelerator::Accelerator>,
+    pub(super) panels: super::repack::Panels,
+    jobs: SyncSender<Job>,
+    done: Receiver<(Vec<u8>, Result<(), String>)>,
+    free: Vec<Vec<u8>>,
+    tile: usize,
+    integrity_bytes: usize,
+    pub(super) timer: Timer,
+    /// While set, `argmax` appends every score to it.
+    pub(super) capture: Option<Vec<f32>>,
+    // Reused across greedy steps and released when the request ends.
+    head_scratch: Vec<f32>,
+    // Bytes read back into `resident`, not yet charged to a request.
+    reloaded: usize,
+    pub reads: usize,
+    pub bytes: usize,
+    pub prefetched: usize,
+}
+impl Reader {
+    pub(super) fn discard_resident(&mut self) {
+        self.accelerator = None;
+        self.panels.clear();
+        self.partial.clear();
+        self.resident = Vec::new();
+    }
+    #[cfg(test)]
+    fn new(mut file: impl Read + Seek + Send + 'static, tile: usize) -> Result<Self, String> {
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        let pages = data.chunks(PAGE).map(digest).collect();
+        Self::verified(file, tile, data.len(), pages)
+    }
+
+    pub(super) fn verified(
+        mut file: impl Read + Seek + Send + 'static,
+        tile: usize,
+        size: usize,
+        pages: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
+        if pages.len() != size.div_ceil(PAGE) {
+            return Err("incomplete checkpoint integrity table".into());
+        }
+        let integrity_bytes = pages.capacity() * 32 + PAGE;
+        let integrity = Integrity { size, pages };
+        if !(65536..=8 << 20).contains(&tile) {
+            return Err("tile must be 64 KiB to 8 MiB".into());
+        }
+        let (jobs, work) = sync_channel::<Job>(2);
+        let (send, done) = sync_channel(2);
+        std::thread::Builder::new()
+            .name("weight-reader".into())
+            .spawn(move || {
+                let mut scratch = vec![0; PAGE];
+                while let Ok((at, n, mut buf)) = work.recv() {
+                    buf.resize(n, 0);
+                    let result = integrity.read(&mut file, at, &mut buf, &mut scratch);
+                    if send.send((buf, result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            ggml_repack: false,
+            resident: Vec::new(),
+            partial: Default::default(),
+            accelerator: None,
+            panels: Default::default(),
+            jobs,
+            done,
+            free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
+            tile,
+            integrity_bytes,
+            timer: Timer::default(),
+            capture: None,
+            head_scratch: Vec::new(),
+            reloaded: 0,
+            reads: 0,
+            bytes: 0,
+            prefetched: 0,
+        })
+    }
+    /// Read the first `len` bytes of the file back into memory, through the
+    /// worker that owns the cursor. A failure only keeps the streaming path.
+    pub fn retain(&mut self, len: usize) -> bool {
+        // Never with a completion from an interrupted request still pending.
+        self.partial.clear();
+        let mut buf = Vec::new();
+        if self.free.len() != 2 || len == 0 || buf.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        if self.jobs.send((0, len, buf)).is_err() {
+            return false;
+        }
+        match self.done.recv() {
+            Ok((buf, Ok(()))) => {
+                self.reloaded += buf.len();
+                self.resident = buf;
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn tile_bytes(&self) -> usize {
+        self.tile * 2 + self.integrity_bytes
+    }
+
+    pub fn begin_request(&mut self) -> Result<(), String> {
+        // Never consume a completion from an interrupted earlier request.
+        if self.free.len() != 2 {
+            return Err("weight reader interrupted, reopen model".into());
+        }
+        // A copy read back for this request counts as its weight I/O.
+        self.bytes = std::mem::take(&mut self.reloaded);
+        self.reads = usize::from(self.bytes != 0);
+        self.prefetched = 0;
+        Ok(())
+    }
+    pub fn rows(
+        &mut self,
+        s: Span,
+        start: usize,
+        n: usize,
+        mut consume: impl FnMut(usize, &[f32]),
+    ) -> Result<(), String> {
+        let mut row = vec![0.; s.cols];
+        self.raw(s, start, n, |i, block| {
+            quant::decode(s.kind, block, &mut row)?;
+            consume(i, &row);
+            Ok(())
+        })
+    }
+    pub fn project(
+        &mut self,
+        s: Span,
+        x: &[f32],
+        mut consume: impl FnMut(usize, f32),
+    ) -> Result<(), String> {
+        if x.len() != s.cols {
+            return Err("projection width mismatch".into());
+        }
+        let started = self.timer.start();
+        let waited = self.timer.phases.read_wait;
+        macro_rules! run {
+            ($packed:ty) => {{
+                let packed = <$packed>::new(x)?;
+                let pack = since(started);
+                self.tiles(s, 0, s.rows, |first, rows| {
+                    packed
+                        .dot_rows(s.kind, rows, s.stride, |i, y| consume(first + i, y))
+                        .map_err(String::from)
+                })?;
+                pack
+            }};
+        }
+        let pack = if matches!(s.kind, Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS) {
+            run!(quant::PackedK)
+        } else {
+            run!(quant::Packed32)
+        };
+        if started.is_some() {
+            self.record(s, since(started), pack, waited, 1);
+        }
+        Ok(())
+    }
+    pub(super) fn clear_head_scratch(&mut self) {
+        self.head_scratch = Vec::new();
+    }
+
+    /// The highest scoring row, the lowest index among equals. Every score is
+    /// folded into `hash` in row order when it is given.
+    pub fn argmax(
+        &mut self,
+        pool: &mut Pool,
+        s: Span,
+        x: &Vec<f32>,
+        mut hash: Option<&mut u64>,
+    ) -> Result<(f32, usize), String> {
+        let mut best = (f32::NEG_INFINITY, 0);
+        let mut capture = self.capture.take();
+        let mut consider = |i: usize, score: f32| {
+            if let Some(hash) = hash.as_deref_mut() {
+                *hash = (*hash ^ u64::from(score.to_bits())).wrapping_mul(0x100_0000_01b3);
+            }
+            if score.is_nan() || score > best.0 {
+                best = (score, i);
+            }
+        };
+        if pool.config.split_decode && pool.threads() > 1 {
+            // Write into the request's empty capture buffer directly. Greedy
+            // calls instead reuse the scratch row, with one ordered scan for
+            // deterministic ties and profiling hashes in either case.
+            let direct = capture.as_ref().is_some_and(Vec::is_empty);
+            let mut scores = if direct {
+                capture.take().unwrap()
+            } else {
+                std::mem::take(&mut self.head_scratch)
+            };
+            scores.resize(s.rows, 0.);
+            let result = self.project_batch(
+                pool,
+                s,
+                std::slice::from_ref(x),
+                std::slice::from_mut(&mut scores),
+                |_, v| v,
+            );
+            if result.is_ok() {
+                for (i, &score) in scores.iter().enumerate() {
+                    consider(i, score);
+                }
+                if let Some(dest) = &mut capture {
+                    dest.extend_from_slice(&scores);
+                }
+            } else {
+                scores.clear();
+            }
+            if direct {
+                capture = Some(scores);
+            } else {
+                self.head_scratch = scores;
+            }
+            self.capture = capture;
+            result?;
+        } else {
+            let result = self.project(s, x, |i, score| {
+                if let Some(dest) = &mut capture {
+                    dest.push(score);
+                }
+                consider(i, score);
+            });
+            self.capture = capture;
+            result?;
+        }
+        Ok(best)
+    }
+    fn record(
+        &mut self,
+        s: Span,
+        total: std::time::Duration,
+        pack: std::time::Duration,
+        waited_before: std::time::Duration,
+        threads: usize,
+    ) {
+        let p = &mut self.timer.phases;
+        let wait = p.read_wait - waited_before;
+        p.projection_bytes += (s.rows * s.stride) as u64;
+        p.projection += total;
+        p.projection_wait += wait;
+        p.pack += pack;
+        p.kernel[kind_index(s.kind)] += total.saturating_sub(pack + wait);
+        Timer::threads(&mut p.projection_calls, threads);
+    }
+    // Input rows are prompt positions. Consume each file row once for the
+    // whole microbatch. Each dot retains the single-token accumulation order.
+    // Threads split the weight rows and tokens run innermost, so a weight row
+    // stays in cache while every token uses it.
+    pub fn project_batch(
+        &mut self,
+        pool: &mut Pool,
+        s: Span,
+        inputs: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        update: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<(), String> {
+        if out.len() != inputs.len()
+            || out.iter().any(|y| y.len() != s.rows)
+            || inputs.is_empty()
+            || inputs.iter().any(|x| x.len() != s.cols)
+        {
+            return Err("projection batch shape mismatch".into());
+        }
+        if inputs.len() > 1
+            && !self.ggml_repack
+            && let Some(gpu) = self.accelerator.as_mut().filter(|gpu| gpu.enabled)
+            && gpu.backend.supports_group(false)
+        {
+            let start = self.timer.start();
+            match gpu.group(s, None, &self.resident, inputs) {
+                Ok(Some(scores)) => {
+                    for (y, row) in out.iter_mut().zip(scores.chunks_exact(s.rows)) {
+                        for (dst, &v) in y.iter_mut().zip(row) {
+                            *dst = update(*dst, v);
+                        }
+                    }
+                    let p = &mut self.timer.phases;
+                    let elapsed = since(start);
+                    p.accelerator_calls += 1;
+                    p.accelerator_time += elapsed;
+                    p.q4k_gpu_calls += usize::from(s.kind == Kind::Q4K);
+                    p.q6k_gpu_calls += usize::from(s.kind == Kind::Q6K);
+                    p.projection += elapsed;
+                    p.projection_bytes += (s.rows * s.stride) as u64;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.timer.phases.accelerator_failures += 1;
+                    self.accelerator = None;
+                }
+            }
+        }
+        if let [x] = inputs
+            && (s.kind == Kind::Q5_0 || (matches!(s.kind, Kind::Q4K | Kind::Q6K) && s.cols >= 4096))
+            && let Some(gpu) = self.accelerator.as_mut().filter(|gpu| gpu.enabled)
+        {
+            let start = self.timer.start();
+            let projected = if s.kind == Kind::Q5_0 {
+                gpu.project(s, &self.resident, x)
+            } else {
+                gpu.project_k(s, &self.resident, x)
+            };
+            match projected {
+                Ok(Some(scores)) => {
+                    for (y, &score) in out[0].iter_mut().zip(scores) {
+                        *y = update(*y, score);
+                    }
+                    if start.is_some() {
+                        let p = &mut self.timer.phases;
+                        let elapsed = since(start);
+                        p.accelerator_time += elapsed;
+                        p.accelerator_calls += 1;
+                        p.q4k_gpu_calls += usize::from(s.kind == Kind::Q4K);
+                        p.q6k_gpu_calls += usize::from(s.kind == Kind::Q6K);
+                        p.projection += elapsed;
+                        p.projection_bytes += (s.rows * s.stride) as u64;
+                    }
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.timer.phases.accelerator_failures += 1;
+                    self.accelerator = None;
+                }
+            }
+        }
+        if let [x] = inputs
+            && s.kind == Kind::Q5_0
+            && self.panels.enabled()
+        {
+            let start = self.timer.start();
+            if let Some(matrix) = self.panels.get(s, &self.resident) {
+                let repack = since(start);
+                let activation = quant::Packed32::new(x)?;
+                let pack = since(start).saturating_sub(repack);
+                let parallel = pool.config.split_decode
+                    && pool.threads() > 1
+                    && s.stride * s.rows >= PARALLEL_BYTES;
+                let threads = if parallel { pool.threads() } else { 1 };
+                let chunk = if parallel {
+                    s.rows.div_ceil(threads * 8).next_multiple_of(4)
+                } else {
+                    s.rows
+                };
+                pool.for_chunks(parallel, &mut out[0], chunk, |i, ys| {
+                    matrix
+                        .dot_rows(&activation, i * chunk, ys.len(), |j, value| {
+                            ys[j] = update(ys[j], value);
+                        })
+                        .map_err(String::from)
+                })?;
+                if start.is_some() {
+                    self.timer.phases.repack += repack;
+                    self.timer.phases.panel_calls += 1;
+                    self.record(
+                        s,
+                        since(start),
+                        pack + repack,
+                        self.timer.phases.read_wait,
+                        threads,
+                    );
+                    self.timer.phases.pack -= repack;
+                }
+                return Ok(());
+            }
+        }
+        if let [x] = inputs
+            && (!pool.config.split_decode || pool.threads() == 1 && !pool.config.multi_token_kernel)
+        {
+            return self.project(s, x, |i, v| out[0][i] = update(out[0][i], v));
+        }
+        self.project_cpu(pool, [s], inputs, [out], update)
+    }
+
+    /// Q, K and V can share one Q8 activation per token. Only share within
+    /// this call, so there is no stale cache or extra resident memory.
+    pub(super) fn project_qkv(
+        &mut self,
+        pool: &mut Pool,
+        spans: [Span; 3],
+        inputs: &[Vec<f32>],
+        mut outputs: [&mut [Vec<f32>]; 3],
+    ) -> Result<(), String> {
+        if inputs.is_empty()
+            || inputs.iter().any(|x| x.len() != spans[0].cols)
+            || spans.iter().any(|s| s.cols != spans[0].cols)
+            || outputs.iter().any(|rows| rows.len() != inputs.len())
+        {
+            return Err("QKV projection shape mismatch".into());
+        }
+        for (s, rows) in spans.iter().zip(outputs.iter_mut()) {
+            for y in rows.iter_mut() {
+                y.resize(s.rows, 0.);
+            }
+        }
+        // The Q5_0 accelerator and repacked panels have their own decode
+        // routes. Never silently replace them with a regular CPU projection.
+        let special = inputs.len() == 1
+            && (self.accelerator.as_ref().is_some_and(|gpu| gpu.enabled) || self.panels.enabled())
+            && spans.iter().any(|s| s.kind == Kind::Q5_0);
+        let uses_k_blocks = |s: Span| match s.kind {
+            Kind::Q4_0 | Kind::Q4_1 | Kind::IQ4NL | Kind::Q5_0 | Kind::Q8_0 => Some(false),
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => Some(true),
+            _ => None,
+        };
+        let compatible = uses_k_blocks(spans[0]).is_some_and(|k_blocks| {
+            spans.iter().all(|&s| {
+                uses_k_blocks(s) == Some(k_blocks)
+                    && (!k_blocks || !self.ggml_repack || s.kind == spans[0].kind)
+            })
+        });
+        if special || !compatible || crate::ablation::disabled("qkv") {
+            for (s, out) in spans.into_iter().zip(outputs) {
+                self.project_batch(pool, s, inputs, out, |_, value| value)?;
+            }
+            return Ok(());
+        }
+        self.project_cpu(pool, spans, inputs, outputs, |_, value| value)?;
+        if self.timer.enabled {
+            self.timer.phases.shared_qkv_calls += 1;
+        }
+        Ok(())
+    }
+
+    // The caller validates shapes and a common activation layout. Keep all
+    // three projections separate for the reader, scheduling and counters.
+    fn project_cpu<const N: usize>(
+        &mut self,
+        pool: &mut Pool,
+        spans: [Span; N],
+        inputs: &[Vec<f32>],
+        outputs: [&mut [Vec<f32>]; N],
+        update: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<(), String> {
+        let started = self.timer.start();
+        let together = pool.config.multi_token_kernel;
+        let layout = together && inputs.len() > 1 && arm_layout();
+        let panel_budget = pool.panel_budget.or_else(|| layout.then_some(16 << 10));
+        let allow_split = inputs.len() > 1 || pool.config.split_decode;
+        let kind = spans[0].kind;
+        macro_rules! multiply {
+            ($packed:ty, $row_bytes:expr) => {{
+                // Only batched inputs require a heap array of packed rows.
+                let single;
+                let batch;
+                let packed = if let [x] = inputs {
+                    single = <$packed>::new(x)?;
+                    std::slice::from_ref(&single)
+                } else {
+                    batch = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            if self.ggml_repack
+                                && ((kind == Kind::Q4K && i < inputs.len() / 4 * 4)
+                                    || (kind == Kind::Q6K && inputs.len() >= 8))
+                            {
+                                <$packed>::new_gemm(x)
+                            } else {
+                                <$packed>::new(x)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    batch.as_slice()
+                };
+                const TOKENS: usize = 4;
+                let batched = together && packed.len() > 1;
+                let activations = if batched && panel_budget.is_some() {
+                    activation_reserve(($row_bytes)(&packed[0]), packed.len().min(TOKENS), layout)
+                } else {
+                    0
+                };
+                let mut pack = since(started);
+                for (s, out) in spans.into_iter().zip(outputs) {
+                    let started = self.timer.start();
+                    // Choose once per matrix, outside the per-worker hot loop.
+                    let q5_pair = batched
+                        && packed.len() >= TOKENS
+                        && s.kind == Kind::Q5_0
+                        && quant::q5_pair_enabled();
+                    let pair_rows = q5_pair
+                        || (batched
+                            && panel_budget.is_some()
+                            && matches!(s.kind, Kind::Q4K | Kind::Q6K)
+                            && quant::ArmTiles::current().gemm);
+                    let panel_rows = if batched {
+                        let rows = weight_panel_rows(panel_budget, s.stride, activations);
+                        if q5_pair { rows.max(2) & !1 } else { rows }
+                    } else {
+                        1
+                    };
+                    let waited = self.timer.phases.read_wait;
+                    let mut threads = 1;
+                    self.tiles(s, 0, s.rows, |first, buf| {
+                        let count = buf.len() / s.stride;
+                        let parallel = allow_split
+                            && pool.threads() > 1
+                            && buf.len().saturating_mul(packed.len()) >= PARALLEL_BYTES;
+                        let chunk = if parallel {
+                            threads = threads.max(pool.threads());
+                            // Several chunks per thread let fast cores take more.
+                            projection_chunk(count, pool.threads(), pair_rows, layout)
+                        } else {
+                            count
+                        };
+                        // Decode has just one destination. Split its rows directly,
+                        // avoiding the transpose, column iterators and task table.
+                        if let [x] = packed {
+                            return pool.for_chunks(
+                                parallel,
+                                &mut out[0][first..first + count],
+                                chunk,
+                                |i, ys| {
+                                    let start = i * chunk * s.stride;
+                                    let rows = &buf[start..start + ys.len() * s.stride];
+                                    x.dot_rows(s.kind, rows, s.stride, |j, value| {
+                                        ys[j] = update(ys[j], value);
+                                    })?;
+                                    Ok(())
+                                },
+                            );
+                        }
+                        projection_views(
+                            pool,
+                            parallel,
+                            out,
+                            first..first + count,
+                            chunk,
+                            layout,
+                            |i, ys| {
+                                let start = i * chunk * s.stride;
+                                let rows = &buf[start..start + ys[0].len() * s.stride];
+                                if together {
+                                    // Keep one four-token activation group hot for a
+                                    // small row panel. Reuse a fixed stack score buffer
+                                    // even for large batches, including partial panels.
+                                    for (panel, weights) in
+                                        rows.chunks(s.stride * panel_rows).enumerate()
+                                    {
+                                        for (xs, dest) in
+                                            packed.chunks(TOKENS).zip(ys.chunks_mut(TOKENS))
+                                        {
+                                            <$packed>::dot_tile(
+                                                xs,
+                                                s.kind,
+                                                weights,
+                                                s.stride,
+                                                |r, scores| {
+                                                    let row = panel * panel_rows + r;
+                                                    for (&value, y) in
+                                                        scores.iter().zip(dest.iter_mut())
+                                                    {
+                                                        y[row] = update(y[row], value);
+                                                    }
+                                                },
+                                            )?;
+                                        }
+                                    }
+                                } else {
+                                    for (r, block) in rows.chunks_exact(s.stride).enumerate() {
+                                        for (x, y) in packed.iter().zip(ys.iter_mut()) {
+                                            y[r] = update(y[r], x.dot(s.kind, block)?);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                    })?;
+                    if started.is_some() {
+                        self.record(s, since(started) + pack, pack, waited, threads);
+                        // The pack belongs to the group, charge it only once.
+                        pack = std::time::Duration::ZERO;
+                    }
+                }
+            }};
+        }
+        match kind {
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => {
+                multiply!(quant::PackedK, quant::PackedK::storage_bytes)
+            }
+            // One FP16 scale and 32 int8 values per Q8_0 activation block.
+            _ => multiply!(quant::Packed32, |_: &quant::Packed32| spans[0].cols / 32
+                * 34),
+        }
+        Ok(())
+    }
+    fn raw(
+        &mut self,
+        s: Span,
+        start: usize,
+        n: usize,
+        mut consume: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.tiles(s, start, n, |first, buf| {
+            for (i, block) in buf.chunks_exact(s.stride).enumerate() {
+                consume(first + i, block)?
+            }
+            Ok(())
+        })
+    }
+    fn tiles(
+        &mut self,
+        s: Span,
+        start: usize,
+        n: usize,
+        mut consume: impl FnMut(usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if start > s.rows || n > s.rows - start || s.stride == 0 || s.stride > self.tile || n == 0 {
+            return Err("invalid tile range".into());
+        }
+        if !self.resident.is_empty() {
+            let data = self
+                .resident
+                .get(s.start..)
+                .ok_or("invalid resident offset")?;
+            let rows = data
+                .get(..s.rows.checked_mul(s.stride).ok_or("weight size overflow")?)
+                .ok_or("short resident weights")?;
+            return consume(0, &rows[start * s.stride..(start + n) * s.stride]);
+        }
+        let per_tile = self.tile / s.stride;
+        let mut filling = None;
+        if self.partial.ceiling != 0 {
+            if let Some(data) = self.partial.lookup(s) {
+                let rows = &data[start * s.stride..(start + n) * s.stride];
+                // Preserve the streamed tile boundaries on cache hits.
+                for (i, buf) in rows.chunks(per_tile * s.stride).enumerate() {
+                    consume(i * per_tile, buf)?;
+                }
+                return Ok(());
+            }
+            if start == 0 && n == s.rows {
+                filling = self.partial.start(s);
+            }
+        }
+
+        let mut scheduled = 0;
+        let mut used = 0;
+        while used < n {
+            while scheduled < n && !self.free.is_empty() {
+                let count = per_tile.min(n - scheduled);
+                let buf = self.free.pop().unwrap();
+                self.jobs
+                    .send((
+                        s.start + (start + scheduled) * s.stride,
+                        count * s.stride,
+                        buf,
+                    ))
+                    .map_err(|_| "weight reader closed")?;
+                self.reads += 1;
+                self.bytes += count * s.stride;
+                self.prefetched += usize::from(scheduled > used);
+                scheduled += count;
+            }
+            let started = self.timer.start();
+            let (buf, read) = self.done.recv().map_err(|_| "weight reader closed")?;
+            self.timer.phases.read_wait += since(started);
+            let result = read.and_then(|_| {
+                consume(used, &buf)?;
+                if let Some(data) = &mut filling {
+                    data.extend_from_slice(&buf);
+                }
+                used += buf.len() / s.stride;
+                Ok(())
+            });
+            self.free.push(buf);
+            if let Err(error) = result {
+                // The second tile may already be in flight. Discard its result
+                // before the next request and recover both allocations.
+                if self.free.len() == 1 {
+                    let (pending, _) = self.done.recv().map_err(|_| "weight reader closed")?;
+                    self.free.push(pending);
+                }
+                return Err(error);
+            }
+        }
+        // Publish a complete snapshot only after all verified tiles and
+        // their consumers succeeded. A failed read drops the provisional copy.
+        if let Some(data) = filling {
+            self.partial.commit(s, data);
+        }
+        Ok(())
+    }
+}
+
+// Opt in separately from the CPU kernel selection for A/B runs.
+fn arm_layout() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(all(target_arch = "aarch64", target_endian = "little"))
+        && *ENABLED.get_or_init(|| std::env::var_os("ML2_ARM_LAYOUT").is_some_and(|v| v == "1"))
+}
+
+// Estimate a 64-byte cache line on the target SoC. Activations live in
+// separate allocations. Round each one up, allow one line for misalignment
+// and two for a possibly unaligned panel of up to 16 output floats.
+const LINE: usize = 64;
+fn activation_reserve(bytes: usize, tokens: usize, layout: bool) -> usize {
+    let bytes = if layout {
+        let rounded = bytes.saturating_add(LINE - 1) & !(LINE - 1);
+        rounded.saturating_add(3 * LINE)
+    } else {
+        bytes
+    };
+    bytes.saturating_mul(tokens)
+}
+
+fn projection_chunk(count: usize, threads: usize, pair: bool, layout: bool) -> usize {
+    let rows = count.div_ceil(threads * 8);
+    if layout {
+        // Round output stripes to a whole number of lines if enough jobs
+        // remain for heterogeneous cores. Vec bases may still be unaligned.
+        const FLOATS: usize = LINE / size_of::<f32>();
+        let stripe = (rows + FLOATS / 2).max(FLOATS) / FLOATS * FLOATS;
+        if count.div_ceil(stripe) >= threads * 3 {
+            return stripe;
+        }
+    }
+    // An odd worker chunk would force a scalar tail on every paired task.
+    if pair {
+        rows.next_multiple_of(2).min(count)
+    } else {
+        rows
+    }
+}
+
+// Transpose only the disjoint views, never the projection data. For a
+// single task the bounded stack table avoids both heap allocations.
+fn projection_views(
+    pool: &mut Pool,
+    parallel: bool,
+    out: &mut [Vec<f32>],
+    rows: std::ops::Range<usize>,
+    chunk: usize,
+    layout: bool,
+    work: impl Fn(usize, &mut [&mut [f32]]) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let tokens = out.len();
+    let tasks = rows.len().div_ceil(chunk);
+    if layout && tasks == 1 && tokens <= super::MAX_BATCH {
+        let mut views: [&mut [f32]; super::MAX_BATCH] = std::array::from_fn(|_| &mut [][..]);
+        for (view, y) in views.iter_mut().zip(out) {
+            *view = &mut y[rows.clone()];
+        }
+        return pool.for_chunks(parallel, &mut views[..tokens], tokens, work);
+    }
+    let mut views = Vec::with_capacity(tasks * tokens);
+    if layout {
+        views.resize_with(tasks * tokens, || &mut [][..]);
+        for (token, y) in out.iter_mut().enumerate() {
+            for (task, part) in y[rows.clone()].chunks_mut(chunk).enumerate() {
+                views[task * tokens + token] = part;
+            }
+        }
+    } else {
+        let mut columns: Vec<_> = out
+            .iter_mut()
+            .map(|y| y[rows.clone()].chunks_mut(chunk))
+            .collect();
+        for _ in 0..tasks {
+            views.extend(columns.iter_mut().filter_map(Iterator::next));
+        }
+    }
+    pool.for_chunks(parallel, &mut views, tokens, work)
+}
+
+// Even panels keep the paired ARM kernel on its fast path. If a pair
+// cannot fit, allow the two rows to spill into the next cache level.
+// Disabled sizing keeps the original fixed, weights-only policy.
+fn weight_panel_rows(budget: Option<usize>, stride: usize, activations: usize) -> usize {
+    let stride = stride.max(1);
+    match budget {
+        None => (16384 / stride).clamp(1, 16),
+        Some(bytes) => (bytes.saturating_sub(activations) / stride).clamp(2, 16) & !1,
+    }
+}
+
+#[test]
+fn weight_panels_follow_cache_budget() {
+    assert_eq!(weight_panel_rows(None, 3072, 0), 5);
+    assert_eq!(weight_panel_rows(Some(16384), 3072, 1024), 4);
+    assert_eq!(weight_panel_rows(Some(16384), 3072, 6144), 2);
+    assert_eq!(weight_panel_rows(Some(24576), 6720, usize::MAX), 2);
+    assert_eq!(weight_panel_rows(Some(49152), 1152, 10496), 16);
+    assert_eq!(weight_panel_rows(Some(24576), 1152, 10496), 12);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{CpuSettings, pool::Parallelism},
+        *,
+    };
+
+    #[test]
+    fn layout_reserves_lines_and_preserves_small_matrix_parallelism() {
+        assert_eq!(activation_reserve(65, 4, false), 260);
+        assert_eq!(activation_reserve(65, 4, true), 4 * (128 + 192));
+        assert_eq!(activation_reserve(usize::MAX, 4, true), usize::MAX);
+        assert_eq!(projection_chunk(1025, 4, true, false), 34);
+        assert_eq!(projection_chunk(1025, 4, true, true), 32);
+        assert_eq!(projection_chunk(137, 4, true, true), 6);
+        assert_eq!(projection_chunk(1, 4, true, true), 1);
+    }
+
+    #[test]
+    fn compact_views_keep_token_order_and_do_not_touch_surrounding_rows() {
+        let mut pool = Pool::new(Parallelism {
+            threads: 3,
+            ..Parallelism::from(CpuSettings::default())
+        });
+        for tokens in [3, super::super::MAX_BATCH] {
+            for chunk in [16, 39] {
+                let mut out = vec![vec![0f32; 44]; tokens];
+                projection_views(
+                    &mut pool,
+                    chunk == 16,
+                    &mut out,
+                    3..42,
+                    chunk,
+                    true,
+                    |task, views| {
+                        for (token, y) in views.iter_mut().enumerate() {
+                            for (i, v) in y.iter_mut().enumerate() {
+                                *v += (100 * token + task * chunk + i + 1) as f32;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                for (token, y) in out.iter().enumerate() {
+                    assert_eq!(&y[..3], &[0.; 3]);
+                    assert_eq!(&y[42..], &[0.; 2]);
+                    for (i, v) in y[3..42].iter().enumerate() {
+                        assert_eq!(*v, (100 * token + i + 1) as f32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_residency_retains_verified_matrices_and_evicts_on_pressure() {
+        let span = Span {
+            start: 9,
+            rows: 3072,
+            cols: 32,
+            stride: 34,
+            kind: Kind::Q8_0,
+        };
+        let len = span.rows * span.stride;
+        let data: Vec<u8> = (0..span.start + len * 2).map(|i| i as u8).collect();
+        let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+        assert!(r.partial.configure(Some("4097")).is_err());
+        r.partial.configure(Some("1")).unwrap();
+        let floor = crate::resources::WEIGHT_HEADROOM;
+        r.partial.admit(floor + 150000, 0, 0);
+        // Partial reads must never fill full projection slots.
+        r.raw(span, 1, 1, |_, _| Ok(())).unwrap();
+        assert_eq!(r.partial.bytes(), 0);
+        assert!(
+            r.tiles(span, 0, span.rows, |i, _| if i == 0 {
+                Ok(())
+            } else {
+                Err("stop".into())
+            })
+            .is_err()
+        );
+        assert!(r.partial.lookup(span).is_none());
+        r.begin_request().unwrap();
+        let mut first = Vec::new();
+        r.tiles(span, 0, span.rows, |i, b| {
+            first.push((i, b.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(r.bytes, len);
+        assert!(r.partial.bytes() >= len && r.partial.bytes() <= 150000);
+        let second = Span {
+            start: span.start + len,
+            ..span
+        };
+        r.tiles(second, 0, second.rows, |_, _| Ok(())).unwrap();
+        assert!(r.partial.lookup(second).is_none());
+        r.begin_request().unwrap();
+        let mut hits = Vec::new();
+        r.tiles(span, 0, span.rows, |i, b| {
+            hits.push((i, b.len()));
+            let at = span.start + i * span.stride;
+            assert_eq!(b, &data[at..at + b.len()]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(first, hits);
+        r.raw(span, 50, 1, |_, b| {
+            let at = span.start + 50 * span.stride;
+            assert_eq!(b, &data[at..at + 34]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(r.bytes, 0);
+        r.partial.pressure(None);
+        assert_eq!(r.partial.bytes(), 0);
+        r.tiles(span, 0, span.rows, |_, _| Ok(())).unwrap();
+        assert_eq!(r.bytes, len);
+        assert_eq!(r.partial.bytes(), 0);
+        r.partial.admit(floor + 150000, 0, 0);
+        r.tiles(span, 0, span.rows, |_, _| Ok(())).unwrap();
+        assert!(r.partial.bytes() > 0);
+        r.discard_resident();
+        assert_eq!(r.partial.bytes(), 0);
+    }
+    #[test]
+    fn corrupted_late_tile_is_never_published() {
+        let mut data = vec![0u8; 3 * PAGE];
+        let pages = data.chunks(PAGE).map(digest).collect();
+        let len = data.len();
+        data[2 * PAGE] = 1;
+        let mut r = Reader::verified(std::io::Cursor::new(data), PAGE, len, pages).unwrap();
+        r.partial.configure(Some("1")).unwrap();
+        r.partial.admit(1 << 30, 0, 0);
+        let span = Span {
+            start: 0,
+            rows: 5000,
+            cols: 32,
+            stride: 34,
+            kind: Kind::Q8_0,
+        };
+        assert!(r.tiles(span, 0, span.rows, |_, _| Ok(())).is_err());
+        assert!(r.partial.lookup(span).is_none());
+        r.begin_request().unwrap();
+    }
+
+    #[test]
+    fn changed_boundary_page_cannot_enter_stream_or_resident_cache() {
+        let mut data = vec![0u8; PAGE + 32];
+        let pages = data.chunks(PAGE).map(digest).collect();
+        let size = data.len();
+        data[PAGE] = 1;
+        let mut reader = Reader::verified(std::io::Cursor::new(data), PAGE, size, pages).unwrap();
+        let span = Span {
+            start: PAGE - 4,
+            rows: 1,
+            cols: 2,
+            stride: 8,
+            kind: Kind::F32,
+        };
+        assert!(
+            reader
+                .raw(span, 0, 1, |_, _| panic!("changed bytes"))
+                .is_err()
+        );
+        assert!(!reader.retain(size));
+        assert!(reader.resident.is_empty());
+    }
+
+    #[test]
+    fn resident_slices_and_streaming_agree() {
+        let data: Vec<u8> = (0..48).collect();
+        let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 65536).unwrap();
+        let s = Span {
+            start: 4,
+            rows: 10,
+            cols: 1,
+            stride: 4,
+            kind: Kind::F32,
+        };
+        reader.resident = data;
+        let mut a = Vec::new();
+        reader
+            .raw(s, 2, 5, |_, b| {
+                a.extend_from_slice(b);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reader.reads, 0);
+        assert!(
+            reader
+                .raw(
+                    Span {
+                        start: usize::MAX,
+                        ..s
+                    },
+                    0,
+                    1,
+                    |_, _| Ok(())
+                )
+                .is_err()
+        );
+        reader.resident = Vec::new();
+        let mut b = Vec::new();
+        reader
+            .raw(s, 2, 5, |_, v| {
+                b.extend_from_slice(v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(reader.bytes, 20);
+    }
+    #[test]
+    fn released_weights_can_be_read_back() {
+        let data: Vec<u8> = (0..255).cycle().take(200_000).collect();
+        let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 65536).unwrap();
+        for _ in 0..2 {
+            assert!(reader.retain(data.len()));
+            assert_eq!(reader.resident, data);
+            // Charged to the next request only.
+            reader.begin_request().unwrap();
+            assert_eq!((reader.bytes, reader.reads), (data.len(), 1));
+            reader.begin_request().unwrap();
+            assert_eq!((reader.bytes, reader.reads), (0, 0));
+            reader.resident = Vec::new();
+        }
+        // A short file keeps the streaming path usable.
+        assert!(!reader.retain(data.len() + 1));
+        assert!(reader.resident.is_empty());
+        reader.begin_request().unwrap();
+        assert!(reader.retain(data.len()));
+    }
+    #[test]
+    fn parallel_tiles_match_scalar_and_use_each_weight_once() {
+        let s = Span {
+            start: 0,
+            rows: 1100,
+            cols: 64,
+            stride: 68,
+            kind: Kind::Q8_0,
+        };
+        let data: Vec<u8> = (0..2200)
+            .flat_map(|i| [0, 60].into_iter().chain([((i % 19) + 1) as u8; 32]))
+            .collect();
+        let mut r = Reader::new(std::io::Cursor::new(data), 65536).unwrap();
+        let x: Vec<_> = (1..=19).map(|n| vec![n as f32 / 16.; 64]).collect();
+        for threads in [1, 2, 3, 4, 7] {
+            let mut pool = Pool::new(Parallelism {
+                threads,
+                ..Parallelism::from(CpuSettings::default())
+            });
+            for tokens in [2, 3, 19] {
+                // Resident and tiled weights take the same row split.
+                r.begin_request().unwrap();
+                let mut y = vec![vec![1.; s.rows]; tokens];
+                r.project_batch(&mut pool, s, &x[..tokens], &mut y, |a, b| a + b)
+                    .unwrap();
+                assert_eq!(r.bytes, s.rows * s.stride);
+                for (v, row) in x.iter().zip(y) {
+                    r.project(s, v, |i, val| {
+                        assert_eq!(row[i].to_bits(), (1. + val).to_bits())
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+    // Enough rows that one token alone repays waking the workers.
+    fn split_span(kind: Kind) -> (Span, Vec<u8>) {
+        let (cols, stride) = match kind {
+            Kind::Q8_0 => (256, 8 * 34),
+            Kind::Q5_0 => (256, 8 * 22),
+            Kind::Q4K => (256, 144),
+            _ => (256, 210),
+        };
+        let s = Span {
+            start: 0,
+            rows: 12000,
+            cols,
+            stride,
+            kind,
+        };
+        // Arbitrary bytes, with every half-float scale forced finite.
+        let mut data: Vec<u8> = (0..s.rows * stride)
+            .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[3])
+            .collect();
+        for row in data.chunks_exact_mut(stride) {
+            match kind {
+                Kind::Q8_0 => {
+                    for b in row.as_chunks_mut::<34>().0 {
+                        b[..2].copy_from_slice(&[0, 0x3c]);
+                    }
+                }
+                Kind::Q5_0 => {
+                    for b in row.as_chunks_mut::<22>().0 {
+                        b[..2].copy_from_slice(&[0, 0x3c]);
+                    }
+                }
+                Kind::Q4K => row[..4].copy_from_slice(&[0, 0x3c, 0, 0x34]),
+                _ => row[208..].copy_from_slice(&[0, 0x3c]),
+            }
+        }
+        (s, data)
+    }
+    #[test]
+    fn shared_qkv_matches_independent_projections_and_counts_work_once() {
+        use Kind::{Q4K, Q5_0, Q6K, Q8_0};
+        let x: Vec<Vec<f32>> = (0..8)
+            .map(|t| {
+                (0..256)
+                    .map(|i| ((i + 7 * t) % 31) as f32 / 9. - 1.5)
+                    .collect()
+            })
+            .collect();
+        for (kinds, repack, shared) in [
+            ([Q5_0, Q5_0, Q8_0], true, true),
+            ([Q4K; 3], true, true),
+            ([Q4K, Q6K, Q4K], false, true),
+            ([Q4K, Q6K, Q4K], true, false),
+            ([Q4K, Q5_0, Q8_0], false, false),
+        ] {
+            let mut data = Vec::new();
+            let spans = kinds.map(|kind| {
+                let rows = if data.is_empty() { 3651 } else { 71 };
+                let (block, stride) = match kind {
+                    Q4K => (144, 144),
+                    Q6K => (210, 210),
+                    Q5_0 => (22, 176),
+                    _ => (34, 272),
+                };
+                let start = data.len();
+                data.extend((0..rows * stride).map(|i| ((i + start) % 43) as u8));
+                for b in data[start..].chunks_exact_mut(block) {
+                    let offset = if kind == Q6K { 208 } else { 0 };
+                    b[offset..offset + 2].copy_from_slice(&[0, 0x38]);
+                }
+                Span {
+                    kind,
+                    rows,
+                    start,
+                    cols: 256,
+                    stride,
+                }
+            });
+            let mut reader = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+            reader.ggml_repack = repack;
+            reader.timer.enabled = true;
+            for (split_decode, multi_token_kernel) in [(false, false), (true, true)] {
+                let mut pool = Pool::new(Parallelism {
+                    threads: 2,
+                    split_decode,
+                    multi_token_kernel,
+                    ..Default::default()
+                });
+                for tokens in [1, 5, 8] {
+                    let inputs = &x[..tokens];
+                    let mut expected = spans.map(|s| vec![vec![0.; s.rows]; tokens]);
+                    for (s, rows) in spans.into_iter().zip(&mut expected) {
+                        reader
+                            .project_batch(&mut pool, s, inputs, rows, |_, v| v)
+                            .unwrap();
+                    }
+                    for resident in [false, true] {
+                        reader.resident = if resident { data.clone() } else { Vec::new() };
+                        reader.begin_request().unwrap();
+                        reader.timer.phases = Default::default();
+                        let mut actual = spans.map(|_| vec![Vec::new(); tokens]);
+                        let [q, k, v] = &mut actual;
+                        reader
+                            .project_qkv(&mut pool, spans, inputs, [q, k, v])
+                            .unwrap();
+                        let p = reader.timer.phases;
+                        assert_eq!(p.projection_calls.iter().sum::<usize>(), 3);
+                        assert_eq!(p.shared_qkv_calls, usize::from(shared));
+                        assert_eq!(p.projection_bytes, data.len() as u64);
+                        assert_eq!(reader.bytes, if resident { 0 } else { data.len() });
+                        if tokens == 1 && resident {
+                            assert_eq!(p.projection_calls[2] > 0, split_decode);
+                        }
+                        for (got, want) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                            assert_eq!(got.len(), want.len());
+                            assert!(
+                                got.iter()
+                                    .zip(want)
+                                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_head_reuses_greedy_scores_and_writes_capture_directly() {
+        let (span, data) = split_span(Kind::Q4K);
+        let mut reader = Reader::new(std::io::Cursor::new(data), 1 << 20).unwrap();
+        let x = vec![0.5; span.cols];
+        let mut pool = Pool::new(Parallelism {
+            threads: 3,
+            split_decode: true,
+            multi_token_kernel: true,
+            ..Parallelism::default()
+        });
+        let expected = reader.argmax(&mut pool, span, &x, None).unwrap();
+        let row = reader.head_scratch.as_ptr();
+        assert_eq!(reader.head_scratch.len(), span.rows);
+        assert_eq!(reader.argmax(&mut pool, span, &x, None).unwrap(), expected);
+        assert_eq!(reader.head_scratch.as_ptr(), row);
+        let capture = Vec::with_capacity(span.rows);
+        let ptr = capture.as_ptr();
+        reader.capture = Some(capture);
+        assert_eq!(reader.argmax(&mut pool, span, &x, None).unwrap(), expected);
+        let captured = reader.capture.take().unwrap();
+        assert_eq!(captured.as_ptr(), ptr);
+        assert_eq!(captured, reader.head_scratch);
+        reader.clear_head_scratch();
+        assert_eq!(reader.head_scratch.capacity(), 0);
+    }
+    #[test]
+    fn single_token_row_split_matches_serial_bits() {
+        for kind in [Kind::Q8_0, Kind::Q4K, Kind::Q6K] {
+            let (s, mut data) = split_span(kind);
+            let x: Vec<Vec<f32>> = vec![(0..s.cols).map(|i| (i % 29) as f32 / 7. - 2.).collect()];
+            let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 1 << 20).unwrap();
+            let mut expected = vec![0.; s.rows];
+            reader.project(s, &x[0], |i, v| expected[i] = v).unwrap();
+            // Two identical best rows, far enough apart to land on different
+            // workers. The lower index must win.
+            let best = (0..s.rows)
+                .max_by(|&a, &b| expected[a].total_cmp(&expected[b]))
+                .unwrap();
+            let row = data[best * s.stride..][..s.stride].to_vec();
+            for at in [1234, 11000] {
+                data[at * s.stride..][..s.stride].copy_from_slice(&row);
+                expected[at] = expected[best];
+            }
+            let first = best.min(1234);
+            for resident in [false, true] {
+                let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 1 << 20).unwrap();
+                if resident {
+                    reader.resident = data.clone();
+                }
+                reader.timer.enabled = true;
+                let mut serial_hash = 0;
+                for (threads, split_decode) in [
+                    (1, false),
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (4, true),
+                    (7, true),
+                ] {
+                    let mut pool = Pool::new(Parallelism {
+                        threads,
+                        split_decode,
+                        ..Parallelism::from(CpuSettings::default())
+                    });
+                    reader.begin_request().unwrap();
+                    reader.timer.phases = Default::default();
+                    let mut y = vec![vec![1.; s.rows]];
+                    reader
+                        .project_batch(&mut pool, s, &x, &mut y, |a, b| a + b)
+                        .unwrap();
+                    for (got, want) in y[0].iter().zip(&expected) {
+                        assert_eq!(got.to_bits(), (1. + want).to_bits());
+                    }
+                    let mut hash = 1;
+                    let (score, index) =
+                        reader.argmax(&mut pool, s, &x[0], Some(&mut hash)).unwrap();
+                    assert_eq!((score.to_bits(), index), (expected[best].to_bits(), first));
+                    if threads == 1 {
+                        serial_hash = hash;
+                    }
+                    assert_eq!(hash, serial_hash);
+                    // The split really ran, and only when asked for.
+                    let parallel: usize = reader.timer.phases.projection_calls[2..].iter().sum();
+                    assert_eq!(parallel > 0, split_decode && threads > 1);
+                }
+            }
+        }
+    }
+    #[test]
+    fn multi_token_projection_matches_per_token_bits() {
+        for kind in [Kind::Q8_0, Kind::Q5_0, Kind::Q4K, Kind::Q6K] {
+            let (s, data) = split_span(kind);
+            let x: Vec<Vec<f32>> = (0..7)
+                .map(|t| {
+                    (0..s.cols)
+                        .map(|i| ((i + 3 * t) % 31) as f32 / 9. - 1.5)
+                        .collect()
+                })
+                .collect();
+            let mut reader = Reader::new(std::io::Cursor::new(data), 1 << 20).unwrap();
+            let mut reference = None;
+            for (threads, multi_token_kernel) in [(1, false), (1, true), (4, true)] {
+                let mut pool = Pool::new(Parallelism {
+                    threads,
+                    multi_token_kernel,
+                    ..Parallelism::from(CpuSettings::default())
+                });
+                for tokens in [2, 4, 5, 7] {
+                    let mut y = vec![vec![1.; s.rows]; tokens];
+                    reader.begin_request().unwrap();
+                    reader
+                        .project_batch(&mut pool, s, &x[..tokens], &mut y, |a, b| a + b)
+                        .unwrap();
+                    let bits: Vec<Vec<u32>> = y
+                        .iter()
+                        .map(|row| row.iter().map(|v| v.to_bits()).collect())
+                        .collect();
+                    let full = reference.get_or_insert_with(|| {
+                        x.iter()
+                            .map(|v| {
+                                let mut row = vec![0u32; s.rows];
+                                reader
+                                    .project(s, v, |i, val| row[i] = (1. + val).to_bits())
+                                    .unwrap();
+                                row
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    assert_eq!(bits[..], full[..tokens]);
+                }
+            }
+        }
+    }
+    #[test]
+    fn worker_errors_and_panics_leave_the_reader_usable() {
+        let s = Span {
+            start: 0,
+            rows: 2200,
+            cols: 64,
+            stride: 68,
+            kind: Kind::Q8_0,
+        };
+        let mut data = vec![0u8; s.rows * s.stride];
+        // An infinite block scale in one late row fails its dot.
+        data[2000 * s.stride..][..2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        let mut reader = Reader::new(std::io::Cursor::new(data), 65536).unwrap();
+        // Enough tokens for each tile to go to the workers.
+        let x = vec![vec![1.; s.cols]; 16];
+        let mut pool = Pool::new(Parallelism {
+            threads: 4,
+            ..Parallelism::from(CpuSettings::default())
+        });
+        let mut y = vec![vec![0.; s.rows]; x.len()];
+        assert!(
+            reader
+                .project_batch(&mut pool, s, &x, &mut y, |a, b| a + b)
+                .is_err()
+        );
+        reader.begin_request().unwrap();
+        let good = Span { rows: 1900, ..s };
+        let mut y = vec![vec![0.; good.rows]; x.len()];
+        assert!(
+            reader
+                .project_batch(&mut pool, good, &x, &mut y, |_, _| panic!("intentional"))
+                .is_err()
+        );
+        reader.begin_request().unwrap();
+        reader
+            .project_batch(&mut pool, good, &x, &mut y, |a, b| a + b)
+            .unwrap();
+    }
+    #[test]
+    fn failed_consumer_and_short_read_leave_no_pending_tiles() {
+        // A test binary can be relinked while a long accelerator suite runs.
+        // Keep the source immutable and exercise the actual prefetch worker.
+        let end = 2 * 65536;
+        let file = std::io::Cursor::new(vec![0x47u8; end]);
+        let mut reader = Reader::new(file, 65536).unwrap();
+        let s = Span {
+            start: 0,
+            rows: 2,
+            cols: 16384,
+            stride: 65536,
+            kind: Kind::F32,
+        };
+        assert!(reader.raw(s, 0, 2, |_, _| Err("stop".into())).is_err());
+        reader.begin_request().unwrap();
+        assert!(
+            reader
+                .raw(Span { start: end, ..s }, 0, 2, |_, _| Ok(()))
+                .is_err()
+        );
+        reader.begin_request().unwrap();
+        assert_eq!((reader.bytes, reader.reads, reader.prefetched), (0, 0, 0));
+        let mut calls = 0;
+        reader
+            .raw(
+                Span {
+                    stride: 4,
+                    cols: 1,
+                    ..s
+                },
+                0,
+                1,
+                |_, block| {
+                    calls += 1;
+                    assert_eq!(block, &[0x47; 4]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!((calls, reader.bytes, reader.reads), (1, 4, 1));
+    }
+}

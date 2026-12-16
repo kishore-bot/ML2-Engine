@@ -1,0 +1,97 @@
+//! Optional wall-clock breakdown of prompt prefill. Disabled by default: each
+//! site then costs one branch and reads no clock. It never changes arithmetic.
+//! All clocks run on the calling thread, so row workers are not counted twice.
+use ml_tensor::gguf::Kind;
+use std::time::{Duration, Instant};
+
+pub(super) fn kind_index(kind: Kind) -> usize {
+    match kind {
+        Kind::F32 => 0,
+        Kind::F16 => 1,
+        Kind::Q4_0 => 2,
+        Kind::Q5_0 => 3,
+        Kind::Q8_0 => 4,
+        Kind::Q4K => 5,
+        Kind::Q5K => 6,
+        Kind::Q6K => 7,
+        Kind::IQ4XS => 8,
+        Kind::IQ4NL => 9,
+        Kind::Q4_1 => 10,
+    }
+}
+
+/// Caller wall times nested in the phase totals. Join includes work still
+/// running on peers. Neither it nor dispatch measures pure scheduler cost.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkerTimes {
+    pub jobs: usize,
+    pub chunks: usize,
+    pub dispatch: Duration,
+    pub caller: Duration,
+    pub join: Duration,
+}
+
+/// Totals for prefill or decode since the last snapshot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Phases {
+    pub math: super::math::MathProfile,
+    pub workers: WorkerTimes,
+    pub pool_threads: usize,
+    pub pinned_workers: usize,
+    /// Panel lookup and first-use conversion, included in projection.
+    pub repack: Duration,
+    pub panel_calls: usize,
+    pub q4k_gpu_calls: usize,
+    pub q6k_gpu_calls: usize,
+    pub cooperative_calls: usize,
+    pub shared_qkv_calls: usize,
+    pub fused_cpu_calls: usize,
+    pub fused_gpu_calls: usize,
+    pub accelerator_calls: usize,
+    pub accelerator_failures: usize,
+    pub accelerator_time: Duration,
+    pub projection_bytes: u64,
+    /// Matrix projections, split into read wait, activation packing and kernels.
+    pub projection: Duration,
+    /// Time blocked on the weight reader inside projections.
+    pub projection_wait: Duration,
+    /// Time blocked on the weight reader anywhere, including small tensors.
+    pub read_wait: Duration,
+    /// Quantizing activations before the kernels run.
+    pub pack: Duration,
+    /// Projection time without wait and packing, by weight format. Includes
+    /// worker wake and join, and the SwiGLU gate applied with ffn_up.
+    pub kernel: [Duration; 11],
+    /// The part of `projection` spent on the final output head.
+    pub head: Duration,
+    /// Grouped attention over the KV pages.
+    pub attention: Duration,
+    /// Rotary embedding, FP16 rounding and KV append.
+    pub kv: Duration,
+    /// Calls by the number of threads available to them, calling thread
+    /// included. The last slot counts four or more.
+    pub projection_calls: [usize; 5],
+    pub attention_calls: [usize; 5],
+    /// FNV-1a over the bits of every head score, to compare batch sizes.
+    pub logits_hash: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Timer {
+    pub enabled: bool,
+    pub phases: Phases,
+}
+
+impl Timer {
+    pub fn start(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
+    pub fn threads(calls: &mut [usize; 5], threads: usize) {
+        calls[threads.min(4)] += 1;
+    }
+}
+
+pub(super) fn since(start: Option<Instant>) -> Duration {
+    start.map_or(Duration::ZERO, |s| s.elapsed())
+}

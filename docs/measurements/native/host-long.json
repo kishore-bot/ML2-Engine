@@ -1,0 +1,10 @@
+{
+  "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+  "command": "complete @stdin 1024 2 8192",
+  "prompt": "repeat ASCII space+a 7168 times",
+  "model_sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+  "binary_sha256": "377a5b514d3054d6e7eeb9fc0b975b145d78f4a83a4912d043081166a61d1f92",
+  "wall_seconds": 156.55408329800002,
+  "output_hash": "73513c0afcd4805ae82041a54244bd192dad8296cd3ce63a931be78c497a9f26",
+  "log": "load_ms=115.48 sha256=2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d\nMetrics { prompt_tokens: 7168, generated: 6, ended: true, first_token: Some(155.882936339s), elapsed: 156.314715406s, workspace_bytes: 192919696, retained_bytes: 105594976, weight_bytes_read: 0, final_threads: 2, prefill: None, decode: None }\nrepacked_bytes=0\n"
+}

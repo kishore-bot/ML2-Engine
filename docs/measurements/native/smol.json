@@ -1,0 +1,120 @@
+{
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.44",
+  "model": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+  "model_sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+  "legacy_reference": true,
+  "prompt": "The board voted to",
+  "threads": 2,
+  "batch": 32,
+  "context": 256,
+  "tokens": 16,
+  "parity": true,
+  "medians": {
+    "both": {
+      "wall_ms": 357.352,
+      "load_ms": 124.5,
+      "ttft_ms": 28.566,
+      "after_first_tps": 81.587,
+      "peak_kib": 118444
+    },
+    "llama.cpp": {
+      "wall_ms": 201.08,
+      "load_ms": 69,
+      "ttft_ms": 18.85,
+      "after_first_tps": 142.523,
+      "peak_kib": 145004
+    }
+  },
+  "trials": [
+    {
+      "engine": "both",
+      "wall_ms": 367.88,
+      "load_ms": 124.5,
+      "ttft_ms": 31.89,
+      "elapsed_ms": 234.316,
+      "after_first_tps": 74.101,
+      "cpu_ms": 533.94,
+      "voluntary_switches": 1354,
+      "peak_kib": 118480,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    },
+    {
+      "engine": "llama.cpp",
+      "wall_ms": 202.803,
+      "load_ms": 69,
+      "ttft_ms": 17.825,
+      "elapsed_ms": 124.471,
+      "after_first_tps": 140.652,
+      "cpu_ms": 284.155,
+      "voluntary_switches": 18,
+      "peak_kib": 145124,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    },
+    {
+      "engine": "llama.cpp",
+      "wall_ms": 201.08,
+      "load_ms": 72,
+      "ttft_ms": 18.987,
+      "elapsed_ms": 119.273,
+      "after_first_tps": 149.571,
+      "cpu_ms": 277.709,
+      "voluntary_switches": 18,
+      "peak_kib": 145004,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    },
+    {
+      "engine": "both",
+      "wall_ms": 357.352,
+      "load_ms": 143.58,
+      "ttft_ms": 28.566,
+      "elapsed_ms": 206.416,
+      "after_first_tps": 84.341,
+      "cpu_ms": 529.513,
+      "voluntary_switches": 1319,
+      "peak_kib": 118444,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    },
+    {
+      "engine": "both",
+      "wall_ms": 334.533,
+      "load_ms": 114.98,
+      "ttft_ms": 27.95,
+      "elapsed_ms": 211.804,
+      "after_first_tps": 81.587,
+      "cpu_ms": 489.931,
+      "voluntary_switches": 1349,
+      "peak_kib": 118268,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    },
+    {
+      "engine": "llama.cpp",
+      "wall_ms": 199.464,
+      "load_ms": 66,
+      "ttft_ms": 18.85,
+      "elapsed_ms": 124.097,
+      "after_first_tps": 142.523,
+      "cpu_ms": 279.265,
+      "voluntary_switches": 18,
+      "peak_kib": 144824,
+      "prompt_tokens": 4,
+      "generated": 16,
+      "ended": false,
+      "sha256": "678bbc37a6b7d2630665ce77c149bfa7ee513a8a3f68263aee064fd097c28130"
+    }
+  ]
+}
