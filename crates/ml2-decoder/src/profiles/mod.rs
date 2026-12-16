@@ -7,6 +7,9 @@ mod cache;
 mod document;
 mod fusion;
 mod kv;
+mod loading;
+use loading::{Admission, Retention, check_cancel};
+pub use loading::{LoadProfile, SessionLimits};
 mod math;
 pub use math::MathProfile;
 mod phases;
@@ -30,7 +33,12 @@ pub use ml_tensor::cpu_settings::{CoreSet, CpuSelection, CpuSettings};
 use ml_tensor::gguf::{Span, Value, index, metadata};
 use phases::{Timer, since};
 use sha2::Digest;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
 use stream::Reader;
 type Result<T> = std::result::Result<T, String>;
 impl From<CpuSettings> for Parallelism {
@@ -67,6 +75,7 @@ fn unpack(x: u16) -> f32 {
     ml_tensor::cpu::decode_half(x.to_le_bytes())
 }
 pub struct Model {
+    load_profile: LoadProfile,
     audit: bool,
     prune_last: bool,
     file_bytes: u64,
@@ -154,39 +163,83 @@ impl Model {
         budget: usize,
         cpu: CpuSelection,
     ) -> Result<Option<Self>> {
+        Self::load_checked(
+            path,
+            tile,
+            Admission::Budget(budget),
+            cpu,
+            &AtomicBool::new(false),
+        )
+    }
+    fn load_checked(
+        path: &Path,
+        tile: usize,
+        admission: Admission,
+        cpu: CpuSelection,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        let start = Instant::now();
+        check_cancel(cancel)?;
+        if !(stream::PAGE..=8 << 20).contains(&tile) {
+            return Err("tile must be 64 KiB to 8 MiB".into());
+        }
         let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if !(1..=loading::MAX_SIZE).contains(&size) {
+            return Ok(None);
+        }
+        let mut profile = LoadProfile {
+            file_open: start.elapsed(),
+            ..Default::default()
+        };
+        let retention = Instant::now();
         let mut prefix = Vec::new();
-        let length = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
-            .map_err(|_| "oversize model")?;
-        let wanted = length > 0 && length <= budget;
-        let retain = wanted
-            && crate::resources::available_memory().is_some_and(|free| {
-                free.saturating_sub(crate::resources::WEIGHT_HEADROOM) >= length as u64
-            })
-            && prefix.try_reserve_exact(length).is_ok();
-        let keep = if retain { length } else { 16 << 20 };
-        let size = length;
+        let size = usize::try_from(size).map_err(|_| "oversize model")?;
+        let mut decision = admission.plan(
+            size,
+            tile,
+            cpu.settings().threads,
+            crate::resources::available_memory(),
+        )?;
+        if decision == Retention::Resident && prefix.try_reserve_exact(size).is_err() {
+            decision = Retention::Retry("reservation_failed");
+        }
+        profile.retention_reason = decision.reason();
+        let retain = decision == Retention::Resident;
+        let keep = if retain {
+            size
+        } else {
+            let header = size.min(loading::HEADER);
+            prefix
+                .try_reserve_exact(header)
+                .map_err(|e| e.to_string())?;
+            header
+        };
+        profile.retention = retention.elapsed();
         let (hash, pages) = verify::read(
             &mut file,
             size,
             keep,
             &mut prefix,
             cpu.settings().threads > 1,
+            cancel,
+            &mut profile,
         )?;
+        if file.metadata().map_err(|e| e.to_string())?.len() != size as u64 {
+            return Err("checkpoint length changed during verification".into());
+        }
+        check_cancel(cancel)?;
+        let finalize = Instant::now();
         let digest = hash
             .finalize()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let arch = match digest.as_str() {
-            "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff" => "lfm2",
-            "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5" => "lfm2",
-            // unsloth/Qwen3-1.7B-GGUF, Q4_K_M (revision d7f544ee).
-            "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897" => "qwen3",
-            "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5" => "qwen3",
-            digest if Self::is_smollm2_digest(digest) => "llama",
-            _ => return Ok(None),
+        profile.file_hash += finalize.elapsed();
+        let Some(arch) = loading::identify(&digest, size as u64)? else {
+            return Ok(None);
         };
+        let parse = Instant::now();
         let spans = index(&prefix, size)?;
         let m = metadata(&prefix)?;
         let uint = |key: &str| match m.get(key) {
@@ -206,17 +259,26 @@ impl Model {
         } else {
             width / uint(&format!("{arch}.attention.head_count"))?
         };
+        check_cancel(cancel)?;
         let tokenizer = Tokenizer::load(&prefix)?;
+        let plan = Plan::compile(spans, arch, uint(&format!("{arch}.block_count"))?, head)?;
+        profile.parse = parse.elapsed();
+        check_cancel(cancel)?;
+        let setup = Instant::now();
+        let reader = Reader::verified(file, tile, size, pages)?;
+        let pool = Pool::new(cpu.settings().into());
+        profile.pool_setup = setup.elapsed();
         let mut model = Self {
+            load_profile: profile,
             prune_last: cfg!(target_arch = "aarch64")
                 && std::env::var("ML2_LAST_ONLY").as_deref() == Ok("1"),
             audit: std::env::var("ML2_TRACE_LAYERS").as_deref() == Ok("1"),
-            reader: Reader::verified(file, tile, size, pages)?,
-            pool: Pool::new(cpu.settings().into()),
+            reader,
+            pool,
             cpu,
             file_bytes: size as u64,
             hot: cache::Cache::new(tile.min(1 << 20)),
-            plan: Plan::compile(spans, arch, uint(&format!("{arch}.block_count"))?, head)?,
+            plan,
             tokenizer: Arc::new(tokenizer),
             arch: arch.into(),
             instruct: digest != "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff",
@@ -228,12 +290,22 @@ impl Model {
             eps: float(&format!("{arch}.attention.layer_norm_rms_epsilon"))?,
             eos: uint("tokenizer.ggml.eos_token_id")?,
 
-            retain_weights: wanted,
+            retain_weights: decision != Retention::Stream,
         };
-        if retain && prefix.len() == size {
+        check_cancel(cancel)?;
+        let retention = Instant::now();
+        if retain {
+            model.load_profile.retained_bytes = prefix.len() as u64;
             model.reader.resident = prefix;
+        } else {
+            drop(prefix);
         }
+        model.load_profile.retention += retention.elapsed();
+        model.load_profile.total = start.elapsed();
         Ok(Some(model))
+    }
+    pub fn load_profile(&self) -> LoadProfile {
+        self.load_profile
     }
     /// SHA-256 of the digest-verified checkpoint.
     pub fn model_sha256(&self) -> &str {
@@ -409,8 +481,14 @@ impl Model {
             // Kernel selection and attention thresholds are caller-side decisions.
             self.pool.config = config;
         } else {
-            let timing = self.pool.timing.take();
+            let timing = self
+                .pool
+                .timing
+                .is_some()
+                .then(|| self.pool.take_worker_times());
+            let dispatch = self.pool.take_dispatch();
             self.pool = Pool::new(config);
+            self.pool.merge_dispatch(&dispatch);
             self.pool.timing = timing;
         }
     }

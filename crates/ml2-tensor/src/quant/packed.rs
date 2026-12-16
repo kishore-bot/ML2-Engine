@@ -199,11 +199,13 @@ impl PackedK {
             unsafe {
                 match (kind, tokens) {
                     (Kind::Q4K, [x]) if dot => {
+                        crate::dispatch::record(kind, "dotprod_sdot", 2, 1, stride);
                         for v in tile::q4_decode([a.as_chunks().0, b.as_chunks().0], x.blocks()) {
                             emit(&[v])?;
                         }
                     }
                     (Kind::Q4K, [p, q, r, s]) if i8mm => {
+                        crate::dispatch::record(kind, "i8mm_smmla", 2, 4, stride);
                         for v in tile::q4_gemm(
                             [a.as_chunks().0, b.as_chunks().0],
                             [p, q, r, s].map(Self::blocks),
@@ -212,12 +214,14 @@ impl PackedK {
                         }
                     }
                     (Kind::Q6K, [p, q, r, s]) if i8mm && super::four_token_enabled(kind) => {
+                        crate::dispatch::record(kind, "i8mm_smmla", 2, 4, stride);
                         let rows = [a.as_chunks().0, b.as_chunks().0];
                         for v in tile::q6_gemm(rows, [p, q, r, s].map(Self::blocks)) {
                             emit(&v)?;
                         }
                     }
                     (Kind::Q6K, [x]) => {
+                        crate::dispatch::record(kind, crate::dispatch::arm_dot(), 2, 1, stride);
                         let w = [a.as_chunks().0, b.as_chunks().0];
                         let v = if dot {
                             tile::q6_dot(w, [x.blocks()])
@@ -229,6 +233,7 @@ impl PackedK {
                         }
                     }
                     (Kind::Q6K, [x, y]) if dot => {
+                        crate::dispatch::record(kind, "dotprod_sdot", 2, 2, stride);
                         for v in tile::q6_dot(
                             [a.as_chunks().0, b.as_chunks().0],
                             [x.blocks(), y.blocks()],
@@ -269,6 +274,7 @@ impl PackedK {
             let (groups, tail) = tokens.as_chunks::<4>();
             let (outputs, rest) = out.as_chunks_mut::<4>();
             for (group, scores) in groups.iter().zip(outputs) {
+                crate::dispatch::record(kind, "avx2_fma", 1, 4, row.len());
                 let x: [&[Block]; 4] = std::array::from_fn(|i| group[i].blocks());
                 // SAFETY: both features detected and all four widths validated.
                 *scores = unsafe {
@@ -298,6 +304,7 @@ impl PackedK {
                 return Err("K width mismatch");
             }
             for (tokens, out) in tokens.chunks(4).zip(out.chunks_mut(4)) {
+                crate::dispatch::record(kind, "dotprod_sdot", 1, tokens.len(), row.len());
                 // SAFETY: feature detected, row length checked for every token.
                 unsafe {
                     match tokens.len() {
@@ -347,15 +354,18 @@ impl PackedK {
             return Err("K width mismatch");
         }
         if kind == Kind::IQ4XS {
+            crate::dispatch::record(kind, "scalar", 1, 1, row.len());
             return super::narrow::xs(self.blocks(), row);
         }
         if kind == Kind::Q4K && self.gemm {
             #[cfg(target_arch = "x86_64")]
             if _accelerate && super::x86::enabled() {
+                crate::dispatch::record(kind, "avx2_fma", 1, 1, row.len());
                 // SAFETY: runtime features and 144-byte block count checked.
                 let score = unsafe { super::x86::q4k_gemm([self.blocks()], row)[0] };
                 return score.is_finite().then_some(score).ok_or("nonfinite K dot");
             }
+            crate::dispatch::record(kind, "scalar_gemm", 1, 1, row.len());
             let (mut acc, mut offset) = (0f32, 0f32);
             for (a, b) in self.blocks().iter().zip(row.as_chunks::<144>().0) {
                 let d = decode_half([b[0], b[1]]) * a.scale;
@@ -386,6 +396,12 @@ impl PackedK {
             && std::arch::is_aarch64_feature_detected!("neon")
         {
             use super::arm::{affine, tile};
+            let path = if kind != Kind::Q6K && std::arch::is_aarch64_feature_detected!("i8mm") {
+                "i8mm_usdot"
+            } else {
+                crate::dispatch::arm_dot()
+            };
+            crate::dispatch::record(kind, path, 1, 1, row.len());
             // Dispatch once per row. For Q6_K the shared kernel consumes the
             // activation's precomputed half sums and keeps all eight lanes live.
             // SAFETY: row width and NEON verified. SDOT has an additional guard.
@@ -408,6 +424,7 @@ impl PackedK {
         }
         #[cfg(target_arch = "x86_64")]
         if _accelerate && matches!(kind, Kind::Q4K | Kind::Q6K) && super::x86::enabled() {
+            crate::dispatch::record(kind, "avx2_fma", 1, 1, row.len());
             // SAFETY: both target features detected, block count and kind checked.
             let score = unsafe {
                 if kind == Kind::Q4K {
@@ -421,6 +438,13 @@ impl PackedK {
             return score.is_finite().then_some(score).ok_or("nonfinite K dot");
         }
         let baseline = arm_reference() && !self.gemm;
+        crate::dispatch::record(
+            kind,
+            if self.gemm { "scalar_gemm" } else { "scalar" },
+            1,
+            1,
+            row.len(),
+        );
         let mut acc = [0_f32; 8];
         let mut offset = 0f32;
         for (x, b) in self.blocks().iter().zip(row.chunks_exact(stride)) {

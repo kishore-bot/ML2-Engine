@@ -30,6 +30,7 @@ pub fn run(
     mode: &str,
     limit: usize,
     tune: bool,
+    recorder: &super::profile::Recorder,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdin = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -46,15 +47,26 @@ pub fn run(
             }
             _ => return Err("invalid framed mode or blank document".into()),
         };
-        if first && tune && limit >= 2 && s.prompt_ids(input, limit)?.len() <= 64 {
+        let calibrated = first && tune && limit >= 2 && s.prompt_ids(input, limit)?.len() <= 64;
+        if calibrated {
             eprintln!(
                 "calibration={:?}",
                 s.calibrate(input, limit.min(8), &cancel)?
             );
         }
+        let mut delivery = recorder.begin(if calibrated {
+            "calibrated"
+        } else if first {
+            "fresh"
+        } else {
+            "reused"
+        });
         first = false;
         let mut buffer = Vec::new();
         let metrics = s.generate(input, limit, &cancel, |piece| {
+            if let Some(d) = &mut delivery {
+                d.piece(piece);
+            }
             buffer.extend_from_slice(piece);
             true
         })?;
@@ -67,6 +79,12 @@ pub fn run(
         out.write_all(&n.to_le_bytes())?;
         out.write_all(&buffer)?;
         out.flush()?;
+        if n > 0
+            && let Some(d) = &mut delivery
+        {
+            d.visible();
+        }
+        recorder.emit(s, &metrics, delivery);
         eprintln!("{metrics:?}");
     }
     Ok(())

@@ -105,12 +105,16 @@ impl Session {
                 primary.into(),
             ));
         }
-        let free = ml2_policy::available_memory();
         let mut candidates = vec![primary.to_path_buf()];
-        candidates.extend_from_slice(alternatives);
+        for path in alternatives {
+            if !candidates.contains(path) {
+                candidates.push(path.clone());
+            }
+        }
         if policy == MemoryPolicy::Performance {
             candidates.sort_by_key(|p| p.metadata().map_or(u64::MAX, |m| m.len()));
         }
+        let mut fallback = None;
         for path in candidates {
             let Some(size) = path
                 .metadata()
@@ -120,10 +124,16 @@ impl Session {
             else {
                 continue;
             };
-            if free.is_none_or(|bytes| bytes.saturating_sub(cfg.reserve_bytes) < size) {
+            if !ml2_decoder::Model::can_retain_at_open(
+                size,
+                cfg.tile_bytes,
+                cfg.threads,
+                cfg.session_limits(),
+                ml2_policy::available_memory(),
+            ) {
                 continue;
             }
-            let session = Self::open_with_kernels(&path, cfg, kernels)?;
+            let mut session = Self::open_with_kernels(&path, cfg, kernels)?;
             let b = session.admission(cfg.context, cfg.context, cfg.batch)?;
             if session.model.weights_resident()
                 && b.available
@@ -131,11 +141,18 @@ impl Session {
             {
                 return Ok((session, path));
             }
+            // A failed reservation or a concurrent drop in available memory
+            // can invalidate the preflight. Reuse the verified descriptor.
+            if path == primary {
+                session.trim();
+                fallback = Some(session);
+            }
         }
-        Ok((
-            Self::open_with_kernels(primary, cfg, kernels)?,
-            primary.into(),
-        ))
+        let primary_session = match fallback {
+            Some(session) => session,
+            None => Self::open_with_kernels(primary, cfg, kernels)?,
+        };
+        Ok((primary_session, primary.into()))
     }
 }
 #[cfg(test)]

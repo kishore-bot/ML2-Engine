@@ -45,6 +45,7 @@ impl PackedK {
         let n = rows.len() / stride;
         for first in (0..n).step_by(ROWS) {
             let take = (n - first).min(ROWS);
+            crate::dispatch::record(crate::gguf::Kind::Q4K, "lut", take, 1, stride);
             let mut acc = [0f32; ROWS];
             let mut offset = [0f32; ROWS];
             for (b, x) in self.blocks().iter().enumerate() {

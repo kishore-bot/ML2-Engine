@@ -59,12 +59,16 @@ impl Session {
         let mut budget = self.control.budget()?;
         let positions = ids.len() + limit;
         let admission = self.admission(positions, ids.len(), budget.batch)?;
-        let mut ctx = self.model.open_request(
-            positions,
-            admission.batch,
-            budget.threads,
-            self.config.reserve_bytes,
-        )?;
+        let mut ctx = self
+            .model
+            .open_request_cancellable(
+                positions,
+                admission.batch,
+                budget.threads,
+                self.config.reserve_bytes,
+                cancel,
+            )
+            .map_err(super::load_error)?;
         let mut offset = 0;
         let mut pending = None;
         let mut step = 0;

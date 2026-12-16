@@ -14,6 +14,20 @@ fn invalid_configuration_precedes_io() {
 }
 
 #[test]
+fn cancellation_precedes_open() {
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        Session::open_cancellable(
+            "missing.gguf",
+            Config::default(),
+            Default::default(),
+            &cancelled
+        ),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
 #[ignore = "requires ML2_SMOL pointing to the verified SmolLM2 GGUF"]
 fn cancel_trim_and_reuse() {
     let path = std::env::var_os("ML2_SMOL").unwrap();

@@ -10,6 +10,13 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+struct CancelOpen(Arc<AtomicBool>);
+impl Drop for CancelOpen {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 const PIECES: usize = 8;
 const PENDING: usize = 2;
 
@@ -73,10 +80,13 @@ impl Engine {
         let path = path.into();
         let (jobs, mut queue) = mpsc::channel::<Job>(PENDING);
         let (ready, loaded) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Dropping the open future must also stop an in-progress file scan.
+        let _cancel_on_drop = CancelOpen(cancel.clone());
         std::thread::Builder::new()
             .name("ml2-inference".into())
             .spawn(move || {
-                let mut session = match Session::open_with_kernels(path, config, kernels) {
+                let mut session = match Session::open_cancellable(path, config, kernels, &cancel) {
                     Ok(session) => session,
                     Err(e) => {
                         let _ = ready.send(Err(e));

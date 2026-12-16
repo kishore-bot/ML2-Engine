@@ -2,9 +2,10 @@
 mod profiles;
 mod resources;
 mod tokenizer;
+pub use ml_tensor::dispatch;
 pub use profiles::{
-    CoreSet, CpuSelection, CpuSettings, MAX_BATCH, MathProfile, Model, Phases, Q5Backend,
-    RequestContext, RequestVocabulary,
+    CoreSet, CpuSelection, CpuSettings, LoadProfile, MAX_BATCH, MathProfile, Model, Phases,
+    Q5Backend, RequestContext, RequestVocabulary, SessionLimits,
 };
 use tokenizer::Tokenizer;
 

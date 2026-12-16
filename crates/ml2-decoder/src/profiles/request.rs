@@ -1,7 +1,14 @@
 //! Step-wise CPU execution for the shared runtime's verified chat profiles.
-use super::{Cache, CpuSettings, Model, Phases, Result, Tokenizer, document};
+use super::{
+    Admission, Cache, CpuSettings, Model, Phases, Result, SessionLimits, Tokenizer, check_cancel,
+    document,
+};
 use crate::resources::{WEIGHT_HEADROOM, available_memory};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
 
 /// Hard bound for the dynamic request API. Normal app opens still cap at 32.
 pub const MAX_BATCH: usize = 128;
@@ -88,6 +95,8 @@ impl RequestVocabulary {
 /// One sequence with private attention, convolution, and logit state.
 pub struct RequestContext<'a> {
     model: &'a mut Model,
+    reload_bytes: u64,
+    reload_time: Duration,
     states: Vec<Cache>,
     workspace: super::BatchWorkspace,
     context: usize,
@@ -117,18 +126,50 @@ impl Model {
         reserve: u64,
         stream: bool,
     ) -> Result<Self> {
-        let budget = if stream {
-            0
-        } else {
-            let headroom = reserve
-                .max(WEIGHT_HEADROOM)
-                .saturating_add((tile as u64).saturating_mul(2));
-            let free = available_memory().unwrap_or(0).saturating_sub(headroom);
-            // Never preallocate arbitrary file sizes before identity is known.
-            free.min(1 << 30) as usize
-        };
-        let mut model = Self::open_with_cpu(path, tile, budget, cpu)?;
-        model.retain_weights = !stream;
+        Self::open_for_session_cancellable(
+            path,
+            tile,
+            cpu,
+            reserve,
+            stream,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub fn open_for_session_cancellable(
+        path: &Path,
+        tile: usize,
+        cpu: CpuSettings,
+        reserve: u64,
+        stream: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        Self::open_for_session_with_limits(
+            path,
+            tile,
+            cpu,
+            SessionLimits::maximum(reserve),
+            stream,
+            cancel,
+        )
+    }
+
+    pub fn open_for_session_with_limits(
+        path: &Path,
+        tile: usize,
+        cpu: CpuSettings,
+        limits: SessionLimits,
+        stream: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let mut model = Self::load_checked(
+            path,
+            tile,
+            Admission::Session { limits, stream },
+            cpu.into(),
+            cancel,
+        )?
+        .ok_or("unverified streaming checkpoint")?;
         let mib = std::env::var("ML2_RESIDENT_MIB").ok();
         model.reader.partial.configure(mib.as_deref())?;
         Ok(model)
@@ -205,7 +246,7 @@ impl Model {
                     .ok_or("scratch cost overflow")?,
             )
             .and_then(|n| n.checked_add(scores))
-            .and_then(|n| n.checked_add(self.reader.tile_bytes() as u64))
+            .and_then(|n| n.checked_add(self.reader.unfilled_tile_bytes() as u64))
             .ok_or_else(|| "request cost overflow".into())
     }
 
@@ -229,14 +270,34 @@ impl Model {
         threads: usize,
         reserve_bytes: u64,
     ) -> Result<RequestContext<'_>> {
+        self.open_request_cancellable(
+            context,
+            batch,
+            threads,
+            reserve_bytes,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub fn open_request_cancellable(
+        &mut self,
+        context: usize,
+        batch: usize,
+        threads: usize,
+        reserve_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<RequestContext<'_>> {
+        check_cancel(cancel)?;
         let workspace = self.request_workspace(context, batch)?;
         if threads == 0 {
             return Err("request needs at least one thread".into());
         }
-        self.prepare_request_weights(workspace, reserve_bytes)?;
+        self.reader.begin_request()?;
+        let reload_time = self.prepare_request_weights(workspace, reserve_bytes, cancel)?;
+        check_cancel(cancel)?;
         let resident = self.weights_resident();
         if let Some(gpu) = self.reader.accelerator.as_mut() {
-            gpu.floor = reserve_bytes.saturating_add(workspace).max(WEIGHT_HEADROOM);
+            gpu.floor = reserve_bytes.max(WEIGHT_HEADROOM).saturating_add(workspace);
             let remaining = gpu.backend.budget().saturating_sub(gpu.backend.bytes()) as u64;
             if !resident
                 || available_memory().is_none_or(|free| free < gpu.floor.saturating_add(remaining))
@@ -245,20 +306,24 @@ impl Model {
             }
         }
         if self.weights_resident() && self.reader.panels.enabled() {
-            self.reader
-                .panels
-                .begin(available_memory(), workspace.saturating_add(reserve_bytes));
+            self.reader.panels.begin(
+                available_memory(),
+                workspace.saturating_add(reserve_bytes.max(WEIGHT_HEADROOM)),
+            );
         }
         let states = self.fresh_state(context, batch)?;
-        self.reader.begin_request()?;
         self.hot.begin_request();
         self.reader.capture = None;
         self.reader.timer.phases = Phases::default();
         if self.reader.timer.enabled {
+            let _ = self.pool.take_dispatch();
+            self.pool.take_worker_times();
             self.pool.timing = Some(Default::default());
         }
 
         let mut request = RequestContext {
+            reload_bytes: self.reader.bytes as u64,
+            reload_time,
             model: self,
             states,
             workspace: super::BatchWorkspace::default(),
@@ -274,35 +339,45 @@ impl Model {
         Ok(request)
     }
 
-    fn prepare_request_weights(&mut self, workspace: u64, reserve: u64) -> Result<()> {
+    fn prepare_request_weights(
+        &mut self,
+        workspace: u64,
+        reserve: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Duration> {
         let needed = workspace
             .checked_add(reserve)
             .ok_or("request cost overflow")?;
         let mut available = available_memory();
-        if (self.weights_resident() || self.reader.partial.bytes() != 0)
-            && available.is_none_or(|bytes| bytes < needed)
-        {
+        let resident_floor = workspace.saturating_add(reserve.max(WEIGHT_HEADROOM));
+        if self.reclaimable_bytes() != 0 && available.is_none_or(|bytes| bytes < resident_floor) {
             self.reader.discard_resident();
             available = available_memory();
         }
         let Some(available) = available else {
             self.reader.partial.clear();
-            return Ok(());
+            return Ok(Duration::ZERO);
         };
         if available < needed {
             return Err("insufficient memory for KV, scratch and reserve".into());
         }
+        let mut reload_time = Duration::ZERO;
         if self.retain_weights
             && !self.weights_resident()
-            && available.saturating_sub(needed.max(WEIGHT_HEADROOM)) >= self.file_bytes
+            && available.saturating_sub(resident_floor) >= self.file_bytes
             && let Ok(length) = usize::try_from(self.file_bytes)
         {
-            self.reader.retain(length);
+            let started = Instant::now();
+            if self.reader.retain_cancellable(length, cancel)? {
+                reload_time = started.elapsed();
+            }
         }
         if !self.weights_resident() && self.reader.partial.ceiling != 0 {
-            self.reader.partial.admit(available, needed, reserve);
+            self.reader
+                .partial
+                .admit(available, resident_floor, reserve);
         }
-        Ok(())
+        Ok(reload_time)
     }
 }
 
@@ -404,9 +479,7 @@ impl RequestContext<'_> {
             let mut phases = std::mem::take(&mut timer.phases);
             phases.pool_threads = self.model.pool.threads();
             phases.pinned_workers = self.model.pool.pinned();
-            if let Some(workers) = &mut self.model.pool.timing {
-                phases.workers = std::mem::take(workers);
-            }
+            phases.workers = self.model.pool.take_worker_times();
             phases
         })
     }
@@ -427,6 +500,18 @@ impl RequestContext<'_> {
 
     pub fn weight_bytes_read(&self) -> u64 {
         self.model.reader.bytes as u64
+    }
+
+    pub fn reload_bytes(&self) -> u64 {
+        self.reload_bytes
+    }
+
+    pub fn reload_time(&self) -> Duration {
+        self.reload_time
+    }
+
+    pub fn take_dispatch(&mut self) -> ml_tensor::dispatch::KernelProfile {
+        self.model.pool.take_dispatch()
     }
 
     pub fn release_reclaimable_weights(&mut self) {

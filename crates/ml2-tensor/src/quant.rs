@@ -233,6 +233,7 @@ impl Packed32 {
             let xs = std::array::from_fn(|i| tokens[i].0.as_chunks::<34>().0);
             // At least two complete rows fit in the checked tile.
             for (i, pair) in rows.chunks_exact(2 * stride).enumerate() {
+                crate::dispatch::record(kind, crate::dispatch::arm_dot(), 2, 4, stride);
                 let (a, b) = pair.split_at(stride);
                 // SAFETY: q5_pair_enabled checks NEON. All six slices have
                 // exactly stride / 22 blocks. The kernel checks DOTPROD.
@@ -356,10 +357,12 @@ impl Packed32 {
             return Err("invalid packed row length");
         }
         if matches!(kind, Kind::IQ4NL | Kind::Q4_1) {
+            crate::dispatch::record(kind, "scalar", 1, 1, w.len());
             return narrow::small(&self.0, kind, w, width);
         }
         #[cfg(target_arch = "x86_64")]
         if x86::enabled() {
+            crate::dispatch::record(kind, "avx2_fma", 1, 1, w.len());
             // SAFETY: AVX2 and FMA detected, packed length checked above.
             let score = unsafe {
                 if kind == Kind::Q4_0 {
@@ -377,6 +380,7 @@ impl Packed32 {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if std::arch::is_aarch64_feature_detected!("neon") {
+            crate::dispatch::record(kind, crate::dispatch::arm_dot(), 1, 1, w.len());
             // SAFETY: extension checked here and row width verified above.
             let score = unsafe {
                 if kind == Kind::Q4_0 {
@@ -392,6 +396,7 @@ impl Packed32 {
                 .then_some(score)
                 .ok_or("nonfinite projection");
         }
+        crate::dispatch::record(kind, "scalar", 1, 1, w.len());
         self.scalar(kind, w, width)
     }
 
@@ -413,6 +418,7 @@ impl Packed32 {
                     return Err("invalid packed row length");
                 }
                 while rows.len() >= 4 {
+                    crate::dispatch::record(kind, "avx2_fma_f16c", 4, 1, stride);
                     let first = rows.next().unwrap();
                     let group = [
                         first.1,
@@ -458,6 +464,7 @@ impl Packed32 {
                 return Err("invalid packed row length");
             }
             let x = std::array::from_fn(|i| tokens[i].0.as_chunks::<34>().0);
+            crate::dispatch::record(kind, crate::dispatch::arm_dot(), 1, 4, w.len());
             // SAFETY: NEON, all four activation lengths and the row were checked.
             let scores = unsafe { arm::q5_four(x, w.as_chunks::<22>().0) };
             if !scores.iter().all(|v| v.is_finite()) {
@@ -476,6 +483,7 @@ impl Packed32 {
                 return Err("invalid packed row length");
             }
             let xs = std::array::from_fn(|i| tokens[i].0.as_slice());
+            crate::dispatch::record(kind, "avx2_fma_f16c", 1, 4, w.len());
             // SAFETY: all target features and token widths checked above.
             let scores = unsafe { x86::dot_f16::<22, 4>(xs, w) };
             if !scores.iter().all(|v| v.is_finite()) {

@@ -3,6 +3,8 @@
 mod config;
 mod control;
 pub mod planning;
+pub mod profile;
+use profile::RequestProfile;
 pub mod trace;
 pub use planning::MemoryPolicy;
 pub mod sampling;
@@ -12,7 +14,7 @@ use control::Control;
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
 use ml2_decoder::{CpuSelection, Model, RequestVocabulary};
-pub use ml2_decoder::{Phases, Q5Backend};
+pub use ml2_decoder::{LoadProfile, Phases, Q5Backend, dispatch::KernelProfile};
 use std::{
     fmt,
     path::Path,
@@ -42,6 +44,13 @@ impl std::error::Error for Error {}
 impl From<String> for Error {
     fn from(s: String) -> Self {
         Self::Model(s)
+    }
+}
+fn load_error(message: String) -> Error {
+    if message == "cancelled" {
+        Error::Cancelled
+    } else {
+        Error::Model(message)
     }
 }
 
@@ -129,6 +138,7 @@ pub struct Session {
     config: Config,
     control: Control,
     tuning: tuning::Cache,
+    last_profile: Option<RequestProfile>,
 }
 impl Session {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
@@ -139,20 +149,34 @@ impl Session {
         config: Config,
         kernels: Kernels,
     ) -> Result<Self, Error> {
+        Self::open_cancellable(path, config, kernels, &AtomicBool::new(false))
+    }
+    /// Cooperative cancellation during initial verification and retention.
+    pub fn open_cancellable(
+        path: impl AsRef<Path>,
+        config: Config,
+        kernels: Kernels,
+        cancel: &AtomicBool,
+    ) -> Result<Self, Error> {
         let base = config.validate()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
         let mut control = Control::new(base, config.reserve_bytes);
         control.budget()?;
         let mut settings = CpuSelection::automatic().settings();
         settings.threads = config.threads;
         settings.decode_split = kernels.split_decode;
         settings.multi_token_kernel = kernels.multi_token;
-        let model = Model::open_for_session(
+        let model = Model::open_for_session_with_limits(
             path.as_ref(),
             config.tile_bytes,
             settings,
-            config.reserve_bytes,
+            config.session_limits(),
             kernels.stream_weights,
-        )?;
+            cancel,
+        )
+        .map_err(load_error)?;
         let vocab = model.request_vocabulary()?;
         if config.context > model.request_context_limit() {
             return Err(Error::Invalid("context exceeds model limit"));
@@ -163,8 +187,16 @@ impl Session {
             config,
             control,
             tuning: tuning::Cache::default(),
+            last_profile: None,
             gpu_phases: GpuPhases::Both,
         })
+    }
+    pub fn load_profile(&self) -> LoadProfile {
+        self.model.load_profile()
+    }
+    /// Profile of the last successful profiled generation, cleared on the next attempt.
+    pub fn last_profile(&self) -> Option<&RequestProfile> {
+        self.last_profile.as_ref()
     }
     /// Configured decode tiles, GEMM tiles, cache sizing, and detected L1 bytes.
     /// Actual execution additionally depends on CPU instructions and matrix shape.
@@ -264,6 +296,7 @@ impl Session {
         Ok(())
     }
     pub fn disable_profiling(&mut self) {
+        self.last_profile = None;
         self.model.disable_phase_timing();
     }
 
@@ -308,6 +341,11 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<Metrics, Error> {
+        self.last_profile = None;
+        let mut profile = self
+            .model
+            .phase_timing_enabled()
+            .then(RequestProfile::default);
         let start = Instant::now();
         let check = || {
             if cancel.load(Ordering::Relaxed) {
@@ -319,6 +357,11 @@ impl Session {
         check()?;
         let cfg = self.config;
         let ids = self.prompt_ids(input, limit)?;
+        let admission_start = profile.as_mut().map(|p| {
+            p.tokenization = start.elapsed();
+            p.resident_at_start = self.model.weights_resident();
+            Instant::now()
+        });
         // Charge only the positions reachable by this request.
         let positions = ids.len() + limit;
         let mut budget = self.control.budget()?;
@@ -330,15 +373,26 @@ impl Session {
         {
             self.model.set_cpu(settings);
         }
-        if self.model.phase_timing_enabled() {
+        if let (Some(p), Some(begin)) = (&mut profile, admission_start) {
+            p.admission = begin.elapsed();
+            p.admitted_batch = batch;
+            p.allowed_cpus = ml2_hardware::affinity::eligible_cpus();
+            p.observe_budget(0, 0, budget.threads, budget.batch);
             eprintln!(
                 "admitted_batch={batch} governor_batch={} workspace_bytes={workspace_bytes}",
                 budget.batch
             );
         }
-        let mut ctx =
-            self.model
-                .open_request(positions, batch, budget.threads, cfg.reserve_bytes)?;
+        let setup = profile.as_ref().map(|_| Instant::now());
+        let mut ctx = self
+            .model
+            .open_request_cancellable(positions, batch, budget.threads, cfg.reserve_bytes, cancel)
+            .map_err(load_error)?;
+        if let (Some(p), Some(begin)) = (&mut profile, setup) {
+            p.context_setup = begin.elapsed();
+            p.reload_bytes = ctx.reload_bytes();
+            p.reload = ctx.reload_time();
+        }
         let target_ns = std::env::var("ML2_HINT_MS")
             .ok()
             .and_then(|s| s.parse::<i64>().ok())
@@ -367,6 +421,9 @@ impl Session {
                 ctx.set_threads(next.threads);
             }
             budget = next;
+            if let Some(p) = &mut profile {
+                p.observe_budget(offset, generated, budget.threads, budget.batch);
+            }
             ctx.enable_accelerator(
                 budget.threads == cfg.threads
                     && budget.batch == cfg.batch
@@ -387,29 +444,38 @@ impl Session {
             } else {
                 None
             };
-            if let Some(id) = pending.take() {
-                ctx.evaluate(&[id])?;
-            } else if offset < ids.len() {
-                let end = (offset + budget.batch.min(batch)).min(ids.len());
-                if end < ids.len() {
+            let token = pending.take();
+            let end = (offset + budget.batch.min(batch)).min(ids.len());
+            let mut step = || -> Result<Option<usize>, Error> {
+                if let Some(id) = token {
+                    ctx.evaluate(&[id])?;
+                } else if end < ids.len() {
                     ctx.append_prefix(&ids[offset..end])?;
+                    return Ok(None);
                 } else {
                     ctx.evaluate(&ids[offset..end])?;
                 }
-                offset = end;
-                if offset < ids.len() {
-                    continue;
-                }
-            }
-            let id = if FIXED {
-                sampling::greedy_unmasked(ctx.logits()?, |id| !self.vocab.is_end(id))?
-            } else {
-                ctx.greedy_token()
-                    .map_err(|message| match message.as_str() {
-                        "invalid logits" => Error::InvalidLogits,
-                        _ => Error::Model(message),
-                    })?
+                let id = if FIXED {
+                    sampling::greedy_unmasked(ctx.logits()?, |id| !self.vocab.is_end(id))?
+                } else {
+                    ctx.greedy_token()
+                        .map_err(|message| match message.as_str() {
+                            "invalid logits" => Error::InvalidLogits,
+                            _ => Error::Model(message),
+                        })?
+                };
+                Ok(Some(id))
             };
+            let prediction = if let Some(p) = &mut profile {
+                if token.is_none() {
+                    p.prefill_batches.push(end - offset);
+                }
+                p.measure(token.is_some(), step)?
+            } else {
+                step()?
+            };
+            offset = end;
+            let Some(id) = prediction else { continue };
             if let (Some(start), Some(active)) = (decode_start, hint.as_mut())
                 && !active.report(start.elapsed())
             {
@@ -417,6 +483,9 @@ impl Session {
             }
             if generated == 0 {
                 prefill = ctx.take_profile();
+                if let Some(p) = &mut profile {
+                    p.prefill_kernels.merge(&ctx.take_dispatch());
+                }
             }
             check()?;
             if self.vocab.is_end(id) {
@@ -428,8 +497,12 @@ impl Session {
                 .piece(id)
                 .ok_or(Error::Invalid("missing token piece"))?;
             first_token.get_or_insert_with(|| start.elapsed());
+            let delivery = profile.as_ref().map(|_| Instant::now());
             if !sink(id, piece) {
                 return Err(Error::Cancelled);
+            }
+            if let (Some(p), Some(begin)) = (&mut profile, delivery) {
+                p.sink += begin.elapsed();
             }
             generated += 1;
             if generated < limit {
@@ -438,7 +511,14 @@ impl Session {
         }
         let weight_bytes_read = ctx.weight_bytes_read();
         let decode = ctx.take_profile();
+        if let Some(p) = &mut profile {
+            p.decode_kernels.merge(&ctx.take_dispatch());
+        }
         drop(ctx);
+        if let Some(p) = &mut profile {
+            p.resident_at_end = self.model.weights_resident();
+        }
+        self.last_profile = profile;
         Ok(Metrics {
             prompt_tokens: ids.len(),
             generated,

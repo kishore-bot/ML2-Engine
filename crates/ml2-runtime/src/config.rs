@@ -23,6 +23,13 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn session_limits(self) -> ml2_decoder::SessionLimits {
+        ml2_decoder::SessionLimits {
+            context: self.context,
+            batch: self.batch,
+            reserve: self.reserve_bytes,
+        }
+    }
     pub(crate) fn validate(self) -> Result<Budget, Error> {
         if !(2..=8192).contains(&self.context)
             || !(1..=self.context.min(ml2_decoder::MAX_BATCH)).contains(&self.batch)

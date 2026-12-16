@@ -24,6 +24,12 @@ LENGTHS = (32, 128, 189, 512, 2048, 7168)
 BOS = {
     "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d": 0,
     "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5": 1,
+    "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897": 0,
+}
+CHECKPOINT_BYTES = {
+    "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d": 105454432,
+    "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5": 730895168,
+    "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897": 1107409472,
 }
 
 
@@ -39,8 +45,10 @@ def options(argv):
         p.add_argument("--" + flag, required=True)
     p.add_argument("--adb", default="adb")
     p.add_argument("--reference")
-    p.add_argument("--mode", choices=("sweep", "stress", "sustain"), default="sweep",
+    p.add_argument("--mode", choices=("sweep", "stress", "sustain", "profile"), default="sweep",
                    help="stress masks stop tokens once, sustain requires normal generation")
+    p.add_argument("--weights", choices=("resident", "reload", "streaming"),
+                   help="profile a fresh, reused and trimmed session under this weight policy")
     p.add_argument("--ml2-cpu", nargs="+", type=cpu, default=[(2, 32)])
     p.add_argument("--reference-cpu", nargs="+", type=cpu, default=[(2, 32)])
     p.add_argument("--lengths", nargs="+", type=int, choices=LENGTHS)
@@ -58,14 +66,19 @@ def options(argv):
         p.error("specify one authorized serial and absolute Android paths")
     if a.document and a.mode != "sustain":
         p.error("documents require natural --mode sustain")
-    if a.mode == "sweep":
-        if not a.reference or not a.reference.startswith("/"):
+    if a.weights and a.mode != "profile":
+        p.error("--weights requires --mode profile")
+    if a.mode in ("sweep", "profile"):
+        if a.mode == "sweep" and (not a.reference or not a.reference.startswith("/")):
             p.error("sweep requires --reference /absolute/android/path")
+        if a.mode == "profile":
+            a.weights = a.weights or "resident"
+            a.lengths = a.lengths or [32]
         a.tokens = 4 if a.tokens is None else a.tokens
         a.runs = 2 if a.runs is None else a.runs
         a.lengths = a.lengths or LENGTHS
         if not 2 <= a.runs <= 16 or not 2 <= a.tokens <= 1024:
-            p.error("sweep requires 2..16 rounds and 2..1024 generated tokens")
+            p.error("expected 2..16 rounds and 2..1024 generated tokens")
     else:
         if len(a.ml2_cpu) != 1 or any(v is not None for v in (a.tokens, a.lengths, a.runs)):
             p.error("8K modes use one ML2 CPU configuration and fixed lengths")
@@ -96,20 +109,29 @@ def guarded(a, command, seconds, stdin=None):
     return proc.stdout, log
 
 
+def ml2_command(a, config):
+    threads, batch = config
+    profile = a.mode == "profile"
+    return ["env", "ML2_BACKEND=cpu", "ML2_PROFILE=1", f"ML2_WARMUPS={2 if profile else 0}",
+            f"ML2_TRIM_AFTER_WARMUP={int(profile)}",
+            f"ML2_STREAM={int(a.weights == 'streaming')}",
+            f"ML2_DEFER_RETENTION={int(a.weights == 'reload')}",
+            "ML2_TUNE=0", "ML2_REPACK_MIB=0", "ML2_RESIDENT_MIB=0",
+            "ML2_SPLIT_DECODE=1", "ML2_MULTI_TOKEN=1", "ML2_GRAPH_SPIN=0", "ML2_SPIN=0",
+            f"ML2_BATCH={batch}", f"ML2_CLAIM_BATCH={a.claim_batch}",
+            f"ML2_ARM_Q5X4={int(a.q5x4)}", f"ML2_ARM_Q6X4={int(a.q6x4)}",
+            f"ML2_QUERY_TILE={a.query_tile}", "ML2_ARM_REFERENCE=0",
+            f"ML2_ARM_TILES={int(a.arm_tiles)}", a.ml2, a.model,
+            "stress" if a.mode == "stress" else "complete", "@stdin", a.tokens, threads, 8192]
+
+
 def trial(a, engine, config, n, prompt, model_hash):
     threads, batch = config
     settings = argparse.Namespace(threads=threads, batch=batch, context=8192, tokens=a.tokens,
                                   cutoff=42, profile=True, isolate=None, ablate_arm=False)
     stress = a.mode == "stress"
     if engine == "ml2":
-        cmd = ["env", "ML2_BACKEND=cpu", "ML2_PROFILE=1", "ML2_WARMUPS=0",
-               "ML2_STREAM=0", "ML2_TUNE=0", "ML2_REPACK_MIB=0", "ML2_RESIDENT_MIB=0",
-               "ML2_SPLIT_DECODE=1", "ML2_MULTI_TOKEN=1", "ML2_GRAPH_SPIN=0", "ML2_SPIN=0",
-               f"ML2_BATCH={batch}", f"ML2_CLAIM_BATCH={a.claim_batch}",
-               f"ML2_ARM_Q5X4={int(a.q5x4)}", f"ML2_ARM_Q6X4={int(a.q6x4)}",
-               f"ML2_QUERY_TILE={a.query_tile}", "ML2_ARM_REFERENCE=0",
-               f"ML2_ARM_TILES={int(a.arm_tiles)}", a.ml2, a.model,
-               "stress" if stress else "complete", "@stdin", a.tokens, threads, 8192]
+        cmd = ml2_command(a, config)
     else:
         cmd = [a.reference, "run", a.model, prompt.decode(), "--fixed", "--runs", 1,
                "--top-k", 1, "--tokens", a.tokens, "--threads", threads,
@@ -139,6 +161,74 @@ def trial(a, engine, config, n, prompt, model_hash):
         row["arm"] = bench["arm_config"](log, (arm, arm, arm))
     row.update(threads=threads, batch=batch, prompt_sha256=hashlib.sha256(prompt).hexdigest())
     return row
+
+
+def lifecycle_rows(a, config, n, model_hash, output, log):
+    threads, batch = config
+    size = CHECKPOINT_BYTES[model_hash]
+    rows = [json.loads(line.removeprefix("ml2_profile=")) for line in log.splitlines()
+            if line.startswith("ml2_profile=")]
+    if [r["lifecycle"] for r in rows] != ["fresh", "reused", "after_trim"]:
+        raise ValueError("missing or reordered profile records")
+    if output.endswith(b"\r\n"):
+        output = output.replace(b"\r\n", b"\n")
+    if not output.endswith(b"\n") or not output[:-1]:
+        raise ValueError("missing completion")
+    digest = hashlib.sha256(output[:-1]).hexdigest()
+    streaming = a.weights == "streaming"
+    for i, r in enumerate(rows):
+        if (r["schema_version"] != 1 or r["model_sha256"] != model_hash
+                or r["prompt_tokens"] != n or r["generated"] != a.tokens or r["ended"]
+                or r["output_sha256"] != digest or r["backend"] != "cpu" or r["fallback_reason"]):
+            raise ValueError("profile identity, completion or execution mismatch")
+        if (r["requested_threads"] != threads or r["final_threads"] != threads
+                or r["admitted_batch"] != min(batch, n)
+                or r["prefill_batches"] != [min(batch, n-start) for start in range(0, n, batch)]
+                or not r["budgets"] or any((b["threads"], b["batch"]) != config for b in r["budgets"])):
+            raise ValueError("unexpected thread or batch budget")
+        for phase in ("prefill", "decode"):
+            p = r[phase]
+            if (p["pool_threads"] != threads or p["accelerator_calls"] or p["accelerator_failures"]
+                    or not p["kernels"] or not re.fullmatch("[0-9a-f]{16}", p["logits_hash"])
+                    or p["logits_hash"] != rows[0][phase]["logits_hash"]):
+                raise ValueError("unexpected dispatch or score drift")
+        if i == 0:
+            if r["open"]["bytes_read"] != size or not 0 < r["load_ms"] < math.inf:
+                raise ValueError("expected one verified file read")
+        elif r["open"] is not None or r["load_ms"] != 0:
+            raise ValueError("session was reopened")
+        if not 0 < r["ttft_ms"] < r["elapsed_ms"] < math.inf:
+            raise ValueError("invalid profile timings")
+        expected = size if not streaming and (i == 2 or (i == 0 and a.weights == "reload")) else 0
+        if (r["resident_at_open"] != (a.weights == "resident") or r["resident_at_end"] == streaming
+                or r["reload_bytes"] != expected or (r["streamed_bytes"] > 0) != streaming
+                or r["streamed_bytes"] < 0 or r["weight_bytes_read"] != expected + r["streamed_bytes"]):
+            raise ValueError("unexpected weight residency or reads")
+    return rows
+
+
+def profile_sessions(a, result):
+    result.update(weights=a.weights, profile_pass=False)
+    model_hash = result["model_sha256"]
+    for n in a.lengths:
+        prompt = b" a" * (n - BOS[model_hash])
+        signature = None
+        for run in range(a.runs):
+            for config in (a.ml2_cpu if run % 2 == 0 else reversed(a.ml2_cpu)):
+                out, log = guarded(a, ml2_command(a, config), 3600 if n >= 2048 else 600, prompt)
+                arm = bench["arm_config"](log, (int(a.arm_tiles),) * 3)
+                rows = lifecycle_rows(a, config, n, model_hash, out, log)
+                temps = [int(v) for v in re.findall(r"^battery_deci_c=(\d+)$", log, re.M)]
+                result["trials"].append(dict(round=run+1, threads=config[0], batch=config[1],
+                    prompt_sha256=hashlib.sha256(prompt).hexdigest(), peak_battery_c=max(temps)/10,
+                    arm=arm, requests=rows))
+                first = rows[0]
+                current = first["output_sha256"], first["prefill"]["logits_hash"], first["decode"]["logits_hash"]
+                if signature is not None and current != signature:
+                    raise ValueError("profile drift across launches")
+                signature = current
+    result["profile_pass"] = True
+    return True
 
 
 def sweep(a, result):
@@ -214,6 +304,8 @@ def run(a, result):
     if model_hash not in BOS:
         raise ValueError("unknown checkpoint")
     result.update(device=device, model_sha256=model_hash)
+    if a.mode == "profile":
+        return profile_sessions(a, result)
     return sweep(a, result) if a.mode == "sweep" else long_run(a, result)
 
 

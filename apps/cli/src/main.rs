@@ -1,4 +1,5 @@
 mod frames;
+mod profile;
 mod routing;
 mod summary;
 use ml2_runtime::{Config, Input, Session};
@@ -57,6 +58,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if adreno {
         return Err("use a Linux or Android build with --features adreno".into());
     }
+    let profiling = env::var("ML2_PROFILE").as_deref() == Ok("1");
+    let before_open = profiling.then(profile::Counters::sample);
     let start = Instant::now();
     let auto = ml2_runtime::Kernels::for_host(cfg.threads);
     let enabled = |name: &str, default: bool| env::var(name).map_or(default, |s| s == "1");
@@ -90,9 +93,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if chosen != std::path::Path::new(&args[0]) {
         eprintln!("alternate_model_selected=true policy={policy:?}");
     }
+    let load = start.elapsed();
+    let recorder = profile::Recorder {
+        threads: cfg.threads,
+        load,
+        requested_backend: route.clone(),
+        enabled: profiling,
+        open_io: before_open.map(|c| c.delta()),
+    };
     eprintln!(
         "load_ms={:.2} sha256={}",
-        start.elapsed().as_secs_f64() * 1000.,
+        load.as_secs_f64() * 1000.,
         session.model_hash()
     );
     #[cfg(target_arch = "aarch64")]
@@ -107,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     session.set_ggml_repack(enabled("ML2_GGML_REPACK", false))?;
-    if env::var("ML2_PROFILE").as_deref() == Ok("1") {
+    if recorder.enabled {
         eprintln!(
             "cpu_arch={} requested_threads={} kernels={kernels:?}",
             env::consts::ARCH,
@@ -129,7 +140,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !matches!(args[1].as_str(), "complete" | "chat" | "summarize") || route != "cpu" {
             return Err("framed sessions require CPU and complete, chat or summarize".into());
         }
-        return frames::run(&mut session, &args[1], limit, enabled("ML2_TUNE", false));
+        return frames::run(
+            &mut session,
+            &args[1],
+            limit,
+            enabled("ML2_TUNE", false),
+            &recorder,
+        );
     }
     let formatted;
     let input = match args[1].as_str() {
@@ -223,8 +240,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if warmups > 8 {
         return Err("ML2_WARMUPS must be in 0..=8".into());
     }
+    let trim = enabled("ML2_TRIM_AFTER_WARMUP", false);
+    if trim && (warmups == 0 || route != "cpu") {
+        return Err("ML2_TRIM_AFTER_WARMUP needs a CPU session with warmups".into());
+    }
+    let mut lifecycle = if session.last_profile().is_some() {
+        "calibrated"
+    } else {
+        "fresh"
+    };
     for index in 0..warmups {
-        let m = session.generate(input, limit, &AtomicBool::new(false), |_| true)?;
+        let mut delivery = recorder.begin(lifecycle);
+        let m = session.generate(input, limit, &AtomicBool::new(false), |piece| {
+            if let Some(d) = &mut delivery {
+                d.piece(piece);
+            }
+            true
+        })?;
+        recorder.emit(&session, &m, delivery);
+        lifecycle = "reused";
         eprintln!(
             "warmup={} first={:?} elapsed={:?} generated={} read_bytes={}",
             index + 1,
@@ -234,6 +268,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             m.weight_bytes_read
         );
     }
+    if trim {
+        session.trim();
+        lifecycle = "after_trim";
+    }
     let trace_ids = enabled("ML2_TRACE_IDS", false);
     if trace_ids {
         eprintln!("prompt_ids={:?}", session.prompt_ids(input, limit)?);
@@ -241,7 +279,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let mut candidate = Vec::new();
     let mut failure = None;
+    let mut delivery = recorder.begin(lifecycle);
     let mut emit = |piece: &[u8]| {
+        if let Some(d) = &mut delivery {
+            d.piece(piece);
+        }
         if summary {
             candidate.extend_from_slice(piece);
             return true;
@@ -249,6 +291,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = out.write_all(piece).and_then(|_| out.flush()) {
             failure = Some(e);
             return false;
+        }
+        if !piece.is_empty()
+            && let Some(d) = &mut delivery
+        {
+            d.visible();
         }
         true
     };
@@ -278,6 +325,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (answer, kind) = summary::checked(&args[2], &candidate);
         eprintln!("summary_mode={kind}");
         out.write_all(answer.as_bytes())?;
+        out.flush()?;
+        if !answer.is_empty()
+            && let Some(d) = &mut delivery
+        {
+            d.visible();
+        }
     }
     writeln!(out)?;
     if adreno {
@@ -294,6 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     eprintln!("{report:?}");
+    recorder.emit(&session, &report, delivery);
     eprintln!("repacked_bytes={}", session.repacked_bytes());
     Ok(())
 }

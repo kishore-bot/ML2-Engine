@@ -2,7 +2,7 @@
 //! an atomic counter, so a slow core takes fewer of them instead of holding an
 //! equal static share. The calling thread works too and is never pinned.
 
-use ml_tensor::{affinity, cpu_settings::CpuSettings, topology};
+use ml_tensor::{affinity, cpu_settings::CpuSettings, dispatch, topology};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -48,16 +48,42 @@ struct Job<'a> {
     count: usize,
     next: Counter,
     error: Mutex<Option<String>>,
+    samples: Option<&'a [Mutex<WorkerSample>]>,
+}
+
+#[derive(Default)]
+struct WorkerSample {
+    claims: usize,
+    elapsed: std::time::Duration,
+    kernels: dispatch::KernelProfile,
 }
 
 impl Job<'_> {
+    fn work_on_peer(&self, slot: usize) {
+        let Some(samples) = self.samples else {
+            self.work();
+            return;
+        };
+        let start = std::time::Instant::now();
+        let (claims, kernels) = dispatch::profile(|| self.work());
+        if claims != 0 {
+            let elapsed = start.elapsed();
+            // One slot per peer. No mutex is shared between workers in the hot loop.
+            let mut sample = lock(&samples[slot]);
+            sample.claims += claims;
+            sample.elapsed += elapsed;
+            sample.kernels.merge(&kernels);
+        }
+    }
+
     // Panics become errors here, so neither a worker nor the caller can unwind
     // past the join.
-    fn work(&self) {
+    fn work(&self) -> usize {
+        let mut claims = 0;
         loop {
             let i = self.next.0.fetch_add(1, Ordering::Relaxed);
             if i >= self.count {
-                return;
+                return claims;
             }
             let result = catch_unwind(AssertUnwindSafe(|| (self.task)(i))).unwrap_or_else(|p| {
                 // Dropping a payload can panic too, which must not end a worker.
@@ -70,8 +96,9 @@ impl Job<'_> {
                 lock(&self.error).get_or_insert(error);
                 // Stop further claims. Tasks already running finish normally.
                 self.next.0.store(self.count, Ordering::Relaxed);
-                return;
+                return claims;
             }
+            claims += 1;
         }
     }
 }
@@ -137,7 +164,7 @@ fn spin_budget(value: Option<&str>) -> usize {
         .min(4096)
 }
 
-fn worker(shared: &Shared) {
+fn worker(shared: &Shared, slot: usize) {
     let mut seen = 0;
     let mut state = lock(&shared.state);
     while !state.shutdown {
@@ -148,7 +175,7 @@ fn worker(shared: &Shared) {
                 drop(state);
                 // SAFETY: `active` was raised under the lock while the job was
                 // published. `run` does not return before it falls to zero.
-                unsafe { &*job.0 }.work();
+                unsafe { &*job.0 }.work_on_peer(slot);
                 state = lock(&shared.state);
                 state.active -= 1;
                 if state.active == 0 && state.job.is_none() {
@@ -272,6 +299,8 @@ pub(super) struct Pool {
     claim_batch: usize,
     pinned: Arc<AtomicUsize>,
     pub(super) timing: Option<super::phases::WorkerTimes>,
+    samples: Vec<Mutex<WorkerSample>>,
+    prior_dispatch: dispatch::KernelProfile,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
     pub(super) config: Parallelism,
@@ -384,7 +413,7 @@ impl Pool {
                         }
                         #[cfg(target_os = "android")]
                         lock(&shared.worker_ids).push(ml_tensor::hints::tid());
-                        worker(&shared);
+                        worker(&shared, id - 1);
                     })
                     .ok()
             })
@@ -420,6 +449,8 @@ impl Pool {
             l1_bytes,
             panel_budget,
             timing: None,
+            samples: Vec::new(),
+            prior_dispatch: Default::default(),
             config,
         }
     }
@@ -429,6 +460,36 @@ impl Pool {
     }
     pub(super) fn pinned(&self) -> usize {
         self.pinned.load(Ordering::Relaxed)
+    }
+
+    // Jobs have retired before a snapshot or a pool replacement. Drain only
+    // the requested counters so the order of the two snapshots is immaterial.
+    pub(super) fn take_worker_times(&mut self) -> super::phases::WorkerTimes {
+        let Some(timing) = self.timing.as_mut() else {
+            return Default::default();
+        };
+        let mut result = std::mem::take(timing);
+        for (slot, sample) in self.samples.iter().enumerate() {
+            let mut sample = lock(sample);
+            if sample.claims != 0 {
+                result.active_mask |= 1 << slot;
+                result.worker_claims += std::mem::take(&mut sample.claims);
+                result.worker_time += std::mem::take(&mut sample.elapsed);
+            }
+        }
+        result
+    }
+
+    pub(super) fn take_dispatch(&mut self) -> dispatch::KernelProfile {
+        let mut result = std::mem::take(&mut self.prior_dispatch);
+        for slot in &self.samples {
+            result.merge(&std::mem::take(&mut lock(slot).kernels));
+        }
+        result
+    }
+
+    pub(super) fn merge_dispatch(&mut self, other: &dispatch::KernelProfile) {
+        self.prior_dispatch.merge(other);
     }
 
     /// Threads a parallel step can use, calling thread included.
@@ -513,11 +574,19 @@ impl Pool {
     // `&mut self` rules out nested and concurrent jobs on one pool.
     fn run(&mut self, count: usize, chunks: usize, task: &Task<'_>) -> Result<(), String> {
         let begin = self.timing.as_ref().map(|_| std::time::Instant::now());
+        // A failed spawn can leave a hole in the slot numbering.
+        if begin.is_some() && self.samples.is_empty() {
+            self.samples.resize_with(
+                self.config.threads.min(64).saturating_sub(1),
+                Default::default,
+            );
+        }
         let job = Job {
             task,
             count,
             next: Counter::default(),
             error: Mutex::new(None),
+            samples: begin.map(|_| self.samples.as_slice()),
         };
         let wake = {
             let mut state = lock(&self.shared.state);
@@ -537,7 +606,7 @@ impl Pool {
         }
         if let (Some(t), Some(begin)) = (&mut self.timing, begin) {
             let issued = std::time::Instant::now();
-            job.work();
+            t.caller_claims += job.work();
             let finished = std::time::Instant::now();
             drop(retire);
             t.join += finished.elapsed();
@@ -574,6 +643,20 @@ mod tests {
             pin_fast,
             ..Parallelism::default()
         })
+    }
+
+    #[test]
+    fn profiled_claims_include_the_caller_and_reset_between_phases() {
+        let mut pool = pool(4, false);
+        pool.timing = Some(Default::default());
+        pool.run(31, 31, &|_| Ok(())).unwrap();
+        let first = pool.take_worker_times();
+        assert_eq!(first.jobs, 1);
+        assert_eq!(first.caller_claims + first.worker_claims, 31);
+        assert_eq!(first.active_mask == 0, first.worker_claims == 0);
+        let second = pool.take_worker_times();
+        assert_eq!(second.caller_claims + second.worker_claims, 0);
+        assert_eq!(second.active_mask, 0);
     }
 
     #[test]

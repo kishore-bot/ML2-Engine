@@ -1,5 +1,11 @@
 # ML2 Engine
 
+[Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the proposed Rust, C and C++ architecture.
+
+[Phases 58–69](PHASES.md) track implementation through final testing. Phase 66 proposes a custom Adreno compiler and compute runtime independent of OpenCL and Vulkan. The existing `--adreno` build below uses the earlier OpenCL experiment.
+
+[Verified loading and execution profiles](docs/PHASES_58_59.md) describe session admission, first-request versus reused weights, the JSON trace and offline regression checks.
+
 [Phases 53-57](docs/PHASES_53_57.md) cover ARM math profiling, paired attention and Q5_0 kernels, final-layer pruning and cache layout. Android builds and QEMU parity checks passed. See the [20-minute physical comparison with llama.cpp](docs/measurements/arm57/REPORT.md) including Qwen3-1.7B and the [next engineering priorities](docs/PLAN_AFTER_57.md).
 
 The deployment target is Android ARM64 smartphones. Start with the [ARM phone guide](docs/ARM_PHONE.md) for current features, build commands, verification and hardware limits.

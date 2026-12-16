@@ -97,7 +97,29 @@ impl Matrix {
         let neon = std::arch::is_aarch64_feature_detected!("neon");
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         let dot = neon && std::arch::is_aarch64_feature_detected!("dotprod");
+        #[cfg(target_arch = "x86_64")]
+        let path = if simd { "avx2_panel" } else { "scalar_panel" };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let path = if dot {
+            "dotprod_panel"
+        } else if neon {
+            "neon_panel"
+        } else {
+            "scalar_panel"
+        };
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        let path = "scalar_panel";
         for index in first / ROWS..end.div_ceil(ROWS) {
+            crate::dispatch::record(
+                crate::gguf::Kind::Q5_0,
+                path,
+                ROWS,
+                1,
+                self.blocks * size_of::<Panel>() / ROWS,
+            );
             let base = index * ROWS;
             let panels = &self.panels[index * self.blocks..(index + 1) * self.blocks];
             #[cfg(target_arch = "x86_64")]

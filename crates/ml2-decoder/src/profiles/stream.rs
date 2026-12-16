@@ -10,7 +10,10 @@ use ml_tensor::{
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Seek, SeekFrom},
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
 };
 
 pub(super) const PAGE: usize = 64 << 10;
@@ -62,7 +65,10 @@ impl Integrity {
     }
 }
 
-type Job = (usize, usize, Vec<u8>);
+enum Job {
+    Tile(usize, usize, Vec<u8>),
+    Append(usize, Vec<u8>),
+}
 // Weight bytes times tokens from which waking the workers pays.
 const PARALLEL_BYTES: usize = 1 << 19;
 pub(super) struct Reader {
@@ -75,14 +81,11 @@ pub(super) struct Reader {
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
     tile: usize,
-    integrity_bytes: usize,
     pub(super) timer: Timer,
     /// While set, `argmax` appends every score to it.
     pub(super) capture: Option<Vec<f32>>,
     // Reused across greedy steps and released when the request ends.
     head_scratch: Vec<f32>,
-    // Bytes read back into `resident`, not yet charged to a request.
-    reloaded: usize,
     pub reads: usize,
     pub bytes: usize,
     pub prefetched: usize,
@@ -111,7 +114,6 @@ impl Reader {
         if pages.len() != size.div_ceil(PAGE) {
             return Err("incomplete checkpoint integrity table".into());
         }
-        let integrity_bytes = pages.capacity() * 32 + PAGE;
         let integrity = Integrity { size, pages };
         if !(65536..=8 << 20).contains(&tile) {
             return Err("tile must be 64 KiB to 8 MiB".into());
@@ -122,9 +124,13 @@ impl Reader {
             .name("weight-reader".into())
             .spawn(move || {
                 let mut scratch = vec![0; PAGE];
-                while let Ok((at, n, mut buf)) = work.recv() {
-                    buf.resize(n, 0);
-                    let result = integrity.read(&mut file, at, &mut buf, &mut scratch);
+                while let Ok(job) = work.recv() {
+                    let (at, n, offset, mut buf) = match job {
+                        Job::Tile(at, n, buf) => (at, n, 0, buf),
+                        Job::Append(n, buf) => (buf.len(), n, buf.len(), buf),
+                    };
+                    buf.resize(offset + n, 0);
+                    let result = integrity.read(&mut file, at, &mut buf[offset..], &mut scratch);
                     if send.send((buf, result)).is_err() {
                         break;
                     }
@@ -141,39 +147,46 @@ impl Reader {
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
             tile,
-            integrity_bytes,
             timer: Timer::default(),
             capture: None,
             head_scratch: Vec::new(),
-            reloaded: 0,
             reads: 0,
             bytes: 0,
             prefetched: 0,
         })
     }
-    /// Read the first `len` bytes of the file back into memory, through the
-    /// worker that owns the cursor. A failure only keeps the streaming path.
-    pub fn retain(&mut self, len: usize) -> bool {
+    /// Submit aligned chunks to the cursor owner, always draining the reply
+    /// before observing cancellation. No partial copy can become resident.
+    pub fn retain_cancellable(&mut self, len: usize, cancel: &AtomicBool) -> Result<bool, String> {
         // Never with a completion from an interrupted request still pending.
+        super::check_cancel(cancel)?;
         self.partial.clear();
         let mut buf = Vec::new();
         if self.free.len() != 2 || len == 0 || buf.try_reserve_exact(len).is_err() {
-            return false;
+            return Ok(false);
         }
-        if self.jobs.send((0, len, buf)).is_err() {
-            return false;
+        while buf.len() < len {
+            let count = (len - buf.len()).min(1 << 20);
+            self.jobs
+                .send(Job::Append(count, buf))
+                .map_err(|_| "weight reader closed")?;
+            let (next, result) = self.done.recv().map_err(|_| "weight reader closed")?;
+            result?;
+            super::check_cancel(cancel)?;
+            buf = next;
         }
-        match self.done.recv() {
-            Ok((buf, Ok(()))) => {
-                self.reloaded += buf.len();
-                self.resident = buf;
-                true
-            }
-            _ => false,
-        }
+        self.bytes += buf.len();
+        self.reads += 1;
+        self.resident = buf;
+        Ok(true)
     }
-    pub fn tile_bytes(&self) -> usize {
-        self.tile * 2 + self.integrity_bytes
+    pub fn unfilled_tile_bytes(&self) -> usize {
+        // The page table and initialized portions of both tiles already
+        // contribute to the process footprint seen by the memory sampler.
+        self.free
+            .iter()
+            .map(|buf| self.tile.saturating_sub(buf.len()))
+            .sum()
     }
 
     pub fn begin_request(&mut self) -> Result<(), String> {
@@ -181,9 +194,8 @@ impl Reader {
         if self.free.len() != 2 {
             return Err("weight reader interrupted, reopen model".into());
         }
-        // A copy read back for this request counts as its weight I/O.
-        self.bytes = std::mem::take(&mut self.reloaded);
-        self.reads = usize::from(self.bytes != 0);
+        self.bytes = 0;
+        self.reads = 0;
         self.prefetched = 0;
         Ok(())
     }
@@ -722,7 +734,7 @@ impl Reader {
                 let count = per_tile.min(n - scheduled);
                 let buf = self.free.pop().unwrap();
                 self.jobs
-                    .send((
+                    .send(Job::Tile(
                         s.start + (start + scheduled) * s.stride,
                         count * s.stride,
                         buf,
@@ -1031,7 +1043,12 @@ mod tests {
                 .raw(span, 0, 1, |_, _| panic!("changed bytes"))
                 .is_err()
         );
-        assert!(!reader.retain(size));
+        assert!(
+            reader
+                .retain_cancellable(size, &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("changed")
+        );
         assert!(reader.resident.is_empty());
     }
 
@@ -1080,24 +1097,66 @@ mod tests {
         assert_eq!(reader.bytes, 20);
     }
     #[test]
+    fn reload_cancellation_drains_worker_before_retry() {
+        use std::sync::{Arc, atomic::Ordering};
+        struct Source {
+            cursor: std::io::Cursor<Vec<u8>>,
+            flag: Option<Arc<AtomicBool>>,
+        }
+        impl Read for Source {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(flag) = self.flag.take() {
+                    // Cancel exactly once, on the first read by the worker.
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.cursor.read(buf)
+            }
+        }
+        impl Seek for Source {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let data = vec![37; (2 << 20) + 9];
+        let pages = data.chunks(PAGE).map(digest).collect();
+        let source = Source {
+            cursor: std::io::Cursor::new(data.clone()),
+            flag: Some(flag.clone()),
+        };
+        let mut reader = Reader::verified(source, PAGE, data.len(), pages).unwrap();
+        reader.begin_request().unwrap();
+        assert_eq!(
+            reader.retain_cancellable(data.len(), &flag).unwrap_err(),
+            "cancelled"
+        );
+        assert!(reader.resident.is_empty());
+        flag.store(false, Ordering::Relaxed);
+        reader.begin_request().unwrap();
+        assert!(reader.retain_cancellable(data.len(), &flag).unwrap());
+        assert_eq!(reader.resident, data);
+        assert_eq!(reader.bytes, data.len());
+    }
+
+    #[test]
     fn released_weights_can_be_read_back() {
         let data: Vec<u8> = (0..255).cycle().take(200_000).collect();
         let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 65536).unwrap();
+        let cancel = AtomicBool::new(false);
         for _ in 0..2 {
-            assert!(reader.retain(data.len()));
-            assert_eq!(reader.resident, data);
-            // Charged to the next request only.
             reader.begin_request().unwrap();
+            assert!(reader.retain_cancellable(data.len(), &cancel).unwrap());
+            assert_eq!(reader.resident, data);
             assert_eq!((reader.bytes, reader.reads), (data.len(), 1));
             reader.begin_request().unwrap();
             assert_eq!((reader.bytes, reader.reads), (0, 0));
-            reader.resident = Vec::new();
+            reader.discard_resident();
         }
         // A short file keeps the streaming path usable.
-        assert!(!reader.retain(data.len() + 1));
+        assert!(reader.retain_cancellable(data.len() + 1, &cancel).is_err());
         assert!(reader.resident.is_empty());
         reader.begin_request().unwrap();
-        assert!(reader.retain(data.len()));
+        assert!(reader.retain_cancellable(data.len(), &cancel).unwrap());
     }
     #[test]
     fn parallel_tiles_match_scalar_and_use_each_weight_once() {

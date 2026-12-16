@@ -14,6 +14,46 @@ driver = runpy.run_path(str(Path(__file__).with_name("qualify-arm.py")))
 
 
 class Qualification(unittest.TestCase):
+    def test_profile_validates_qwen_residency_and_rejects_drift(self):
+        model = next(h for h in driver["BOS"] if h.startswith("b139949c"))
+        size = driver["CHECKPOINT_BYTES"][model]
+        self.assertEqual(driver["BOS"][model], 0)
+        for mode in ("resident", "reload", "streaming"):
+            args = driver["options"](["--serial", "fixture", "--model", "/m", "--ml2", "/ml2",
+                                      "--mode", "profile", "--weights", mode])
+            cmd = driver["ml2_command"](args, (2, 32))
+            self.assertIn("ML2_WARMUPS=2", cmd)
+            self.assertIn("ML2_TRIM_AFTER_WARMUP=1", cmd)
+            self.assertIn(f"ML2_DEFER_RETENTION={int(mode == 'reload')}", cmd)
+            self.assertIn(f"ML2_STREAM={int(mode == 'streaming')}", cmd)
+            rows = []
+            for i, label in enumerate(("fresh", "reused", "after_trim")):
+                reload = size if mode != "streaming" and (i == 2 or (not i and mode == "reload")) else 0
+                streamed = 2*size if mode == "streaming" else 0
+                phase = dict(pool_threads=2, accelerator_calls=0, accelerator_failures=0,
+                             kernels={"Q4_K": {}}, logits_hash="ab"*8)
+                rows.append(dict(lifecycle=label, schema_version=1, model_sha256=model, prompt_tokens=32,
+                                 generated=4, ended=False, output_sha256=hashlib.sha256(b"ok").hexdigest(),
+                                 backend="cpu", fallback_reason=None, requested_threads=2, final_threads=2,
+                                 admitted_batch=32, prefill_batches=[32], budgets=[dict(threads=2, batch=32)],
+                                 prefill=phase, decode=phase.copy(), open=None if i else dict(bytes_read=size),
+                                 load_ms=0 if i else 123, ttft_ms=100, elapsed_ms=200, reload_bytes=reload,
+                                 streamed_bytes=streamed, weight_bytes_read=reload+streamed,
+                                 resident_at_open=mode == "resident", resident_at_end=mode != "streaming"))
+
+            def parse(records):
+                log = "".join("ml2_profile=" + json.dumps(r) + "\n" for r in records)
+                return driver["lifecycle_rows"](args, (2, 32), 32, model, b"ok\r\n", log)
+
+            self.assertEqual(parse(rows), rows)
+            with self.assertRaises(ValueError):
+                parse(rows[:-1])
+            for key, bad in (("model_sha256", "0"*64), ("fallback_reason", "unexpected"),
+                             ("reload_bytes", 999), ("prompt_tokens", 31), ("prefill_batches", [16, 16]),
+                             ("decode", dict(rows[1]["decode"], logits_hash="12"*8))):
+                with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
+                    parse([rows[0], {**rows[1], key: bad}, rows[2]])
+
     def simulate(self, *args, bos=0, replace=None, stop=None, drift=False):
         model_hash = next(h for h, b in driver["BOS"].items() if b == bos)
         self.calls = []

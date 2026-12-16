@@ -29,6 +29,13 @@ pub struct WorkerTimes {
     pub dispatch: Duration,
     pub caller: Duration,
     pub join: Duration,
+    /// Successful work claims, which can each include several chunks.
+    pub caller_claims: usize,
+    pub worker_claims: usize,
+    /// Sum across participating peers. This overlaps the caller wall time.
+    pub worker_time: Duration,
+    /// Slots that claimed work, excluding the caller. Resizes may reuse slots.
+    pub active_mask: u64,
 }
 
 /// Totals for prefill or decode since the last snapshot.
