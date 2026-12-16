@@ -25,6 +25,28 @@ public:
 
 #define JNI_METHOD(result, name) extern "C" JNIEXPORT result JNICALL Java_dev_ml2_Native_##name
 
+JNI_METHOD(jint, probeAdreno)(JNIEnv* env, jobject, jintArray info, jbyteArray label) noexcept {
+    ml2_gpu_probe probe{};
+    if (!info || !label || env->GetArrayLength(info) < 11 ||
+        env->GetArrayLength(label) < static_cast<jsize>(sizeof(probe.label))) return ML2_INVALID;
+    probe.size = sizeof(probe);
+    probe.version = ML2_ABI_VERSION;
+    const auto rc = ml2_gpu_probe_v1(&probe);
+    if (rc != ML2_OK) return rc;
+    if (probe.label_length > sizeof(probe.label)) return ML2_INTERNAL;
+    const jint fields[]{
+        static_cast<jint>(probe.access), probe.os_error, static_cast<jint>(probe.label_length),
+        probe.info_error, probe.version_error, static_cast<jint>(probe.device_id),
+        static_cast<jint>(probe.chip_id), static_cast<jint>(probe.compatibility[0]),
+        static_cast<jint>(probe.compatibility[1]), static_cast<jint>(probe.compatibility[2]),
+        static_cast<jint>(probe.compatibility[3])
+    };
+    env->SetIntArrayRegion(info, 0, 11, fields);
+    if (env->ExceptionCheck()) return ML2_INTERNAL;
+    env->SetByteArrayRegion(label, 0, probe.label_length, reinterpret_cast<const jbyte*>(probe.label));
+    return ML2_OK;
+}
+
 // Positive values are handles. Negative values encode synchronous ABI errors.
 JNI_METHOD(jlong, open)(JNIEnv* env, jobject, jbyteArray path,
                         jint context, jint threads, jint batch) noexcept {

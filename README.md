@@ -4,7 +4,7 @@ ML2 loads verified GGUF models and runs completion and chat on ARM64 CPUs. Use t
 
 [Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the Rust runtime, C ABI and C++ connector.
 
-[Phases 58–69](PHASES.md) track implementation through final testing. Phase 66 proposes a custom Adreno compiler and compute runtime independent of OpenCL and Vulkan. The existing `--adreno` build below uses the earlier OpenCL experiment.
+[Phases 58–69](PHASES.md) track implementation through final testing. [Phase 66](docs/PHASE_66.md) adds a CPU kernel simulator, an offline A8xx shader encoder and an optional Adreno access check. The custom path has no OpenCL or Vulkan dependency. The vector-add binary passed offline checks. GPU execution remains disabled. The existing `--adreno` build below uses the earlier OpenCL experiment.
 
 [Verified loading and execution profiles](docs/PHASES_58_59.md) describe session admission, first-request versus reused weights, the JSON trace and offline regression checks.
 

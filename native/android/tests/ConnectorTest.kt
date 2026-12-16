@@ -20,7 +20,18 @@ fun main(args: Array<String>) {
     check(Utf8Stream().push(byteArrayOf(0xf0.toByte()), 1, true) == "�")
     check(runCatching { ModelSettings(outputLimit = 0) }.isFailure)
     check(runCatching { ModelSettings(batch = -1) }.isFailure)
+    val fields = intArrayOf(5, 0, 3, 0, 0, 1, 0x81000001u.toInt(), 3, 14, 3, 1)
+    val label = "GPU".encodeToByteArray()
+    check(decodeProbe(fields, label) == AdrenoProbe(AdrenoAccess.UNVERIFIED, null, "GPU",
+        KgslIdentity(1u, 0x81000001u, KgslVersion(3u, 14u, 3u, 1u), null, null)))
+    fields[3] = 13
+    check(decodeProbe(fields, label).identity ==
+        KgslIdentity(null, null, KgslVersion(3u, 14u, 3u, 1u), 13, null))
+    fields[0] = 3
+    fields[1] = 13
+    check(decodeProbe(fields, label) == AdrenoProbe(AdrenoAccess.DENIED, 13, "GPU"))
     if (args.isEmpty()) return
+    check(Ml2Model.probeAdreno() == AdrenoProbe(AdrenoAccess.UNSUPPORTED_PLATFORM, null, null))
 
     val path = args.single()
     val settings = ModelSettings(threads = 2, context = 512, batch = 8, outputLimit = 12)

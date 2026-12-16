@@ -10,6 +10,9 @@ static_assert(sizeof(ml2_options) == 20);
 static_assert(sizeof(ml2_request) == 24);
 static_assert(offsetof(ml2_event, bytes) == 56);
 static_assert(sizeof(ml2_event) == 4152);
+static_assert(sizeof(ml2_gpu_probe) == 148);
+static_assert(offsetof(ml2_gpu_probe, info_error) == 116);
+static_assert(offsetof(ml2_gpu_probe, compatibility) == 132);
 
 static int receive(ml2_handle handle, uint64_t id, ml2_event *event) {
     const struct timespec delay = {.tv_nsec = 1000000};
@@ -57,6 +60,13 @@ static int run(ml2_handle handle, const char *text) {
 
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
+    ml2_gpu_probe short_probe = {.size = 116, .version = ML2_ABI_VERSION};
+    if (ml2_gpu_probe_v1(&short_probe) != ML2_INVALID) return 1;
+    ml2_gpu_probe probe = {.size = sizeof(probe), .version = ML2_ABI_VERSION};
+    if (ml2_gpu_probe_v1(&probe) != ML2_OK || probe.label_length > sizeof(probe.label) ||
+        probe.access < ML2_GPU_UNSUPPORTED_PLATFORM || probe.access > ML2_GPU_UNVERIFIED) return 1;
+    if (probe.access != ML2_GPU_UNVERIFIED && (probe.device_id || probe.chip_id ||
+        probe.info_error || probe.version_error || probe.compatibility[0])) return 1;
     ml2_options options = {sizeof(options), ML2_ABI_VERSION, 512, 2, 16};
     ml2_handle handle = 0;
     if (ml2_open_v1(&options, (const uint8_t *)argv[1], (uint32_t)strlen(argv[1]),

@@ -4,7 +4,7 @@
 
 **Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
 
-[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. Physical qualification remains open. Phases 66–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and a read-only device probe. Physical qualification remains open. Phases 67–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -66,6 +66,8 @@
 ## Phase 66 — Custom Adreno compute runtime
 
 Build a CUDA-like programming model for ML2's own kernels. The new path excludes OpenCL, Vulkan, CUDA libraries and third-party GPU inference frameworks. CUDA source and binary compatibility are outside the goal. The phone's kernel driver and firmware remain prerequisites.
+
+**In progress** — The [CPU reference checks](docs/PHASE_66.md) passed on x86-64 and emulated ARM64. The connector can query KGSL chip and version metadata. The ARM64 layout matches the published SM7635 header. The offline A8xx encoder produced a 256-byte vector-add binary that passed the ISA checks. Steps 66.1 and 66.3 still need on-device validation. Physical dispatch and inference kernels in 66.4–66.5 remain pending.
 
 | Step | Work | Evidence required to advance |
 |---|---|---|

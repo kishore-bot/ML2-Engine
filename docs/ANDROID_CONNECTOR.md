@@ -36,6 +36,10 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
 * Use one poll consumer. The session accepts one request at a time. `submit` returns the request ID. `cancel(0)` cancels loading and `cancel(id)` cancels generation. Read the terminal event before retrying. Reopen after a failed or cancelled load.
 * `Event.Ready` reports the verified digest. Text preserves split UTF-8 code points. `Event.Finished` reports token counts, stop-token versus limit, elapsed microseconds and first-token time when available. `trim()` schedules cache release. `close()` is idempotent.
 
+## Optional Adreno access check
+
+Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result includes `access`, `osError`, `modelLabel` and optional `identity`. When `access` is `UNVERIFIED`, inspect `identity?.chipId?.toString(16)`, `identity?.compatibility` and both property errors. This diagnostic requires no model session and leaves model settings unchanged. See [Phase 66](PHASE_66.md) for details.
+
 ## Verify
 
 Run `bash native/android/test.sh` to check settings and split UTF-8. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. Android device execution remains unverified.

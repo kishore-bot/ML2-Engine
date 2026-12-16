@@ -129,6 +129,67 @@ unsafe fn copy_text(bytes: *const u8, length: u32, max: u32) -> Result<String, i
         .map_err(|_| INVALID)
 }
 
+#[repr(C)]
+pub struct GpuProbe {
+    pub size: u32,
+    pub version: u32,
+    pub access: u32,
+    pub os_error: i32,
+    pub label_length: u32,
+    pub label: [u8; 96],
+    pub info_error: i32,
+    pub version_error: i32,
+    pub device_id: u32,
+    pub chip_id: u32,
+    pub compatibility: [u32; 4],
+}
+
+/// Probe the calling process without changing inference routing.
+/// # Safety
+/// Provide a writable GpuProbe with size and version initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_gpu_probe_v1(out: *mut GpuProbe) -> i32 {
+    boundary(|| {
+        unsafe {
+            check(out)?;
+        }
+        let probe = ml2_compute::device::probe();
+        let bytes = probe.model_label.as_deref().unwrap_or("").as_bytes();
+        let mut label = [0; 96];
+        label[..bytes.len()].copy_from_slice(bytes);
+        let mut result = GpuProbe {
+            size: size_of::<GpuProbe>() as u32,
+            version: VERSION,
+            access: probe.access as u32,
+            os_error: probe.os_error.unwrap_or(0),
+            label_length: bytes.len() as u32,
+            label,
+            info_error: 0,
+            version_error: 0,
+            device_id: 0,
+            chip_id: 0,
+            compatibility: [0; 4],
+        };
+        if let Some(identity) = probe.identity {
+            match identity.info {
+                Ok(info) => {
+                    result.device_id = info.device_id;
+                    result.chip_id = info.chip_id;
+                }
+                Err(e) => result.info_error = e,
+            }
+            match identity.compatibility {
+                Ok(version) => result.compatibility = version,
+                Err(e) => result.version_error = e,
+            }
+        }
+        unsafe {
+            out.write(result);
+        }
+        Ok(())
+    })
+}
+
 /// Start verification on a dedicated session owner.
 /// # Safety
 /// Supply valid non-overlapping typed objects and length readable path bytes.

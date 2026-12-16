@@ -11,6 +11,22 @@ extern "C" {
 #define ML2_EVENT_BYTES 4096u
 
 typedef uint64_t ml2_handle;
+/* Diagnostic only. No status authorizes GPU commands or enables routing. */
+enum {
+    ML2_GPU_UNSUPPORTED_PLATFORM = 1, ML2_GPU_MISSING = 2,
+    ML2_GPU_DENIED = 3, ML2_GPU_OPEN_FAILED = 4, ML2_GPU_UNVERIFIED = 5
+};
+typedef struct {
+    uint32_t size, version, access;
+    int32_t os_error;
+    uint32_t label_length;
+    uint8_t label[96]; /* optional display name, no terminator */
+    /* Only ML2_GPU_UNVERIFIED attempted the two property reads. Each
+     * error is 0 on success, errno on failure or -1 on an invalid reply. */
+    int32_t info_error, version_error;
+    uint32_t device_id, chip_id;
+    uint32_t compatibility[4]; /* driver major/minor, device major/minor */
+} ml2_gpu_probe;
 enum {
     ML2_OK = 0, ML2_AGAIN = 1, ML2_BUSY = 2, ML2_INVALID = 3,
     ML2_CLOSED = 4, ML2_INTERNAL = 5
@@ -53,6 +69,7 @@ typedef struct {
  * Cancel discards queued pieces. Trim schedules cache release on the owner.
  * Close invalidates the handle, cancels and joins the worker. Calls can race
  * with close. Do not block the UI thread waiting for close. */
+int32_t ml2_gpu_probe_v1(ml2_gpu_probe *out);
 int32_t ml2_open_v1(const ml2_options *options, const uint8_t *path,
                     uint32_t length, ml2_handle *out);
 int32_t ml2_submit_v1(ml2_handle handle, const ml2_request *request,

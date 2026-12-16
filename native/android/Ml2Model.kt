@@ -19,6 +19,39 @@ data class ModelSettings(
 
 enum class Mode(internal val code: Int) { COMPLETE(0), CHAT(1) }
 
+enum class AdrenoAccess { UNSUPPORTED_PLATFORM, MISSING, DENIED, OPEN_FAILED, UNVERIFIED }
+data class KgslVersion(val driverMajor: UInt, val driverMinor: UInt, val deviceMajor: UInt, val deviceMinor: UInt)
+data class KgslIdentity(
+    val deviceId: UInt?, val chipId: UInt?, val compatibility: KgslVersion?,
+    val infoError: Int?, val versionError: Int?
+)
+data class AdrenoProbe(
+    val access: AdrenoAccess, val osError: Int?, val modelLabel: String?,
+    val identity: KgslIdentity? = null
+)
+
+internal fun decodeProbe(info: IntArray, bytes: ByteArray): AdrenoProbe {
+    val access = when (info[0]) {
+        1 -> AdrenoAccess.UNSUPPORTED_PLATFORM
+        2 -> AdrenoAccess.MISSING
+        3 -> AdrenoAccess.DENIED
+        4 -> AdrenoAccess.OPEN_FAILED
+        5 -> AdrenoAccess.UNVERIFIED
+        else -> error("Unknown GPU probe status")
+    }
+    val identity = if (access == AdrenoAccess.UNVERIFIED) {
+        val version = if (info[4] == 0) {
+            KgslVersion(info[7].toUInt(), info[8].toUInt(), info[9].toUInt(), info[10].toUInt())
+        } else null
+        KgslIdentity(
+            info[5].toUInt().takeIf { info[3] == 0 }, info[6].toUInt().takeIf { info[3] == 0 },
+            version, info[3].takeIf { it != 0 }, info[4].takeIf { it != 0 }
+        )
+    } else null
+    return AdrenoProbe(access, info[1].takeIf { it != 0 },
+                       bytes.decodeToString(0, info[2]).ifEmpty { null }, identity)
+}
+
 sealed class Event(val id: Long) {
     class Ready(val sha256: String, val elapsedUs: Long) : Event(0)
     class Text(id: Long, val text: String) : Event(id)
@@ -30,6 +63,7 @@ sealed class Event(val id: Long) {
 
 private object Native {
     init { System.loadLibrary("ml2_jni") }
+    external fun probeAdreno(info: IntArray, label: ByteArray): Int
     external fun open(path: ByteArray, context: Int, threads: Int, batch: Int): Long
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
@@ -74,6 +108,14 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
     private var trailing: Event.Finished? = null
 
     companion object {
+        /** Optional caller-context diagnostic. No GPU commands or change to CPU routing. */
+        @JvmStatic fun probeAdreno(): AdrenoProbe {
+            val info = IntArray(11)
+            val bytes = ByteArray(96)
+            checkStatus(Native.probeAdreno(info, bytes))
+            return decodeProbe(info, bytes)
+        }
+
         /** Start a load. Poll for Ready, Failed or Cancelled with ID 0. */
         @JvmStatic fun open(path: String, settings: ModelSettings = ModelSettings()): Ml2Model {
             val h = Native.open(path.encodeToByteArray(), settings.context, settings.threads, settings.batch)

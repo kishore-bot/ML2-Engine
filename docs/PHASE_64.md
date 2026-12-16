@@ -18,7 +18,7 @@ The [C++26 adapter](../native/android/jni.cpp) borrows JNI arrays for one call. 
 
 ## Caller contract
 
-Initialize size and ABI version on each options, request and event struct. All lengths are bytes. All six calls return a status. Check the return value before reading any result.
+Initialize size and ABI version on each options, request and event struct. All lengths are bytes. The six session calls and the separate [optional GPU probe](PHASE_66.md) each return a status. Check the return value before reading any result.
 
 | Operation | Behavior |
 |---|---|
