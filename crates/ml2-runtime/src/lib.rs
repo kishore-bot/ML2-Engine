@@ -14,7 +14,7 @@ use control::Control;
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
 use ml2_decoder::{CpuSelection, Model, RequestVocabulary};
-pub use ml2_decoder::{LoadProfile, Phases, Q5Backend, dispatch::KernelProfile};
+pub use ml2_decoder::{LoadProfile, Phases, Q5Backend, arm_isa, dispatch::KernelProfile};
 use std::{
     fmt,
     path::Path,
@@ -139,6 +139,7 @@ pub struct Session {
     control: Control,
     tuning: tuning::Cache,
     last_profile: Option<RequestProfile>,
+    phase_threads: [usize; 2],
 }
 impl Session {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
@@ -188,11 +189,24 @@ impl Session {
             control,
             tuning: tuning::Cache::default(),
             last_profile: None,
+            phase_threads: [config.threads; 2],
             gpu_phases: GpuPhases::Both,
         })
     }
     pub fn load_profile(&self) -> LoadProfile {
         self.model.load_profile()
+    }
+    /// Per-phase ceilings include the caller. The governor may further
+    /// reduce either width at a batch or token boundary.
+    pub fn set_phase_threads(&mut self, prefill: usize, decode: usize) -> Result<(), Error> {
+        let valid = 1..=self.config.threads;
+        if !valid.contains(&prefill) || !valid.contains(&decode) {
+            return Err(Error::Invalid(
+                "phase thread counts must fit the session thread budget",
+            ));
+        }
+        self.phase_threads = [prefill, decode];
+        Ok(())
     }
     /// Profile of the last successful profiled generation, cleared on the next attempt.
     pub fn last_profile(&self) -> Option<&RequestProfile> {
@@ -369,6 +383,7 @@ impl Session {
         // Charge only the positions reachable by this request.
         let positions = ids.len() + limit;
         let mut budget = self.control.budget()?;
+        budget.threads = budget.threads.min(self.phase_threads[0]);
         let admitted = self.admission(positions, ids.len(), budget.batch)?;
         let batch = admitted.batch;
         let workspace_bytes = admitted.workspace;
@@ -412,13 +427,16 @@ impl Session {
         let mut prefill = None;
         while generated < limit {
             check()?;
-            let next = match self.control.budget() {
+            let mut next = match self.control.budget() {
                 Ok(b) => b,
                 Err(e) => {
                     ctx.release_reclaimable_weights();
                     return Err(e);
                 }
             };
+            next.threads = next
+                .threads
+                .min(self.phase_threads[usize::from(pending.is_some())]);
             if next.threads != budget.threads {
                 hint = None;
                 tried_hint = false;

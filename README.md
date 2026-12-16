@@ -8,6 +8,10 @@
 
 [Phase 60 numerical comparisons](docs/PHASE_60.md) cover the independent reference tokenizer, corrected Qwen stop markers, teacher-forced memo fixtures and remaining score differences.
 
+[Phase 61 ARM kernels and scheduling](docs/PHASE_61.md) covers per-phase worker counts, placement, scheduling, instruction ceilings, emulated checks and the Android measurement harness.
+
+[Phase 62 document quality](docs/PHASE_62.md) compares three checkpoints on 51 English documents. It includes the source evidence, raw and delivered summaries, provisional factuality reviews and offline replay commands.
+
 [Phases 53-57](docs/PHASES_53_57.md) cover ARM math profiling, paired attention and Q5_0 kernels, final-layer pruning and cache layout. Android builds and QEMU parity checks passed. See the [20-minute physical comparison with llama.cpp](docs/measurements/arm57/REPORT.md) including Qwen3-1.7B and the [next engineering priorities](docs/PLAN_AFTER_57.md).
 
 The deployment target is Android ARM64 smartphones. Start with the [ARM phone guide](docs/ARM_PHONE.md) for current features, build commands, verification and hardware limits.

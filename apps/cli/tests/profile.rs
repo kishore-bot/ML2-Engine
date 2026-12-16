@@ -4,10 +4,26 @@ use sha2::{Digest, Sha256};
 use std::process::Command;
 
 fn run(model: &str, mode: &str, limit: &str) -> (Vec<u8>, Vec<Value>, Vec<u32>) {
+    scheduled(model, mode, limit, "dynamic", "4", "4")
+}
+
+fn scheduled(
+    model: &str,
+    mode: &str,
+    limit: &str,
+    schedule: &str,
+    prefill: &str,
+    decode: &str,
+) -> (Vec<u8>, Vec<Value>, Vec<u32>) {
     let output = Command::new(env!("CARGO_BIN_EXE_ml2"))
         .args([model, "complete", "The board voted to", limit, "4", "1024"])
         .env("ML2_BACKEND", "cpu")
         .env("ML2_BATCH", "32")
+        .env("ML2_PLACEMENT", "os")
+        .env("ML2_SCHEDULE", schedule)
+        .env("ML2_PREFILL_THREADS", prefill)
+        .env("ML2_DECODE_THREADS", decode)
+        .env("ML2_SPLIT_DECODE", "1")
         .env("ML2_TUNE", "0")
         .env("ML2_TRACE_IDS", "1")
         .env("ML2_PROFILE", if mode == "off" { "0" } else { "1" })
@@ -40,6 +56,68 @@ fn run(model: &str, mode: &str, limit: &str) -> (Vec<u8>, Vec<Value>, Vec<u32>) 
         .map(|s| s.parse().unwrap())
         .collect();
     (output.stdout, rows, ids)
+}
+
+#[test]
+fn phase_overrides_cannot_exceed_the_session_budget() {
+    for (key, value) in [
+        ("ML2_PREFILL_THREADS", "0"),
+        ("ML2_DECODE_THREADS", "5"),
+        ("ML2_SCHEDULE", "invalid"),
+        ("ML2_PLACEMENT", "invalid"),
+        ("ML2_ARM_ISA", "invalid"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ml2"))
+            .args(["missing.gguf", "complete", "abc", "1", "4"])
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr).unwrap().contains(key));
+    }
+}
+
+#[test]
+#[ignore = "requires ML2_SMOL and four available threads"]
+fn scheduling_keeps_all_scores_and_labels_the_q8_head() {
+    let model = std::env::var("ML2_SMOL").unwrap();
+    let (expected, baseline, expected_ids) = run(&model, "fresh", "4");
+    for (schedule, prefill, decode) in [
+        ("dynamic", "1", "4"),
+        ("static", "4", "2"),
+        ("static", "3", "1"),
+    ] {
+        let (output, records, ids) = scheduled(&model, "resident", "4", schedule, prefill, decode);
+        assert_eq!(ids, expected_ids);
+        assert_eq!(output, expected);
+        assert_eq!(records.len(), 3);
+        for r in records {
+            for (phase, width) in [("prefill", prefill), ("decode", decode)] {
+                let p = &r[phase];
+                assert_eq!(p["pool_threads"], width.parse::<usize>().unwrap());
+                assert_eq!(p["workers"]["capacity"], 4);
+                assert_eq!(p["workers"]["rebuilds"], 0);
+                assert_eq!(p["schedule"], schedule);
+                assert_eq!(p["logits_hash"], baseline[0][phase]["logits_hash"]);
+                if schedule == "static" && width != "1" {
+                    assert!(p["workers"]["static_jobs"].as_u64().unwrap() > 0);
+                }
+                check_dispatch(p);
+                let rows: u64 = p["kernels"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter(|k| k["operation"] == "head")
+                    .map(|k| {
+                        assert_eq!(k["format"], "Q8_0");
+                        k["rows"].as_u64().unwrap() * k["calls"].as_u64().unwrap()
+                    })
+                    .sum();
+                assert_eq!(rows, if phase == "prefill" { 49152 } else { 3 * 49152 });
+            }
+            assert_eq!(r["decode"]["workers"]["width_changes"], 1);
+        }
+    }
 }
 
 // Cross-check the sum of all caller and peer dispatches against the

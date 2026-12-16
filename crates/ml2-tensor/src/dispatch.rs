@@ -1,10 +1,11 @@
 //! Scoped projection counters. The owner merges per-thread totals only after
 //! a job has retired. No global counter or mutex in the row kernels.
 use crate::gguf::Kind;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelEntry {
+    pub operation: &'static str,
     pub format: &'static str,
     pub path: &'static str,
     pub fallback: Option<&'static str>,
@@ -29,6 +30,7 @@ impl KernelProfile {
     fn add(&mut self, e: KernelEntry) {
         if let Some(old) = self.0.iter_mut().rev().find(|v| {
             (v.rows, v.tokens, v.row_bytes) == (e.rows, e.tokens, e.row_bytes)
+                && v.operation == e.operation
                 && v.format == e.format
                 && v.path == e.path
                 && v.fallback == e.fallback
@@ -43,6 +45,27 @@ impl KernelProfile {
 
 thread_local! {
     static ACTIVE: RefCell<Option<KernelProfile>> = const { RefCell::new(None) };
+    static HEAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread is projecting vocabulary scores. Jobs that run
+/// on peers capture this at publication and re-enter the scope on each peer.
+#[inline]
+pub fn is_head() -> bool {
+    HEAD.get()
+}
+
+/// Label a vocabulary projection independently of format or shape. The
+/// same quantized format may also be used in ordinary transformer layers.
+pub fn with_head<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HEAD.set(self.0);
+        }
+    }
+    let _previous = Restore(HEAD.replace(true));
+    run()
 }
 
 /// Restore the outer scope even when a kernel callback unwinds.
@@ -82,10 +105,12 @@ pub(crate) fn record(kind: Kind, path: &'static str, rows: usize, tokens: usize,
         let fallback = match path {
             "scalar" | "scalar_panel" => Some("no_matching_simd_path"),
             "scalar_gemm" => Some("gemm_layout"),
+            "neon" | "neon_panel" if crate::arm_isa::capabilities().requested == "neon" => None,
             "neon" | "neon_panel" => Some("no_dotprod"),
             _ => None,
         };
         counters.add(KernelEntry {
+            operation: if is_head() { "head" } else { "projection" },
             format,
             path,
             fallback,
@@ -101,7 +126,7 @@ pub(crate) fn record(kind: Kind, path: &'static str, rows: usize, tokens: usize,
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline]
 pub(crate) fn arm_dot() -> &'static str {
-    if std::arch::is_aarch64_feature_detected!("dotprod") {
+    if crate::arm_isa::capabilities().dotprod {
         "dotprod_sdot"
     } else {
         "neon"
@@ -111,6 +136,24 @@ pub(crate) fn arm_dot() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_format_and_shape_remain_separate_across_head_scopes() {
+        let row = || record(Kind::Q8_0, "scalar", 1, 1, 34);
+        let (_, counts) = profile(|| {
+            row();
+            with_head(|| {
+                with_head(row);
+                assert!(is_head());
+                assert!(!std::thread::spawn(is_head).join().unwrap());
+            });
+            assert!(std::panic::catch_unwind(|| with_head(|| panic!("unwind"))).is_err());
+            assert!(!is_head());
+            row();
+        });
+        let entries: Vec<_> = counts.entries().map(|e| (e.operation, e.calls)).collect();
+        assert_eq!(entries, [("projection", 2), ("head", 1)]);
+    }
+
     #[test]
     fn scopes_are_isolated_and_unwind_safe() {
         let row = || record(Kind::Q4K, "scalar", 2, 4, 144);

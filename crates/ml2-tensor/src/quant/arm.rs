@@ -36,7 +36,7 @@ unsafe fn expand(nibbles: uint8x16_t, a: u8, b: u8) -> int8x16_t {
 pub(super) unsafe fn dot<const WIDTH: usize>(x: &[u8], w: &[u8]) -> f32 {
     // SAFETY: the caller checked NEON. Check SDOT once per entire row.
     unsafe {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if crate::arm_isa::capabilities().dotprod {
             dot_sdot::<WIDTH>(x, w)
         } else {
             dot_row::<WIDTH, false>(x, w)
@@ -96,7 +96,7 @@ pub(super) unsafe fn q5_four(x: [&[[u8; 34]]; 4], rows: &[[u8; 22]]) -> [f32; 4]
     // SAFETY: the outer dispatch checks NEON and all slices have one block
     // per 32 columns. SDOT is only reached when detected at runtime.
     unsafe {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if crate::arm_isa::capabilities().dotprod {
             q5_four_sdot(x, rows)
         } else {
             q5_four_inner::<false>(x, rows)
@@ -234,9 +234,9 @@ unsafe fn affine_sdot<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
 pub(super) unsafe fn affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
     // SAFETY: select once per row. The baseline needs only NEON.
     unsafe {
-        if std::arch::is_aarch64_feature_detected!("i8mm") {
+        if crate::arm_isa::capabilities().i8mm {
             affine_i8mm(row, x)
-        } else if std::arch::is_aarch64_feature_detected!("dotprod") {
+        } else if crate::arm_isa::capabilities().dotprod {
             affine_sdot(row, x)
         } else {
             affine_row::<W, NEON>(row, x)
@@ -327,10 +327,10 @@ mod tests {
 
     #[test]
     fn affine_variants_match_neon() {
-        let dot = std::arch::is_aarch64_feature_detected!("dotprod");
-        let i8mm = std::arch::is_aarch64_feature_detected!("i8mm");
+        let dot = crate::arm_isa::capabilities().dotprod;
+        let i8mm = crate::arm_isa::capabilities().i8mm;
         eprintln!("ARM affine features dotprod={dot} i8mm={i8mm}");
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !crate::arm_isa::capabilities().neon {
             return;
         }
         let activations: [Block; 3] = std::array::from_fn(|k| {

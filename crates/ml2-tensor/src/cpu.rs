@@ -161,9 +161,9 @@ impl Kernel {
         {
             match self {
                 Self::Scalar => true,
-                Self::Neon => std::arch::is_aarch64_feature_detected!("neon"),
-                Self::Dotprod => std::arch::is_aarch64_feature_detected!("dotprod"),
-                Self::I8mm => std::arch::is_aarch64_feature_detected!("i8mm"),
+                Self::Neon => crate::arm_isa::capabilities().neon,
+                Self::Dotprod => crate::arm_isa::capabilities().dotprod,
+                Self::I8mm => crate::arm_isa::capabilities().i8mm,
             }
         }
         #[cfg(not(target_arch = "aarch64"))]

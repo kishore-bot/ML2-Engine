@@ -176,12 +176,12 @@ impl PackedK {
         if (arm_reference() && kind == Kind::Q4K)
             || rows.len() / stride < 2
             || tokens.iter().any(|v| v.gemm)
-            || !std::arch::is_aarch64_feature_detected!("neon")
+            || !crate::arm_isa::capabilities().neon
         {
             return Ok(0);
         }
-        let dot = std::arch::is_aarch64_feature_detected!("dotprod");
-        let i8mm = std::arch::is_aarch64_feature_detected!("i8mm");
+        let dot = crate::arm_isa::capabilities().dotprod;
+        let i8mm = crate::arm_isa::capabilities().i8mm;
         let mut first = 0;
         let pair_len = stride.checked_mul(2).ok_or("row pair overflow")?;
         for panel in rows.chunks_exact(pair_len) {
@@ -296,8 +296,8 @@ impl PackedK {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if matches!(kind, Kind::Q4K | Kind::Q6K)
             && !tokens.iter().any(|t| t.gemm)
-            && std::arch::is_aarch64_feature_detected!("neon")
-            && std::arch::is_aarch64_feature_detected!("dotprod")
+            && crate::arm_isa::capabilities().neon
+            && crate::arm_isa::capabilities().dotprod
         {
             let stride = if kind == Kind::Q4K { 144 } else { 210 };
             if tokens.iter().any(|t| row.len() != t.count * stride) {
@@ -354,7 +354,7 @@ impl PackedK {
             return Err("K width mismatch");
         }
         if kind == Kind::IQ4XS {
-            crate::dispatch::record(kind, "scalar", 1, 1, row.len());
+            crate::dispatch::record(kind, super::narrow::path(), 1, 1, row.len());
             return super::narrow::xs(self.blocks(), row);
         }
         if kind == Kind::Q4K && self.gemm {
@@ -391,12 +391,9 @@ impl PackedK {
             return score.is_finite().then_some(score).ok_or("nonfinite K dot");
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if _accelerate
-            && !(self.gemm && kind == Kind::Q6K)
-            && std::arch::is_aarch64_feature_detected!("neon")
-        {
+        if _accelerate && !(self.gemm && kind == Kind::Q6K) && crate::arm_isa::capabilities().neon {
             use super::arm::{affine, tile};
-            let path = if kind != Kind::Q6K && std::arch::is_aarch64_feature_detected!("i8mm") {
+            let path = if kind != Kind::Q6K && crate::arm_isa::capabilities().i8mm {
                 "i8mm_usdot"
             } else {
                 crate::dispatch::arm_dot()
@@ -411,7 +408,7 @@ impl PackedK {
                     Kind::Q5K => affine::<176>(row.as_chunks().0, self.blocks()),
                     Kind::Q6K => {
                         let weights = [row.as_chunks().0];
-                        if std::arch::is_aarch64_feature_detected!("dotprod") {
+                        if crate::arm_isa::capabilities().dotprod {
                             tile::q6_dot(weights, [self.blocks()])[0][0]
                         } else {
                             tile::q6_neon(weights, self.blocks())[0][0]
@@ -579,8 +576,8 @@ mod tests {
     #[test]
     fn q6_matrix_preserves_lane_groups_and_signed_extrema() {
         if arm_reference()
-            || !std::arch::is_aarch64_feature_detected!("i8mm")
-            || !std::arch::is_aarch64_feature_detected!("neon")
+            || !crate::arm_isa::capabilities().i8mm
+            || !crate::arm_isa::capabilities().neon
         {
             return;
         }

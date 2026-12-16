@@ -6,6 +6,10 @@
 
 [Phase 60 host replay](docs/PHASE_60.md) found and corrected missing Qwen end markers. Score differences persist on all three models. Keep the numerical gate closed while the cause and the earlier Android divergences remain unresolved.
 
+[Phase 61](docs/PHASE_61.md) now reuses workers across width changes within the pool capacity. The pool rebuild finding below describes the original code. Host and emulated ARM parity checks passed on short inputs. Physical placement and sustained timing are pending.
+
+[Phase 62](docs/PHASE_62.md) compares raw and delivered summaries on 51 frozen English documents. The checker can discard required facts and the extractor can combine conflicting instructions. Keep model selection open pending independent review and Android measurements.
+
 **Start with verified loading.** Let an admitted Qwen checkpoint stay in its final buffer during verification. Keep the loaded session alive. In a host comparison using the existing decoder, this removed **1,107,409,472 request bytes** and preserved all 12 generated IDs and both score hashes. The phone latency gain remains unmeasured.
 
 The next performance target is **Qwen prompt processing**. At 189 input tokens the phone took 7.83 seconds to open and produce the first token, versus 5.06 seconds for the reference. Decode was already close. Start a separate numerical investigation on all three models before changing arithmetic. Keep the independent CPU engine usable throughout.

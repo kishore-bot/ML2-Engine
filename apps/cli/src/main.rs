@@ -40,6 +40,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(batch) = env::var("ML2_BATCH") {
         cfg.batch = batch.parse()?;
     }
+    let phase_width = |key| -> Result<usize, Box<dyn std::error::Error>> {
+        let n = match env::var(key) {
+            Ok(value) => value.parse::<usize>()?,
+            Err(env::VarError::NotPresent) => cfg.threads,
+            Err(e) => return Err(e.into()),
+        };
+        if !(1..=cfg.threads).contains(&n) {
+            return Err(format!("{key} must be within 1..={}", cfg.threads).into());
+        }
+        Ok(n)
+    };
+    let prefill_threads = phase_width("ML2_PREFILL_THREADS")?;
+    let decode_threads = phase_width("ML2_DECODE_THREADS")?;
+    for (key, options) in [
+        ("ML2_SCHEDULE", &["dynamic", "static"][..]),
+        ("ML2_PLACEMENT", &["os", "fast", "pinned"][..]),
+        ("ML2_ARM_ISA", &["auto", "neon", "dotprod", "i8mm"][..]),
+    ] {
+        if let Some(value) = env::var_os(key)
+            && !value.to_str().is_some_and(|v| options.contains(&v))
+        {
+            return Err(format!("{key} expects one of {options:?}").into());
+        }
+    }
     #[cfg(feature = "ablation")]
     eprintln!("ablation={}", ml2_runtime::selected_ablation()?);
     #[cfg(not(feature = "ablation"))]
@@ -90,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         kernels,
         policy,
     )?;
+    session.set_phase_threads(prefill_threads, decode_threads)?;
     if chosen != std::path::Path::new(&args[0]) {
         eprintln!("alternate_model_selected=true policy={policy:?}");
     }

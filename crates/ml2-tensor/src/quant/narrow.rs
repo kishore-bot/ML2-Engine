@@ -74,13 +74,22 @@ unsafe fn sdot(q: &[u8; 16], x: &[u8; 32], affine: bool) -> i32 {
 }
 
 #[inline]
+pub(super) fn path() -> &'static str {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if crate::arm_isa::capabilities().neon {
+        return crate::dispatch::arm_dot();
+    }
+    "scalar"
+}
+
+#[inline]
 fn group(q: &[u8], x: &[u8; 32], affine: bool) -> i32 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::arm_isa::capabilities().neon {
         let q = q.first_chunk::<16>().expect("validated packed block");
         // SAFETY: ISA checks select either the signed dot or widening path.
         return unsafe {
-            if std::arch::is_aarch64_feature_detected!("dotprod") {
+            if crate::arm_isa::capabilities().dotprod {
                 sdot(q, x, affine)
             } else {
                 neon::<false>(q, x, affine)

@@ -94,9 +94,9 @@ impl Matrix {
         #[cfg(target_arch = "x86_64")]
         let simd = super::x86::enabled();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let neon = std::arch::is_aarch64_feature_detected!("neon");
+        let neon = crate::arm_isa::capabilities().neon;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let dot = neon && std::arch::is_aarch64_feature_detected!("dotprod");
+        let dot = neon && crate::arm_isa::capabilities().dotprod;
         #[cfg(target_arch = "x86_64")]
         let path = if simd { "avx2_panel" } else { "scalar_panel" };
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -304,7 +304,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn arm_panels_preserve_signed_activations_and_fused_lanes() {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !crate::arm_isa::capabilities().neon {
             return;
         }
         let mut xs = [[0u8; 34]; 7];
@@ -325,7 +325,7 @@ mod tests {
         // SAFETY: the features for each call are explicitly checked.
         unsafe {
             assert_eq!(neon_panel(&xs, &panels).map(f32::to_bits), expected);
-            if std::arch::is_aarch64_feature_detected!("dotprod") {
+            if crate::arm_isa::capabilities().dotprod {
                 assert_eq!(sdot_panel(&xs, &panels).map(f32::to_bits), expected);
             }
         }

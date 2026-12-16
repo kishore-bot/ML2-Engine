@@ -4,7 +4,7 @@
 
 **Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
 
-[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. Phases 61–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 62](docs/PHASE_62.md) has a shared corpus and provisional host results for all three checkpoints. Phases 63–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -31,16 +31,19 @@
 
 ## Phase 61 — ARM kernels and worker scheduling
 
-- [ ] Prioritize Q4_K and Q6_K for Qwen and LFM. Isolate Q5_0 pairing and the Q8_0 head on Smol. Measure NEON, DOTPROD and I8MM dispatch on eligible hardware.
-- [ ] Sweep 1, 2, 3, 4, 6 and 8 threads where allowed. Tune prefill and decode independently. Compare OS placement, fast-cluster affinity, individual pinning, static partitions and dynamic claims.
-- [ ] Measure worker creation, wakeups, useful work, imbalance and join time. If rebuilding the pool adds material latency, vary the active worker count inside a persistent pool.
+- [x] Separate Q4_K and Q6_K dispatch, Q5_0 pairs and the Q8_0 head. Check NEON, DOTPROD, I8MM and unsupported-instruction fallback under AArch64 emulation.
+- [x] Add independent prefill and decode controls, OS placement, fast-cluster affinity, individual pinning, static partitions and dynamic claims. Exercise 1, 2, 3, 4, 6 and 8 threads on the host.
+- [x] Measure worker creation, wakeups, work distribution and joins. Vary the active worker count inside a persistent pool.
+- [ ] Run the guarded sweep on SM7635 for each checkpoint and workload. Retest selected width pairs and verify score parity, real instruction dispatch and sustained performance before promoting device settings.
 
 **Exit when** each model has a reproducible fixed CPU baseline by workload, with a safe fallback for unknown topology or unsupported instructions.
 
 ## Phase 62 — Document quality
 
-- [ ] Prepare at least 50 held-out English documents covering dates, revisions, negation, quantities, late facts and distractors. Keep these separate from tuning inputs.
-- [ ] Record raw generation, checked edits and extractive fallback separately. Track factual errors, omissions, evidence locations and time to usable text.
+- [x] Prepare at least 50 held-out English documents covering dates, revisions, negation, quantities, late facts and distractors. Keep these separate from tuning inputs.
+- [x] Record raw generation, checked edits and extractive fallback separately. Track factual errors, omissions, evidence locations and time to usable text.
+
+[51 documents and 116 required facts](docs/PHASE_62.md) cover all three checkpoints at two output budgets. The semantic labels are model-assisted. Independent human review and phone measurements remain open.
 
 **Exit when** every candidate can be evaluated with the same corpus and scoring rules.
 

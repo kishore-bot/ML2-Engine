@@ -13,7 +13,8 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
     for e in dispatch.entries() {
         // Include tile shape and stride so different dispatches cannot overwrite one another.
         let key = format!(
-            "{}/{}/{}x{}/{}B/{}",
+            "{}/{}/{}/{}x{}/{}B/{}",
+            e.operation,
             e.format,
             e.path,
             e.rows,
@@ -24,7 +25,7 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
         kernels.insert(
             key,
             json!({
-                "format": e.format, "path": e.path, "fallback": e.fallback,
+                "operation": e.operation, "format": e.format, "path": e.path, "fallback": e.fallback,
                 "calls": e.calls, "rows": e.rows, "tokens": e.tokens,
                 "row_bytes": e.row_bytes, "weight_bytes": e.weight_bytes,
             }),
@@ -36,10 +37,16 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
         "caller_ms": ms(w.caller), "join_ms": ms(w.join),
         "active_peer_slots": w.active_mask.count_ones(), "peer_claims": w.worker_claims,
         "caller_claims": w.caller_claims, "peer_work_sum_ms": ms(w.worker_time),
+        "capacity": w.capacity, "static_jobs": w.static_jobs,
+        "width_changes": w.width_changes, "transition_ms": ms(w.transition),
+        "rebuilds": w.rebuilds, "rebuild_ms": ms(w.rebuild_time),
+        "wakeups": w.wakeups, "entries": w.entries, "entry_wait_max_ms": ms(w.entry_wait_max),
+        "peer_work_min_ms": ms(w.peer_work_min), "peer_work_max_ms": ms(w.peer_work_max),
     });
     let math = &p.math;
     json!({
         "compute_ms": ms(compute), "pool_threads": p.pool_threads,
+        "placement": w.placement, "placement_fallback": w.placement_fallback, "schedule": w.schedule,
         "pinned_workers": p.pinned_workers, "workers": workers, "kernels": kernels,
         "logits_hash": format!("{:016x}", p.logits_hash),
         "projection_bytes": p.projection_bytes, "projection_ms": ms(p.projection),
@@ -135,6 +142,7 @@ impl Recorder {
                 "file_open_ms": ms(load.file_open), "read_ms": ms(load.read),
                 "file_hash_ms": ms(load.file_hash), "page_hash_ms": ms(load.page_hash),
                 "parse_ms": ms(load.parse), "pool_setup_ms": ms(load.pool_setup),
+                "pool_creation_ms": ms(load.pool_creation),
                 "retention_ms": ms(load.retention), "total_ms": ms(load.total),
                 "bytes_read": load.bytes_read, "retained_bytes": load.retained_bytes,
                 "retention_reason": load.retention_reason,
@@ -174,6 +182,11 @@ impl Recorder {
             "requested_threads": self.threads, "allowed_cpus": r.allowed_cpus,
             "admitted_batch": r.admitted_batch, "prefill_batches": r.prefill_batches,
             "budgets": budgets, "final_threads": m.final_threads,
+        });
+        let isa = ml2_runtime::arm_isa::capabilities();
+        row["arm_isa"] = json!({
+            "requested": isa.requested, "neon": isa.neon, "dotprod": isa.dotprod,
+            "i8mm": isa.i8mm, "fallback": isa.fallback,
         });
         let memory = json!({
             "resident_at_open": load.retained_bytes > 0, "resident_at_start": r.resident_at_start,

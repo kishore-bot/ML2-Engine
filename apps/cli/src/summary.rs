@@ -77,9 +77,9 @@ fn has_date(sentence: &str) -> bool {
                 w[0].is_ascii_digit() && matches!(w[1], b'-' | b'/') && w[2].is_ascii_digit()
             }))
 }
-fn current(document: &str) -> std::borrow::Cow<'_, str> {
-    if !superseded(document)
-        || !sentences(document).any(|s| {
+fn has_replacement(document: &str) -> bool {
+    superseded(document)
+        && sentences(document).any(|s| {
             if !has_date(s) || superseded(s) {
                 return false;
             }
@@ -96,7 +96,9 @@ fn current(document: &str) -> std::borrow::Cow<'_, str> {
             .iter()
             .any(|w| lower.contains(w))
         })
-    {
+}
+fn current(document: &str) -> std::borrow::Cow<'_, str> {
+    if !has_replacement(document) {
         return document.into();
     }
     let mut out = String::new();
@@ -172,12 +174,41 @@ fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
 }
 /// These are lexical checks, not proof of semantic entailment.
 pub fn checked(document: &str, candidate: &[u8]) -> (String, &'static str) {
+    let review = inspect(document, candidate);
+    (review.answer().to_owned(), review.mode)
+}
+
+pub struct Review {
+    pub proposed: String,
+    pub extract: String,
+    /// Half-open ranges in the original UTF-8 document, before date filtering.
+    pub evidence: Vec<[usize; 2]>,
+    pub mode: &'static str,
+}
+
+impl Review {
+    pub fn answer(&self) -> &str {
+        if self.mode == "source_extract" {
+            &self.extract
+        } else {
+            &self.proposed
+        }
+    }
+}
+
+pub fn inspect(source: &str, candidate: &[u8]) -> Review {
     let text = std::str::from_utf8(candidate).unwrap_or_default().trim();
-    let document = current(document);
+    let document = current(source);
+    let filtered = matches!(document, std::borrow::Cow::Owned(_));
     let document = document.as_ref();
     // A bounded top-three selection avoids allocating and sorting all sentences.
     let mut selected = Vec::with_capacity(4);
-    for (i, s) in sentences(document).enumerate() {
+    // Select directly from the unmodified document. Line breaks and duplicate
+    // sentences must keep their own byte offsets, even after a retired date.
+    for (i, s) in sentences(source)
+        .enumerate()
+        .filter(|(_, s)| !filtered || !retired(s))
+    {
         let score = 1 + usize::from(dated(s)) + usize::from(important(s));
         let pos = selected.partition_point(|&(rank, _, _)| rank >= score);
         if pos < 3 {
@@ -234,7 +265,7 @@ pub fn checked(document: &str, candidate: &[u8]) -> (String, &'static str) {
     let text = normalized;
     let (generated, repeats) = facts::scan(text);
     let words = terms(text);
-    if !text.is_empty()
+    let accepted = !text.is_empty()
         && text.ends_with(['.', '!', '?'])
         && sentences(text).count() == 1
         && text.split_whitespace().count() <= 64
@@ -244,14 +275,14 @@ pub fn checked(document: &str, candidate: &[u8]) -> (String, &'static str) {
         && selected.iter().all(|(_, _, s)| {
             facts(s).is_subset(&generated)
                 && (!important(s) || dated(s) || !words.is_disjoint(&terms(s)))
-        })
-    {
-        return (text.to_owned(), mode);
-    }
+        });
     // Keep source sentences intact. Joining them as subordinate clauses
     // can invent causal links or give a pronoun a different antecedent.
     let mut excerpt = String::new();
+    let mut evidence = Vec::with_capacity(selected.len());
     for (_, _, sentence) in selected {
+        let start = sentence.as_ptr() as usize - source.as_ptr() as usize;
+        evidence.push([start, start + sentence.len()]);
         if !excerpt.is_empty() {
             excerpt.push(' ');
         }
@@ -260,12 +291,39 @@ pub fn checked(document: &str, candidate: &[u8]) -> (String, &'static str) {
             excerpt.push('.');
         }
     }
-    (excerpt, "source_extract")
+    Review {
+        proposed: text.to_owned(),
+        extract: excerpt,
+        evidence,
+        mode: if accepted { mode } else { "source_extract" },
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     const MEMO: &str = "The store was originally scheduled for 8 May. A storm delayed the move. The team approved 12 May. It has 20 desks.";
+    #[test]
+    fn evidence_keeps_original_offsets_after_a_revision() {
+        let source = "Café opening was originally scheduled for 8 May.\nThe team approved 12 May.\nCafé seats 30.\nCafé seats 30.";
+        let review = inspect(source, b"The team approved 8 May.");
+        assert_eq!(review.mode, "source_extract");
+        assert_eq!(review.proposed, "The team approved 8 May.");
+        let parts: Vec<_> = review
+            .evidence
+            .iter()
+            .map(|&[a, b]| &source[a..b])
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                "The team approved 12 May.",
+                "Café seats 30.",
+                "Café seats 30."
+            ]
+        );
+        assert!(review.evidence[1][1] < review.evidence[2][0]);
+        assert_eq!(parts.join(" "), review.answer());
+    }
     #[test]
     fn decimal_points_survive_clause_segmentation() {
         assert_eq!(

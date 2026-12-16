@@ -38,7 +38,7 @@ fn half_bits<const N: usize>(block: &[u8; N]) -> u16 {
 pub(in crate::quant) unsafe fn pair(x: Input<'_>, w: Rows<'_>) -> Scores {
     // SAFETY: the caller checks NEON, FPCR, block counts and strides.
     unsafe {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        if crate::arm_isa::capabilities().dotprod {
             pair_sdot(x, w)
         } else {
             kernel::<false>(x, w)

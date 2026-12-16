@@ -98,7 +98,7 @@ pub fn q5_pair_enabled() -> bool {
     {
         static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *FLAG.get_or_init(|| std::env::var_os("ML2_ARM_Q5PAIR").is_some_and(|v| v == "1"))
-            && std::arch::is_aarch64_feature_detected!("neon")
+            && crate::arm_isa::capabilities().neon
             && !arm_reference()
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
@@ -357,7 +357,7 @@ impl Packed32 {
             return Err("invalid packed row length");
         }
         if matches!(kind, Kind::IQ4NL | Kind::Q4_1) {
-            crate::dispatch::record(kind, "scalar", 1, 1, w.len());
+            crate::dispatch::record(kind, narrow::path(), 1, 1, w.len());
             return narrow::small(&self.0, kind, w, width);
         }
         #[cfg(target_arch = "x86_64")]
@@ -379,7 +379,7 @@ impl Packed32 {
                 .ok_or("nonfinite projection");
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        if crate::arm_isa::capabilities().neon {
             crate::dispatch::record(kind, crate::dispatch::arm_dot(), 1, 1, w.len());
             // SAFETY: extension checked here and row width verified above.
             let score = unsafe {
@@ -458,7 +458,7 @@ impl Packed32 {
         if kind == Kind::Q5_0
             && tokens.len() == 4
             && four_token_enabled(kind)
-            && std::arch::is_aarch64_feature_detected!("neon")
+            && crate::arm_isa::capabilities().neon
         {
             if tokens.iter().any(|t| w.len() != t.0.len() / 34 * 22) {
                 return Err("invalid packed row length");
@@ -540,6 +540,45 @@ pub fn encode_half(v: f32) -> Result<u16, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_panels_and_head_dispatch_respect_isa_ceiling() {
+        use crate::{arm_isa, dispatch};
+        let k: [PackedK; 4] = std::array::from_fn(|_| PackedK::new(&[1.; 256]).unwrap());
+        let small: [Packed32; 4] = std::array::from_fn(|_| Packed32::new(&[1.; 32]).unwrap());
+        let (_, profile) = dispatch::profile(|| {
+            for (kind, width) in [(Kind::Q4K, 144), (Kind::Q6K, 210)] {
+                PackedK::dot_tile(&k, kind, &vec![0; 3 * width], width, |_, _| {}).unwrap();
+            }
+            Packed32::dot_tile(&small, Kind::Q5_0, &[0; 3 * 22], 22, |_, _| {}).unwrap();
+            dispatch::with_head(|| {
+                small[0]
+                    .dot_rows(Kind::Q8_0, &[0; 3 * 34], 34, |_, _| {})
+                    .unwrap();
+            });
+        });
+        let allowed = arm_isa::capabilities();
+        let mut work = [0; 4];
+        for entry in profile.entries() {
+            if entry.path.starts_with("i8mm") {
+                assert!(allowed.i8mm);
+            } else if entry.path.starts_with("dotprod") {
+                assert!(allowed.dotprod);
+            } else if entry.path.starts_with("neon") {
+                assert!(allowed.neon);
+            }
+            let index = match (entry.format, entry.operation) {
+                ("Q4_K", "projection") => 0,
+                ("Q6_K", "projection") => 1,
+                ("Q5_0", "projection") => 2,
+                ("Q8_0", "head") => 3,
+                _ => panic!("unexpected dispatch {entry:?}"),
+            };
+            work[index] += entry.calls * entry.rows * entry.tokens;
+        }
+        assert_eq!(work, [12, 12, 12, 3]);
+    }
+
     #[test]
     fn packed_projection_matches_scalar_lanes() {
         for (kind, width) in [(Kind::Q4_0, 18), (Kind::Q5_0, 22), (Kind::Q8_0, 34)] {
@@ -572,7 +611,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn q5_pair_matches_scalar_bits_and_handles_tails() {
-        if !std::arch::is_aarch64_feature_detected!("neon") || !arm::q5::standard_fp() {
+        if !crate::arm_isa::capabilities().neon || !arm::q5::standard_fp() {
             return;
         }
         for blocks in [1, 3, 18, 48] {
@@ -654,7 +693,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn q5_four_unpacks_every_high_bit_once() {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !crate::arm_isa::capabilities().neon {
             return;
         }
         let tokens: [Packed32; 4] = std::array::from_fn(|i| {

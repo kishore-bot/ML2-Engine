@@ -17,6 +17,8 @@ pub struct LoadProfile {
     pub page_hash: Duration,
     pub parse: Duration,
     pub pool_setup: Duration,
+    /// Worker creation and initialization, excluding the weight reader.
+    pub pool_creation: Duration,
     pub retention: Duration,
     pub total: Duration,
     pub bytes_read: u64,

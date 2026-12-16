@@ -57,6 +57,7 @@ impl Session {
         }
         let ids = self.prompt_ids(input, limit)?;
         let mut budget = self.control.budget()?;
+        budget.threads = budget.threads.min(self.phase_threads[0]);
         let positions = ids.len() + limit;
         let admission = self.admission(positions, ids.len(), budget.batch)?;
         let mut ctx = self
@@ -76,7 +77,10 @@ impl Session {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            let next = self.control.budget()?;
+            let mut next = self.control.budget()?;
+            next.threads = next
+                .threads
+                .min(self.phase_threads[usize::from(pending.is_some())]);
             if next.threads != budget.threads {
                 ctx.set_threads(next.threads)
             }

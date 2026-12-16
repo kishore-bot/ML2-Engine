@@ -1,6 +1,6 @@
-//! Persistent prefill workers, created once per model. Tasks are claimed from
-//! an atomic counter, so a slow core takes fewer of them instead of holding an
-//! equal static share. The calling thread works too and is never pinned.
+//! Persistent workers with an active subset. Dynamic claims are the
+//! default. Static ranges are available only for independent math chunks.
+//! The calling thread works too and is never pinned.
 
 use ml_tensor::{affinity, cpu_settings::CpuSettings, dispatch, topology};
 use std::{
@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 /// How kernels run and spread across cores. It never changes any output bit.
@@ -49,27 +50,44 @@ struct Job<'a> {
     next: Counter,
     error: Mutex<Option<String>>,
     samples: Option<&'a [Mutex<WorkerSample>]>,
+    // Zero means dynamic. Otherwise each participant owns one fixed range.
+    partitions: usize,
+    issued: Option<Instant>,
+    head: bool,
 }
 
 #[derive(Default)]
 struct WorkerSample {
     claims: usize,
-    elapsed: std::time::Duration,
+    elapsed: Duration,
+    entries: usize,
+    max_wait: Duration,
     kernels: dispatch::KernelProfile,
 }
 
 impl Job<'_> {
     fn work_on_peer(&self, slot: usize) {
         let Some(samples) = self.samples else {
-            self.work();
+            self.work(slot + 1);
             return;
         };
-        let start = std::time::Instant::now();
-        let (claims, kernels) = dispatch::profile(|| self.work());
+        let start = Instant::now();
+        let run = || self.work(slot + 1);
+        let (claims, kernels) = dispatch::profile(|| {
+            if self.head {
+                dispatch::with_head(run)
+            } else {
+                run()
+            }
+        });
+        let elapsed = start.elapsed();
+        // One slot per peer. No mutex is shared between workers in the hot loop.
+        let mut sample = lock(&samples[slot]);
+        sample.entries += 1;
+        if let Some(issued) = self.issued {
+            sample.max_wait = sample.max_wait.max(start.duration_since(issued));
+        }
         if claims != 0 {
-            let elapsed = start.elapsed();
-            // One slot per peer. No mutex is shared between workers in the hot loop.
-            let mut sample = lock(&samples[slot]);
             sample.claims += claims;
             sample.elapsed += elapsed;
             sample.kernels.merge(&kernels);
@@ -78,13 +96,23 @@ impl Job<'_> {
 
     // Panics become errors here, so neither a worker nor the caller can unwind
     // past the join.
-    fn work(&self) -> usize {
+    fn work(&self, rank: usize) -> usize {
         let mut claims = 0;
+        let mut range = partition(self.count, self.partitions, rank);
         loop {
-            let i = self.next.0.fetch_add(1, Ordering::Relaxed);
-            if i >= self.count {
-                return claims;
-            }
+            let i = if self.partitions == 0 {
+                let i = self.next.0.fetch_add(1, Ordering::Relaxed);
+                if i >= self.count {
+                    return claims;
+                }
+                i
+            } else {
+                if self.next.0.load(Ordering::Relaxed) == self.count {
+                    return claims;
+                }
+                let Some(i) = range.next() else { return claims };
+                i
+            };
             let result = catch_unwind(AssertUnwindSafe(|| (self.task)(i))).unwrap_or_else(|p| {
                 // Dropping a payload can panic too, which must not end a worker.
                 if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(p))) {
@@ -103,6 +131,15 @@ impl Job<'_> {
     }
 }
 
+fn partition(count: usize, width: usize, rank: usize) -> std::ops::Range<usize> {
+    if rank >= width {
+        return 0..0;
+    }
+    let (base, extra) = (count / width, count % width);
+    let start = rank * base + rank.min(extra);
+    start..start + base + usize::from(rank < extra)
+}
+
 #[derive(Clone, Copy)]
 struct JobRef(*const Job<'static>);
 // SAFETY: a Job only holds Sync data, and `run` keeps it alive while shared.
@@ -114,13 +151,17 @@ struct State {
     epoch: usize,
     active: usize,
     parked: usize,
+    enabled: usize,
+    // Static participants which have yet to acquire the published job.
+    pending: usize,
+    participants: usize,
+    wakeups: usize,
     joining: bool,
     shutdown: bool,
 }
 
 #[derive(Default)]
 struct Shared {
-    worker_ids: Mutex<Vec<i32>>,
     state: Mutex<State>,
     published: Counter,
     drained: Counter,
@@ -128,6 +169,7 @@ struct Shared {
     graph_spin: usize,
     graphs: Counter,
     wake: Condvar,
+    standby: Condvar,
     idle: Condvar,
 }
 
@@ -168,10 +210,23 @@ fn worker(shared: &Shared, slot: usize) {
     let mut seen = 0;
     let mut state = lock(&shared.state);
     while !state.shutdown {
+        if slot >= state.enabled {
+            state = shared
+                .standby
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
         match state.job {
-            Some(job) if state.epoch != seen => {
+            Some(job) if state.epoch != seen && slot < state.participants => {
                 seen = state.epoch;
                 state.active += 1;
+                if state.pending != 0 {
+                    state.pending -= 1;
+                    if state.pending == 0 && state.joining {
+                        shared.idle.notify_one();
+                    }
+                }
                 drop(state);
                 // SAFETY: `active` was raised under the lock while the job was
                 // published. `run` does not return before it falls to zero.
@@ -210,6 +265,7 @@ fn worker(shared: &Shared, slot: usize) {
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
                 state.parked -= 1;
+                state.wakeups = state.wakeups.saturating_add(1);
             }
         }
     }
@@ -221,6 +277,18 @@ struct Retire<'a>(&'a Shared);
 impl Drop for Retire<'_> {
     fn drop(&mut self) {
         let mut state = lock(&self.0.state);
+        // Dynamic participants may miss a job. A static participant owns
+        // disjoint output that nobody else can claim, so keep the job live
+        // until each designated slot has raised active under this lock.
+        while state.pending != 0 {
+            state.joining = true;
+            state = self
+                .0
+                .idle
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.joining = false;
+        }
         state.job = None;
         // The generation is withdrawn. No late worker can start it. The
         // counter is only a hint to reacquire the lock, never proof of safety.
@@ -297,7 +365,10 @@ fn claim_width(count: usize, threads: usize, requested: usize) -> usize {
 }
 pub(super) struct Pool {
     claim_batch: usize,
-    pinned: Arc<AtomicUsize>,
+    fixed: bool,
+    placement: &'static str,
+    fallback: Option<&'static str>,
+    peers: Vec<(i32, bool)>,
     pub(super) timing: Option<super::phases::WorkerTimes>,
     samples: Vec<Mutex<WorkerSample>>,
     prior_dispatch: dispatch::KernelProfile,
@@ -335,22 +406,6 @@ fn software_budget_never_impersonates_hardware() {
     }
 }
 
-// Empty means leave placement to the scheduler: unknown clocks, one cluster,
-// or nothing to intersect with.
-fn fast_set() -> Vec<u32> {
-    let eligible = affinity::eligible_cpus();
-    let clocks = topology::eligible_max_khz();
-    if eligible.iter().any(|id| !clocks.contains_key(id)) {
-        return Vec::new();
-    }
-    let mut fast = topology::fast_cpus(&clocks);
-    fast.retain(|id| eligible.contains(id));
-    if fast.len() == eligible.len() {
-        fast.clear();
-    }
-    fast
-}
-
 impl Pool {
     /// A worker that cannot be started or pinned only costs speed.
     pub(super) fn new(config: Parallelism) -> Self {
@@ -365,7 +420,7 @@ impl Pool {
     /// No extra spin or allocation by default. A worker that has seen no new
     /// work after one bounded window always returns to the condition variable.
     pub(super) fn graph(&self) -> Option<Graph> {
-        if self.shared.graph_spin == 0 || self.workers.is_empty() {
+        if self.shared.graph_spin == 0 || self.threads() == 1 {
             return None;
         }
         self.shared.graphs.0.fetch_add(1, Ordering::Relaxed);
@@ -376,48 +431,80 @@ impl Pool {
         let shared = Arc::new(Shared {
             join_spin: spin,
             graph_spin,
+            state: Mutex::new(State {
+                enabled: config.threads.clamp(1, 64) - 1,
+                ..Default::default()
+            }),
             ..Default::default()
         });
-        let fast = Arc::new(
-            if config.pin_fast && std::env::var("ML2_OS_PLACEMENT").as_deref() != Ok("1") {
-                fast_set()
-            } else {
-                Vec::new()
-            },
-        );
-        let order = if !fast.is_empty()
-            && ml_tensor::snapdragon::detected()
-            && std::env::var("ML2_PIN_WORKERS").as_deref() == Ok("1")
-        {
+        let requested = match std::env::var("ML2_PLACEMENT").as_deref() {
+            Ok("fast") => "fast",
+            Ok("pinned") => "pinned",
+            Err(_)
+                if config.pin_fast && std::env::var("ML2_OS_PLACEMENT").as_deref() != Ok("1") =>
+            {
+                if ml_tensor::snapdragon::detected()
+                    && std::env::var("ML2_PIN_WORKERS").as_deref() == Ok("1")
+                {
+                    "pinned"
+                } else {
+                    "fast"
+                }
+            }
+            _ => "os",
+        };
+        let (eligible, clocks) = if requested != "os" {
+            (affinity::eligible_cpus(), topology::eligible_max_khz())
+        } else {
+            Default::default()
+        };
+        let fast = Arc::new(topology::pinnable_fast_cpus(&eligible, &clocks));
+        let order = if requested == "pinned" && !fast.is_empty() {
             ml_tensor::snapdragon::worker_order(
-                &affinity::eligible_cpus(),
-                &topology::eligible_max_khz(),
+                &eligible,
+                &clocks,
                 config.threads.saturating_sub(1),
             )
         } else {
             Vec::new()
         };
-        let pinned = Arc::new(AtomicUsize::new(0));
-        let workers = (1..config.threads.min(64))
-            .filter_map(|id| {
-                let pinned = pinned.clone();
-                let core = order.get(id - 1).copied();
-                let (shared, fast) = (shared.clone(), fast.clone());
-                std::thread::Builder::new()
-                    .name("prefill".into())
-                    .stack_size(128 * 1024)
-                    .spawn(move || {
-                        let mask = core.as_ref().map_or(fast.as_slice(), std::slice::from_ref);
-                        if !mask.is_empty() && affinity::restrict_current(mask).is_ok() {
-                            pinned.fetch_add(1, Ordering::Relaxed);
-                        }
-                        #[cfg(target_os = "android")]
-                        lock(&shared.worker_ids).push(ml_tensor::hints::tid());
-                        worker(&shared, id - 1);
-                    })
-                    .ok()
-            })
-            .collect();
+        let fallback = match requested {
+            "os" => None,
+            _ if config.threads <= 1 => Some("no_peers"),
+            _ if fast.is_empty() => Some("unknown_or_uniform_topology"),
+            "pinned" if order.len() < config.threads - 1 => Some("insufficient_fast_cpus"),
+            _ => None,
+        };
+        let placement = if fallback.is_some() { "os" } else { requested };
+        // Only successful spawns get slots. Static partitions and Android
+        // hints both need a dense, stable slot-to-thread mapping.
+        let (ready, started) = std::sync::mpsc::channel();
+        let mut workers = Vec::new();
+        for slot in 0..config.threads.clamp(1, 64) - 1 {
+            let core = order.get(slot).copied();
+            let (shared, fast, ready) = (shared.clone(), fast.clone(), ready.clone());
+            let handle = std::thread::Builder::new()
+                .name("prefill".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mask = match placement {
+                        "fast" => fast.as_slice(),
+                        "pinned" => core.as_slice(),
+                        _ => &[],
+                    };
+                    let pinned = !mask.is_empty() && affinity::restrict_current(mask).is_ok();
+                    let _ = ready.send((slot, ml_tensor::hints::tid(), pinned));
+                    drop(ready);
+                    worker(&shared, slot);
+                });
+            let Ok(handle) = handle else { break };
+            workers.push(handle);
+        }
+        drop(ready);
+        let mut peers = vec![(0, false); workers.len()];
+        for (slot, tid, pinned) in started {
+            peers[slot] = (tid, pinned);
+        }
         let cache_sizing = cfg!(all(target_arch = "aarch64", target_endian = "little"))
             && std::env::var("ML2_ARM_CACHE")
                 .or_else(|_| std::env::var("ML2_ARM_TILES"))
@@ -442,9 +529,12 @@ impl Pool {
         };
         Self {
             claim_batch,
+            fixed: std::env::var("ML2_SCHEDULE").as_deref() == Ok("static"),
+            placement,
+            fallback,
+            peers,
             shared,
             workers,
-            pinned,
             cache_sizing,
             l1_bytes,
             panel_budget,
@@ -456,10 +546,42 @@ impl Pool {
     }
 
     pub(super) fn worker_ids(&self) -> Vec<i32> {
-        lock(&self.shared.worker_ids).clone()
+        self.peers[..self.threads() - 1]
+            .iter()
+            .map(|p| p.0)
+            .filter(|&id| id > 0)
+            .collect()
     }
     pub(super) fn pinned(&self) -> usize {
-        self.pinned.load(Ordering::Relaxed)
+        self.peers[..self.threads() - 1]
+            .iter()
+            .filter(|p| p.1)
+            .count()
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    pub(super) fn activate(&mut self, config: Parallelism) {
+        let old = self.threads();
+        self.config = config;
+        let new = self.threads();
+        if old == new {
+            return;
+        }
+        let start = self.timing.as_ref().map(|_| Instant::now());
+        lock(&self.shared.state).enabled = new - 1;
+        if new > old {
+            self.shared.standby.notify_all();
+        } else {
+            // Surplus workers move to standby at the next epoch boundary.
+            self.shared.wake.notify_all();
+        }
+        if let (Some(t), Some(start)) = (&mut self.timing, start) {
+            t.width_changes += 1;
+            t.transition += start.elapsed();
+        }
     }
 
     // Jobs have retired before a snapshot or a pool replacement. Drain only
@@ -469,14 +591,36 @@ impl Pool {
             return Default::default();
         };
         let mut result = std::mem::take(timing);
+        result.wakeups += std::mem::take(&mut lock(&self.shared.state).wakeups);
+        result.capacity = self.capacity();
+        result.schedule = if self.fixed { "static" } else { "dynamic" };
+        result.placement = self.placement;
+        result.placement_fallback = self.fallback;
+        if self.placement != "os" && self.threads() == 1 {
+            result.placement = "os";
+            result.placement_fallback = Some("no_peers");
+        } else if self.placement != "os" && self.pinned() + 1 != self.threads() {
+            result.placement = if self.pinned() == 0 { "os" } else { "mixed" };
+            result.placement_fallback = Some("affinity_failed");
+        }
+        let mut minimum = None;
         for (slot, sample) in self.samples.iter().enumerate() {
             let mut sample = lock(sample);
+            result.entries += std::mem::take(&mut sample.entries);
+            result.entry_wait_max = result
+                .entry_wait_max
+                .max(std::mem::take(&mut sample.max_wait));
+            if slot + 1 < self.threads() {
+                minimum = Some(minimum.map_or(sample.elapsed, |n: Duration| n.min(sample.elapsed)));
+            }
             if sample.claims != 0 {
                 result.active_mask |= 1 << slot;
                 result.worker_claims += std::mem::take(&mut sample.claims);
+                result.peer_work_max = result.peer_work_max.max(sample.elapsed);
                 result.worker_time += std::mem::take(&mut sample.elapsed);
             }
         }
+        result.peer_work_min = minimum.unwrap_or_default();
         result
     }
 
@@ -494,7 +638,7 @@ impl Pool {
 
     /// Threads a parallel step can use, calling thread included.
     pub(super) fn threads(&self) -> usize {
-        self.workers.len() + 1
+        self.config.threads.clamp(1, self.capacity())
     }
 
     /// Run `work` once per item. Items are exclusive to the thread that claims
@@ -507,7 +651,7 @@ impl Pool {
     ) -> Result<(), String> {
         // Item callbacks may block on one another. Do not reserve later
         // indices for the same worker until the current item completes.
-        self.dispatch_chunks(parallel, items, 1, 1, |i, chunk| work(i, &mut chunk[0]))
+        self.dispatch_chunks(parallel, items, 1, None, |i, chunk| work(i, &mut chunk[0]))
     }
 
     /// Distribute independent math ranges without allocating task descriptors.
@@ -520,7 +664,7 @@ impl Pool {
         chunk: usize,
         work: impl Fn(usize, &mut [T]) -> Result<(), String> + Sync,
     ) -> Result<(), String> {
-        self.dispatch_chunks(parallel, items, chunk, self.claim_batch, work)
+        self.dispatch_chunks(parallel, items, chunk, Some(self.claim_batch), work)
     }
 
     fn dispatch_chunks<T: Send>(
@@ -528,14 +672,14 @@ impl Pool {
         parallel: bool,
         items: &mut [T],
         chunk: usize,
-        batch: usize,
+        batch: Option<usize>,
         work: impl Fn(usize, &mut [T]) -> Result<(), String> + Sync,
     ) -> Result<(), String> {
         if chunk == 0 {
             return Err("empty task chunk".into());
         }
         let count = items.len().div_ceil(chunk);
-        if !parallel || self.workers.is_empty() || count < 2 {
+        if !parallel || self.threads() == 1 || count < 2 {
             for (i, part) in items.chunks_mut(chunk).enumerate() {
                 work(i, part)?;
             }
@@ -547,18 +691,19 @@ impl Pool {
             return Err("too many task chunks".into());
         }
         let chunks = Chunks::new(items, chunk);
-        // SAFETY: fetch_add assigns unique indices below count, including
-        // during cancellation (the stop store only writes count). Retire
+        // SAFETY: fetch_add or disjoint fixed partitions assign unique
+        // indices below count. The stop store only writes count. Retire
         // joins all active tasks before this borrow ends, even on unwind.
-        let width = claim_width(count, self.threads(), batch);
+        let fixed = self.fixed && batch.is_some();
+        let width = claim_width(count, self.threads(), batch.unwrap_or(1));
         if width == 1 {
-            return self.run(count, count, &|i| unsafe {
+            return self.run(count, count, fixed, &|i| unsafe {
                 chunks.apply(i, |ys| work(i, ys))
             });
         }
         // Each claim owns a disjoint run of consecutive task indices. Within
         // the run, propagate the first error before executing the next task.
-        self.run(count.div_ceil(width), count, &|claim| {
+        self.run(count.div_ceil(width), count, fixed, &|claim| {
             let start = claim * width;
             for i in start..start.saturating_add(width).min(count) {
                 // SAFETY: disjoint claims partition 0..count. The last one
@@ -572,27 +717,36 @@ impl Pool {
     }
 
     // `&mut self` rules out nested and concurrent jobs on one pool.
-    fn run(&mut self, count: usize, chunks: usize, task: &Task<'_>) -> Result<(), String> {
+    fn run(
+        &mut self,
+        count: usize,
+        chunks: usize,
+        fixed: bool,
+        task: &Task<'_>,
+    ) -> Result<(), String> {
         let begin = self.timing.as_ref().map(|_| std::time::Instant::now());
-        // A failed spawn can leave a hole in the slot numbering.
         if begin.is_some() && self.samples.is_empty() {
-            self.samples.resize_with(
-                self.config.threads.min(64).saturating_sub(1),
-                Default::default,
-            );
+            self.samples
+                .resize_with(self.workers.len(), Default::default);
         }
+        let participants = self.threads().min(count);
         let job = Job {
             task,
             count,
             next: Counter::default(),
             error: Mutex::new(None),
             samples: begin.map(|_| self.samples.as_slice()),
+            partitions: if fixed { participants } else { 0 },
+            issued: begin,
+            head: begin.is_some() && dispatch::is_head(),
         };
         let wake = {
             let mut state = lock(&self.shared.state);
             // Only the lifetime is erased. `Retire` ends all access before
             // `job` and everything it borrows go out of scope.
             state.job = Some(JobRef((&raw const job).cast()));
+            state.participants = participants.saturating_sub(1);
+            state.pending = job.partitions.saturating_sub(1);
             state.epoch = state.epoch.wrapping_add(1);
             self.shared
                 .published
@@ -606,16 +760,17 @@ impl Pool {
         }
         if let (Some(t), Some(begin)) = (&mut self.timing, begin) {
             let issued = std::time::Instant::now();
-            t.caller_claims += job.work();
+            t.caller_claims += job.work(0);
             let finished = std::time::Instant::now();
             drop(retire);
             t.join += finished.elapsed();
             t.jobs += 1;
+            t.static_jobs += usize::from(fixed);
             t.chunks += chunks;
             t.dispatch += issued.duration_since(begin);
             t.caller += finished.duration_since(issued);
         } else {
-            job.work();
+            job.work(0);
             drop(retire);
         }
         let error = lock(&job.error).take();
@@ -627,6 +782,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         lock(&self.shared.state).shutdown = true;
         self.shared.wake.notify_all();
+        self.shared.standby.notify_all();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -646,10 +802,142 @@ mod tests {
     }
 
     #[test]
+    fn fixed_ranges_partition_odd_counts_without_overflow() {
+        for count in [1, 3, 13, 512, usize::MAX] {
+            for width in 1..=8 {
+                let mut end = 0;
+                for rank in 0..width {
+                    let range = partition(count, width, rank);
+                    assert_eq!(range.start, end);
+                    assert!(range.len().abs_diff(count / width) <= 1);
+                    end = range.end;
+                }
+                assert_eq!(end, count);
+                assert!(partition(count, width, width).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_active_sets_preserve_slots_and_retire_every_chunk() {
+        let mut p = pool(4, false);
+        p.timing = Some(Default::default());
+        let capacity = p.capacity();
+        let handles = || {
+            p.workers
+                .iter()
+                .map(|w| w.thread().id())
+                .collect::<Vec<_>>()
+        };
+        let original = handles();
+        let mut items = [0; 79];
+        for turn in 0..160 {
+            let width = [1, 4, 2, 3, 4][turn % 5].min(capacity);
+            p.fixed = turn % 2 == 0;
+            p.claim_batch = [1, 2, 4][turn % 3];
+            p.activate(Parallelism {
+                threads: width,
+                ..p.config
+            });
+            assert_eq!(p.threads(), width);
+            p.for_chunks(true, &mut items, 3, |_, part| {
+                for item in part {
+                    *item += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(items.iter().all(|&x| x == turn + 1));
+            let times = p.take_worker_times();
+            assert_eq!(times.capacity, capacity);
+            assert_eq!(times.active_mask >> (width - 1), 0);
+            if p.fixed && width > 1 {
+                assert_eq!(times.static_jobs, 1);
+                assert_eq!(times.entries, width - 1);
+                assert_eq!(times.active_mask.count_ones() as usize, width - 1);
+                assert!(times.peer_work_min <= times.peer_work_max);
+            }
+        }
+        assert_eq!(
+            p.workers
+                .iter()
+                .map(|w| w.thread().id())
+                .collect::<Vec<_>>(),
+            original
+        );
+        p.activate(Parallelism {
+            threads: 1,
+            ..p.config
+        });
+        // Drop must wake standby workers even when no job is published.
+    }
+
+    #[test]
+    fn static_ranges_recover_from_peer_errors_and_unwinds() {
+        let mut p = pool(4, false);
+        if p.capacity() < 2 {
+            return;
+        }
+        p.fixed = true;
+        for bad in [0, 1, 48] {
+            let error = p.for_chunks(true, &mut [(); 49], 1, |i, _| {
+                if i == bad {
+                    Err("cancel".into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(error, Err("cancel".into()));
+            let panic = p.for_chunks(true, &mut [(); 49], 1, |i, _| {
+                assert_ne!(i, bad);
+                Ok(())
+            });
+            assert_eq!(panic, Err("prefill worker panicked".into()));
+        }
+        let mut small = [0; 2];
+        p.for_chunks(true, &mut small, 1, |_, part| {
+            part[0] += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(small, [1, 1]);
+    }
+
+    #[test]
+    #[ignore = "local scheduler measurement, no timing threshold"]
+    fn compare_pool_recreation_and_width_changes() {
+        let mut p = pool(4, false);
+        assert_eq!(p.capacity(), 4);
+        let start = Instant::now();
+        for _ in 0..100 {
+            for width in [2, 4] {
+                p = pool(width, false);
+                assert_eq!(p.threads(), width);
+            }
+        }
+        let recreated = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            for width in [2, 4] {
+                p.activate(Parallelism {
+                    threads: width,
+                    ..p.config
+                });
+                assert_eq!(p.threads(), width);
+            }
+        }
+        eprintln!(
+            "width_changes=200 recreate_us={} activate_us={}",
+            recreated.as_micros(),
+            start.elapsed().as_micros()
+        );
+    }
+
+    #[test]
     fn profiled_claims_include_the_caller_and_reset_between_phases() {
         let mut pool = pool(4, false);
         pool.timing = Some(Default::default());
-        pool.run(31, 31, &|_| Ok(())).unwrap();
+        pool.run(31, 31, false, &|_| Ok(())).unwrap();
         let first = pool.take_worker_times();
         assert_eq!(first.jobs, 1);
         assert_eq!(first.caller_claims + first.worker_claims, 31);
@@ -834,6 +1122,7 @@ mod tests {
     fn a_blocked_task_does_not_stop_the_others() {
         use std::sync::mpsc::channel;
         let mut pool = pool(2, false);
+        pool.fixed = true;
         pool.claim_batch = 4;
         let (send, receive) = channel();
         let receive = Mutex::new(receive);

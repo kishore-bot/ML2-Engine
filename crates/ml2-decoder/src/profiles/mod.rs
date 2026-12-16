@@ -266,7 +266,9 @@ impl Model {
         check_cancel(cancel)?;
         let setup = Instant::now();
         let reader = Reader::verified(file, tile, size, pages)?;
+        let create = Instant::now();
         let pool = Pool::new(cpu.settings().into());
+        profile.pool_creation = create.elapsed();
         profile.pool_setup = setup.elapsed();
         let mut model = Self {
             load_profile: profile,
@@ -481,19 +483,21 @@ impl Model {
         let settings = cpu.settings();
         self.cpu = cpu;
         let config = Parallelism::from(settings);
-        if config.threads == self.pool.config.threads
-            && config.pin_fast == self.pool.config.pin_fast
-        {
-            // Kernel selection and attention thresholds are caller-side decisions.
-            self.pool.config = config;
+        if config.threads <= self.pool.capacity() && config.pin_fast == self.pool.config.pin_fast {
+            self.pool.activate(config);
         } else {
-            let timing = self
+            let mut timing = self
                 .pool
                 .timing
                 .is_some()
                 .then(|| self.pool.take_worker_times());
             let dispatch = self.pool.take_dispatch();
+            let start = timing.as_ref().map(|_| Instant::now());
             self.pool = Pool::new(config);
+            if let (Some(t), Some(start)) = (&mut timing, start) {
+                t.rebuilds += 1;
+                t.rebuild_time += start.elapsed();
+            }
             self.pool.merge_dispatch(&dispatch);
             self.pool.timing = timing;
         }
@@ -728,12 +732,14 @@ impl Model {
 
         let started = self.reader.timer.start();
         let mut hash = self.reader.timer.phases.logits_hash;
-        let best = self.reader.argmax(
-            &mut self.pool,
-            emb,
-            x,
-            started.is_some().then_some(&mut hash),
-        )?;
+        let best = ml_tensor::dispatch::with_head(|| {
+            self.reader.argmax(
+                &mut self.pool,
+                emb,
+                x,
+                started.is_some().then_some(&mut hash),
+            )
+        })?;
         self.reader.timer.phases.logits_hash = hash;
         self.reader.timer.phases.head += since(started);
         if !best.0.is_finite() {
