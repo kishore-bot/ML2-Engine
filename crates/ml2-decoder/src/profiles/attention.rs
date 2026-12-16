@@ -185,6 +185,7 @@ fn exact_block<const FP32: bool, const N: usize>(
     let mut key = [0.; 128];
     let mut value = [0.; 128];
     let end = visible + (N - 1);
+    cache.visit(groups, end, 0, 0);
     for (position, (k, v)) in cache.iter().take(end).enumerate() {
         // Exclude queries before this position in the triangular causal tail.
         let first_query = if N == 1 {

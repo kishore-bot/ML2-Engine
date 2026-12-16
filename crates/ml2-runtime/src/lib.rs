@@ -386,6 +386,9 @@ impl Session {
         budget.threads = budget.threads.min(self.phase_threads[0]);
         let admitted = self.admission(positions, ids.len(), budget.batch)?;
         let batch = admitted.batch;
+        if self.control.progress {
+            self.control.report(start.elapsed(), 0, 0, budget);
+        }
         let workspace_bytes = admitted.workspace;
         if let Some(settings) = self.tuning.lookup(ids.len(), batch, budget.threads, limit)
             && settings != self.model.cpu_selection().settings()
@@ -443,6 +446,10 @@ impl Session {
                 ctx.set_threads(next.threads);
             }
             budget = next;
+            if self.control.progress {
+                self.control
+                    .report(start.elapsed(), offset, generated, budget);
+            }
             if let Some(p) = &mut profile {
                 p.observe_budget(offset, generated, budget.threads, budget.batch);
             }

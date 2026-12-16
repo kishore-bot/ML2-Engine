@@ -44,7 +44,13 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
         "peer_work_min_ms": ms(w.peer_work_min), "peer_work_max_ms": ms(w.peer_work_max),
     });
     let math = &p.math;
+    let context = json!({
+        "kv_page_visits": p.kv_page_visits, "packed_page_visits": p.packed_page_visits,
+        "tiled_unpack_worker_ms": ms(p.tiled_unpack), "activation_copy_bytes": p.activation_copy_bytes,
+        "scratch_reused_rows": p.scratch_reused_rows, "scratch_new_rows": p.scratch_new_rows,
+    });
     json!({
+        "context": context,
         "compute_ms": ms(compute), "pool_threads": p.pool_threads,
         "placement": w.placement, "placement_fallback": w.placement_fallback, "schedule": w.schedule,
         "pinned_workers": p.pinned_workers, "workers": workers, "kernels": kernels,

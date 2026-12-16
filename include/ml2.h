@@ -1,0 +1,68 @@
+#ifndef ML2_H
+#define ML2_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ML2_ABI_VERSION 1u
+#define ML2_EVENT_BYTES 4096u
+
+typedef uint64_t ml2_handle;
+enum {
+    ML2_OK = 0, ML2_AGAIN = 1, ML2_BUSY = 2, ML2_INVALID = 3,
+    ML2_CLOSED = 4, ML2_INTERNAL = 5
+};
+enum { ML2_COMPLETE = 0, ML2_CHAT = 1 };
+enum {
+    ML2_READY = 1, ML2_PIECE = 2, ML2_FINISHED = 3,
+    ML2_CANCELLED = 4, ML2_ERROR = 5
+};
+
+typedef struct {
+    uint32_t size, version;
+    uint32_t context, threads, batch; /* zero selects each runtime default */
+} ml2_options;
+
+typedef struct {
+    uint32_t size, version;
+    uint32_t mode, limit;
+    uint64_t request_id; /* strictly increasing, nonzero */
+} ml2_request;
+
+typedef struct {
+    uint32_t size, version; /* initialize both before poll */
+    uint64_t request_id;
+    uint32_t kind, length;
+    uint32_t generated, prompt_tokens, ended, reserved;
+    uint64_t elapsed_us, first_token_us; /* zero first_token_us if absent */
+    uint8_t bytes[ML2_EVENT_BYTES];
+} ml2_event;
+
+/* Initialize every size/version pair to sizeof(struct) and ML2_ABI_VERSION.
+ * Provide valid, aligned, non-overlapping storage for the duration of each call.
+ * Paths and text are borrowed UTF-8 byte strings without a terminating NUL.
+ * The caller owns all buffers. No argument pointers are retained.
+ * Open returns immediately. Poll id 0 for READY (model digest), ERROR or
+ * CANCELLED. Close failed loads. Polling is nonblocking (AGAIN when empty).
+ * A single request owns the session until its terminal event is consumed.
+ * PIECE bytes may split UTF-8. ERROR bytes describe the failure. FINISHED
+ * reports generation metrics and ended=1 for a stop token or 0 for the cap.
+ * Cancel discards queued pieces. Trim schedules cache release on the owner.
+ * Close invalidates the handle, cancels and joins the worker. Calls can race
+ * with close. Do not block the UI thread waiting for close. */
+int32_t ml2_open_v1(const ml2_options *options, const uint8_t *path,
+                    uint32_t length, ml2_handle *out);
+int32_t ml2_submit_v1(ml2_handle handle, const ml2_request *request,
+                      const uint8_t *text, uint32_t length);
+int32_t ml2_poll_v1(ml2_handle handle, ml2_event *event);
+int32_t ml2_cancel_v1(ml2_handle handle, uint64_t request_id);
+int32_t ml2_trim_v1(ml2_handle handle);
+int32_t ml2_close_v1(ml2_handle handle);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

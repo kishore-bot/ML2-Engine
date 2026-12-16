@@ -1,0 +1,11 @@
+[package]
+name = "ml2-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ml2-runtime = { path = "../ml2-runtime" }

@@ -77,10 +77,12 @@ pub(super) fn block(
     for row in out.iter_mut() {
         row.fill(0.);
     }
+    let mut unpack_ns = 0;
     for g in 0..groups {
         let mut states = [[(f32::NEG_INFINITY, 0f32); 64]; QUERIES];
         for page in 0..end.div_ceil(PAGE) {
             let base = page * PAGE;
+            let unpack_start = cache.profiling().then(std::time::Instant::now);
             for t in 0..(end - base).min(PAGE) {
                 cache.group(
                     page,
@@ -90,6 +92,9 @@ pub(super) fn block(
                     &mut keys[t][..d],
                     &mut values[t][..d],
                 )?;
+            }
+            if let Some(start) = unpack_start {
+                unpack_ns += start.elapsed().as_nanos() as u64;
             }
             for (i, query) in q.iter().enumerate() {
                 let count = (visible + i).saturating_sub(base).min(PAGE);
@@ -169,6 +174,7 @@ pub(super) fn block(
             }
         }
     }
+    cache.visit(groups, end, cold, unpack_ns);
     Ok(())
 }
 

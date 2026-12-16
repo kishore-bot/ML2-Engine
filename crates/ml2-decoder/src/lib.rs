@@ -4,8 +4,9 @@ mod resources;
 mod tokenizer;
 pub use ml_tensor::{arm_isa, dispatch};
 pub use profiles::{
-    CoreSet, CpuSelection, CpuSettings, LoadProfile, MAX_BATCH, MathProfile, Model, Phases,
-    Q5Backend, RequestContext, RequestVocabulary, SessionLimits,
+    CoreSet, CpuSelection, CpuSettings, ExactPrefix, LoadProfile, MAX_BATCH, MathProfile, Model,
+    Phases, PrefixIdentity, Q5Backend, RequestContext, RequestVocabulary, SessionLimits,
+    StateMemory,
 };
 use tokenizer::Tokenizer;
 

@@ -6,7 +6,7 @@ On 16 December 2026, Windows ADB identified an A059P with SM7635, Adreno 810, An
 
 Keep the CPU as the production default. Mixed Adreno projections matched the CPU on the two short prompts but cost more per generated token. The HTP W8A16 model disagreed with the reference text and was slower. Neither result establishes how other graphs, phones or drivers perform.
 
-For long-document work, prioritize LFM2.5 CPU quality checks and attention latency. SmolLM2 met the speed target on one artificial workload but missed all three requested facts in one short summary. LFM2.5 returned all three. The phone test directory and its staged models were removed after testing.
+The phone test directory and its staged models were removed after testing.
 
 ## Long context and time to first token
 
@@ -17,13 +17,9 @@ Both CPU requests used SmolLM2 135M Instruct Q4_K_M, a synthetic prompt of 7,168
 | [Original, natural stop](measurements/native/long-device.json) | 2 | 604.74 s | 526.65 s | 7 | 606.32 s | 37 C |
 | [NEON, forced length](measurements/native/stress-device.json) | 4 | 183.84 s | 136.37 s | 1,024 | 260.53 s | 38 C |
 
-The first trial stopped at EOS, so it failed the 1,024-token requirement. [WSL](measurements/native/host-long.json) also stopped early, after six tokens. The second phone trial used a separate ablation binary with stop IDs masked. The 1,023 tokens after the first took 76.69 seconds at **13.34 tokens/s**. The measured rate clears 4 tokens/s on this single forced request. The binary, worker count and stopping rules changed together. This comparison cannot isolate the NEON contribution or establish natural summary quality or sustained 30-minute performance. See the [benchmark protocol](QDC.md).
+The first trial stopped at EOS, so it failed the 1,024-token requirement. [WSL](measurements/native/host-long.json) also stopped early, after six tokens. The second phone trial used a separate ablation binary with stop IDs masked. The 1,023 tokens after the first took 76.69 seconds at **13.34 tokens/s**. The measured rate clears 4 tokens/s on this single forced request. The binary, worker count and stopping rules changed together. This comparison cannot isolate the NEON contribution or establish sustained 30-minute performance. See the [benchmark protocol](QDC.md).
 
 [512-token trials](measurements/native/attention-512.json) held worker count at two for the first pair. With the ARM NEON reduction, prefill attention fell from 2.773 to 1.331 seconds and TTFT from 8.272 to 6.800 seconds. Both phase score hashes and generated text were unchanged. Four workers reached 4.441 seconds TTFT with the same hashes. Tiled FP32 reached 3.842 seconds but changed the answer. Each configuration ran once.
-
-## Summary smoke test
-
-[One synthetic library memo](measurements/native/summary-smoke.json) asked for the new opening date, the cause of the delay and the laptop count. Both models used the chat template on four CPU workers. SmolLM2 only said it had summarized the notes. LFM2.5 correctly reported 17 May, shelf delivery delays and 24 laptops. Its first token took 1.56 seconds and the answer took 3.12 seconds excluding load. This checks one short memo. The long-document quality gate remains open.
 
 ## Phone versus llama.cpp
 

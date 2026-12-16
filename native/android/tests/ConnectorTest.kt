@@ -1,0 +1,71 @@
+package dev.ml2
+
+private fun Ml2Model.next(): Event {
+    val start = System.nanoTime()
+    while (true) {
+        poll()?.let { return it }
+        check(System.nanoTime() - start < 60_000_000_000L) { "Native poll timed out" }
+        Thread.sleep(2)
+    }
+}
+
+fun main(args: Array<String>) {
+    val prompt = "Café repairs start on 4 June."
+    val sample = "Hello 🌿 中文 café".encodeToByteArray()
+    for (i in 0..sample.size) {
+        val stream = Utf8Stream()
+        val text = stream.push(sample, i) + stream.push(sample.copyOfRange(i, sample.size), sample.size - i, true)
+        check(text == sample.decodeToString())
+    }
+    check(Utf8Stream().push(byteArrayOf(0xf0.toByte()), 1, true) == "�")
+    check(runCatching { ModelSettings(outputLimit = 0) }.isFailure)
+    check(runCatching { ModelSettings(batch = -1) }.isFailure)
+    if (args.isEmpty()) return
+
+    val path = args.single()
+    val settings = ModelSettings(threads = 2, context = 512, batch = 8, outputLimit = 12)
+    check(runCatching { Ml2Model.open(path, settings.copy(batch = 513)).close() }.isFailure)
+    Ml2Model.open("/nonexistent/model.gguf", settings).use {
+        check(it.next() is Event.Failed)
+        check(runCatching { it.submit(prompt) }.isFailure)
+    }
+    Ml2Model.open(path, settings).use {
+        it.cancel(0)
+        check(it.next() is Event.Cancelled)
+    }
+    val model = Ml2Model.open(path, settings)
+    model.use {
+        check(runCatching { it.submit(prompt) }.isFailure)
+        check((it.next() as Event.Ready).sha256.length == 64)
+        val cancelId = it.submit(" dog".repeat(180))
+        check(runCatching { it.submit(prompt) }.isFailure)
+        it.cancel(cancelId)
+        check(it.next() is Event.Cancelled)
+        it.trim()
+        for (mode in listOf(Mode.COMPLETE, Mode.CHAT)) {
+            val limit = if (mode == Mode.COMPLETE) 12 else 16
+            val id = if (mode == Mode.COMPLETE) it.submit(prompt) else it.submit(prompt, mode, limit)
+            check(id > cancelId)
+            val text = StringBuilder()
+            while (true) {
+                val event = it.next()
+                check(event.id == id)
+                when (event) {
+                    is Event.Text -> text.append(event.text)
+                    is Event.Finished -> {
+                        check(event.elapsedUs > 0 && event.firstTokenUs != null)
+                        check(event.promptTokens > 0 && event.generated in 1..limit)
+                        check(event.ended || event.generated == limit)
+                        break
+                    }
+                    is Event.Failed -> error(event.message)
+                    else -> error("Unexpected ${event.javaClass.simpleName}")
+                }
+            }
+            check(text.isNotEmpty())
+            println(text)
+        }
+    }
+    model.close()
+    check(runCatching { model.submit(prompt) }.isFailure)
+}

@@ -6,7 +6,7 @@
 
 ## Decision
 
-Start with LFM2.5 1.2B Instruct as the candidate for English document summarization. Use SmolLM2 135M as a quick correctness and kernel test. This is a workload choice pending a blinded comparison of summaries. Keep independent Rust CPU inference as the baseline. Use an optimized llama.cpp build as an external control. An emulator or a desktop cannot establish Snapdragon performance. The proposed phone qualification is 7,168 total input positions including template and 1,024 generated positions inside 8,192. Record a second workload with natural early stops.
+Use SmolLM2 135M for quick correctness and kernel tests. Compare LFM and Qwen using matched inference workloads. Keep independent Rust CPU inference as the baseline. Use an optimized llama.cpp build as an external control. An emulator or a desktop cannot establish Snapdragon performance. The proposed phone qualification is 7,168 total input positions including template and 1,024 generated positions inside 8,192. Record a second workload with natural early stops.
 
 ## What to do after Phase 18
 
@@ -44,7 +44,7 @@ These phase numbers continue the ML2 release sequence. Everything below is propo
 | 33 | Adaptive CPU/GPU scheduling | P1 |
 | 34 | Hexagon NPU feasibility and qualification | P2 |
 | 35 | Experimental low-bit kernels | P2 |
-| 36 | Sustained performance and summary quality qualification | P0 release gate |
+| 36 | Sustained performance qualification | P0 release gate |
 
 ### What to learn from other engines
 
@@ -56,7 +56,7 @@ These phase numbers continue the ML2 release sequence. Everything below is propo
 | [FlashAttention](https://arxiv.org/abs/2205.14135) and [KIVI](https://arxiv.org/abs/2402.02750) | Tiled attention and different key/value quantization designs | Measure long-context traffic and accuracy independently before combining them. |
 | [MLC LLM](https://github.com/mlc-ai/mlc-llm) | Mobile GPU execution | Benchmark consecutive projections including transfers and synchronization. |
 | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) and [ExecuTorch](https://docs.pytorch.org/executorch/stable/using-executorch-android.html) | Device-specific deployment and backend contracts | Check model conversion, supported operators and KV ownership before planning NPU routing. |
-| [MIT AWQ](https://arxiv.org/abs/2306.00978) and [T-MAC](https://arxiv.org/abs/2407.00088) | Calibration-aware weights and low-bit table lookups | Evaluate separately against the same original weights and held-out summaries. |
+| [MIT AWQ](https://arxiv.org/abs/2306.00978) and [T-MAC](https://arxiv.org/abs/2407.00088) | Calibration-aware weights and low-bit table lookups | Evaluate separately against the same original weights and held-out token sequences. |
 
 ### Execution architecture
 
@@ -108,7 +108,7 @@ A different continuation does not establish lower quality. BF16 comparison measu
 
 ### Fixed-length throughput and quality probe
 
-Separate llama-bench b12377 runs used CPU only, two threads, 128 synthetic prompt tokens and 64 synthetic decode steps, three repetitions each. Values are mean tokens/s. These runs were sequential by format and may include clock drift. llama-perplexity evaluated four chunks of 256 positions from concatenated ML2 LLD, HLD and README documents. Lower perplexity means better next-token likelihood on this sample. The reported errors are wide, the sample is technical prose, and these measurements cannot decide summarization quality.
+Separate llama-bench b12377 runs used CPU only, two threads, 128 synthetic prompt tokens and 64 synthetic decode steps, three repetitions each. Values are mean tokens/s. These runs were sequential by format and may include clock drift. llama-perplexity evaluated four chunks of 256 positions from concatenated ML2 LLD, HLD and README documents. Lower perplexity means better next-token likelihood on this sample. The reported errors are wide and the sample is technical prose.
 
 | Format | Prefill tokens/s | Decode tokens/s | Perplexity and reported uncertainty |
 |---|---:|---:|---:|
@@ -152,7 +152,7 @@ Source paths are relative to ML2-Engine. Code was inspected in a live working tr
 - Separate ModelStore, immutable VerifiedWeights, reusable Session and request-specific SequenceState. Route repeated requests through a warm session. Keep cancellation and trim paths working. Never retain a previous user's prompt implicitly.
 - Time the copy, digest pair, GGUF index, vocabulary maps and regex independently. For fully resident weights, test direct reads into the final allocation. Maintain verification at import. For persistent reuse, bind page digests to a trusted model identity and authenticated manifest. Recheck pages before use when files can change. On systems exposing [fs-verity](https://docs.kernel.org/filesystems/fsverity.html), validate the expected root. Otherwise retain full verification as a fallback. Never trust path, size or timestamp alone.
 - Compare verified resident storage against read-only mapping with bounded read-ahead. A full prefault can relocate latency into open. Measure open plus first generated text. Avoid unsafe mapping of writable or truncatable files. Measure memory pressure and refaults.
-- Cache system telemetry for a bounded interval while forcing fresh checks before large allocations, on pressure and when stale. Separate unknown, low and healthy states. Keep conservative admission and thermal stops. Use the Android app's [MemoryInfo](https://developer.android.com/reference/android/app/ActivityManager.MemoryInfo) when integrated.
+- Cache system telemetry for a bounded interval while forcing fresh checks before large allocations, on pressure and when stale. Separate unknown, low and healthy states. Keep conservative admission and thermal stops. Monitor memory pressure through runtime telemetry.
 - Store a bounded cache of tokenized fixed prompts. Cache exact reusable KV prefixes only after measuring reuse. Include tokenizer, model digest, arithmetic mode, prompt IDs, positions and template version in keys. For LFM, snapshot convolution state as well as KV. Enforce session isolation, expiry and memory pressure eviction.
 
 ### 2. Make Arm CPU computation match the workload
@@ -186,9 +186,9 @@ FP16 KV bytes equal 2 for K and V times 2 bytes per element times positions time
 ## Acceptance criteria and order of work
 
 1. Correctness gates include CPU reference comparisons, actual token IDs, top logits and margins, finite scores, cancellation, bounded memory and repeatability. Use strict equivalence for rearrangements intended to preserve arithmetic. Keep lower-precision alternatives explicitly separate.
-2. Quality gates use a fixed English set of short and long plain-text and Markdown documents with known dates, amounts, names and supporting spans. Score required fact recall, unsupported claims, numbers, citations and early stops. Test facts near the beginning, middle and end. Keep held-out documents separate from tuning.
+2. Test short and long token sequences with fixed reference outputs. Keep the test inputs separate from tuning.
 3. Ship each optimization only with repeatable paired gains above run variability on its intended device and workload, with no unacceptable energy, latency or quality regression. Keep the fallback. No fixed 2x, 3x or speculative decoding gain is assumed.
-4. Final phone gate uses matched 30-minute runs with 7,168 input and up to 1,024 output positions, repeated requests, at least 4 decode tokens/s sustained and no thermal stop. Report prefill, true user-visible TTFT, total document time, last five minutes versus first five, peak PSS and early stops. At 4 tokens/s 1,024 outputs take about 256 seconds before accounting for prefill. A fast short decode alone cannot pass.
+4. Final phone gate uses matched 30-minute runs with 7,168 input and up to 1,024 output positions, repeated requests, at least 4 decode tokens/s sustained and no thermal stop. Report prefill, true user-visible TTFT, total request time, last five minutes versus first five, peak PSS and early stops. At 4 tokens/s 1,024 outputs take about 256 seconds before accounting for prefill. A fast short decode alone cannot pass.
 
 The first implementation milestone is reproducible ARM profiling plus safe warm-session reuse, followed by split-decode and shared packing trials. Leave GPU and NPU promotion contingent on measured results.
 

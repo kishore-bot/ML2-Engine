@@ -2,6 +2,14 @@
 use super::{MAX_BATCH, Result, unpack};
 use ml_tensor::quant::encode_half;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+#[derive(Default)]
+struct Scan {
+    visits: AtomicU64,
+    cold: AtomicU64,
+    unpack_ns: AtomicU64,
+}
 
 pub(super) const PAGE: usize = 16;
 // Four quantization levels are especially sensitive to local outliers.
@@ -176,6 +184,7 @@ impl Packed {
 }
 
 pub(super) struct PagedKv {
+    scan: Option<Scan>,
     pages: Vec<Vec<u16>>,
     packed: Vec<Packed>,
     bits: u8,
@@ -239,6 +248,7 @@ impl PagedKv {
         Self::estimate(width, limit, bits, batch)?;
         let cold = packed_pages(limit, bits);
         Ok(Self {
+            scan: None,
             pages: reserved(limit.div_ceil(PAGE))?,
             packed: reserved(cold)?,
             bits,
@@ -251,6 +261,57 @@ impl PagedKv {
     }
     pub fn len(&self) -> usize {
         self.len
+    }
+    pub fn profile(&mut self, enabled: bool) {
+        self.scan = enabled.then(Scan::default);
+    }
+    pub fn profiling(&self) -> bool {
+        self.scan.is_some()
+    }
+    pub fn visit(&self, groups: usize, end: usize, cold: usize, unpack_ns: u64) {
+        if let Some(s) = &self.scan {
+            s.visits
+                .fetch_add((groups * end.div_ceil(PAGE)) as u64, Relaxed);
+            if cold > 0 {
+                s.cold.fetch_add((groups * cold) as u64, Relaxed);
+            }
+            if unpack_ns > 0 {
+                s.unpack_ns.fetch_add(unpack_ns, Relaxed);
+            }
+        }
+    }
+    pub fn finish_profile(&mut self, p: &mut super::Phases) {
+        if let Some(s) = self.scan.take() {
+            p.kv_page_visits += s.visits.into_inner();
+            p.packed_page_visits += s.cold.into_inner();
+            p.tiled_unpack += std::time::Duration::from_nanos(s.unpack_ns.into_inner());
+        }
+    }
+    pub fn allocated(&self) -> usize {
+        self.pages.capacity() * size_of::<Vec<u16>>()
+            + self.packed.capacity() * size_of::<Packed>()
+            + self
+                .pages
+                .iter()
+                .map(|p| p.capacity() * size_of::<u16>())
+                .sum::<usize>()
+            + self
+                .packed
+                .iter()
+                .map(|p| p.bytes.capacity() + p.axes.capacity() * size_of::<Axis>())
+                .sum::<usize>()
+    }
+    /// Compressed pages may already have recycled the required FP16 history.
+    pub fn rewind(&mut self, len: usize) -> Result<()> {
+        if self.compressed() || len > self.len {
+            return Err("cannot rewind compressed or incomplete KV state".into());
+        }
+        self.pages.truncate(len.div_ceil(PAGE));
+        if let Some(tail) = self.pages.last_mut() {
+            tail.truncate(((len - 1) % PAGE + 1) * 2 * self.width);
+        }
+        self.len = len;
+        Ok(())
     }
     pub fn compressed(&self) -> bool {
         self.bits != 16
@@ -350,6 +411,39 @@ impl PagedKv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewind_removes_partial_suffix_and_never_reuses_compressed_pages() {
+        for cut in [0, 15, 16, 17] {
+            let mut kv = PagedKv::with_bits(1, 33, 16, 8).unwrap();
+            for i in 0..33 {
+                kv.push(&[i as f32], &[0.]).unwrap();
+            }
+            kv.rewind(cut).unwrap();
+            assert!(kv.rewind(cut + 1).is_err());
+            kv.push(&[-1.], &[2.]).unwrap();
+            assert_eq!(kv.iter().count(), cut + 1);
+            let (k, v) = kv.iter().last().unwrap();
+            assert_eq!((unpack(k[0]), unpack(v[0])), (-1., 2.));
+            assert!(kv.allocated() <= PagedKv::estimate(1, 33, 16, 8).unwrap());
+        }
+        let mut packed = PagedKv::with_bits(32, 64, 4, 8).unwrap();
+        assert!(packed.rewind(0).is_err());
+    }
+
+    #[test]
+    fn optional_page_counters_are_scoped_to_one_scan() {
+        let mut kv = PagedKv::with_bits(32, 64, 4, 8).unwrap();
+        let mut phases = super::super::Phases::default();
+        kv.visit(3, 17, 0, 0);
+        kv.profile(true);
+        kv.visit(3, 48, 1, 37);
+        kv.visit(1, 49, 1, 21);
+        kv.finish_profile(&mut phases);
+        kv.finish_profile(&mut phases);
+        assert_eq!((phases.kv_page_visits, phases.packed_page_visits), (13, 4));
+        assert_eq!(phases.tiled_unpack.as_nanos(), 58);
+    }
 
     #[test]
     fn page_accounting_rounds_up_and_checks_overflow() {

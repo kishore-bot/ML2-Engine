@@ -1,6 +1,8 @@
 # ML2 Engine
 
-[Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the proposed Rust, C and C++ architecture.
+ML2 loads verified GGUF models and runs completion and chat on ARM64 CPUs. Use the [C API](include/ml2.h) or [Kotlin/JNI binding](docs/ANDROID_CONNECTOR.md) to configure context size, thread count, batch size and the output token limit.
+
+[Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the Rust runtime, C ABI and C++ connector.
 
 [Phases 58–69](PHASES.md) track implementation through final testing. Phase 66 proposes a custom Adreno compiler and compute runtime independent of OpenCL and Vulkan. The existing `--adreno` build below uses the earlier OpenCL experiment.
 
@@ -10,7 +12,11 @@
 
 [Phase 61 ARM kernels and scheduling](docs/PHASE_61.md) covers per-phase worker counts, placement, scheduling, instruction ceilings, emulated checks and the Android measurement harness.
 
-[Phase 62 document quality](docs/PHASE_62.md) compares three checkpoints on 51 English documents. It includes the source evidence, raw and delivered summaries, provisional factuality reviews and offline replay commands.
+[Phase 63 sustained execution](docs/PHASE_63.md) adds a thermal watchdog and separate natural generation and forced capacity checks. Physical SM7635 qualification remains open.
+
+[Phase 64 runtime and ABI](docs/PHASE_64.md) exposes model loading, settings, completion and chat through the C interface and a thin [Kotlin/JNI connector](docs/ANDROID_CONNECTOR.md).
+
+[Phase 65 long context](docs/PHASE_65.md) records host memory and attention work through 7,168 positions. It compares FP16, tiled attention, compressed KV and exact prefix replay.
 
 [Phases 53-57](docs/PHASES_53_57.md) cover ARM math profiling, paired attention and Q5_0 kernels, final-layer pruning and cache layout. Android builds and QEMU parity checks passed. See the [20-minute physical comparison with llama.cpp](docs/measurements/arm57/REPORT.md) including Qwen3-1.7B and the [next engineering priorities](docs/PLAN_AFTER_57.md).
 
@@ -20,7 +26,7 @@ ML2 runs verified GGUF checkpoints with native Rust CPU kernels. The CPU build n
 
 See [Snapdragon native execution](native/README.md) for ARM64 dispatch, optional Qualcomm Adreno OpenCL projections and the separate Hexagon QNN HTP runner. See [runtime selection and numerical limits](docs/NATIVE_EXECUTION.md) for automatic routing, compressed KV and the optional lookup kernel. See [Nothing Phone (3a) Pro results](docs/SNAPDRAGON_NATIVE.md) for the measured CPU, Adreno and Hexagon paths and outstanding qualification work.
 
-See [phases 33-42](docs/PHASES_33_42.md) for current Snapdragon defaults, summaries, reusable sessions and remaining qualification work.
+See [phases 33-42](docs/PHASES_33_42.md) for current Snapdragon defaults, reusable sessions and remaining qualification work.
 
 See [phases 43-52](docs/PHASES_43_52.md) for token replay, the two-model x86 compatibility check, ARM kernel flags, bounded residency and physical qualification criteria.
 
@@ -44,10 +50,10 @@ export ML2_LFM=/path/to/LFM2.5-1.2B-Instruct-Q4_K_M.gguf
 cargo build --release --locked
 target/release/ml2 "$ML2_SMOL" complete "The board voted to" 8 2 256
 target/release/ml2 "$ML2_LFM" chat "What is the capital of France?" 12 4 512
-target/release/ml2 "$ML2_LFM" summarize @stdin 96 4 8192 < document.txt
+target/release/ml2 "$ML2_LFM" complete @stdin 96 4 8192 < prompt.txt
 ~~~
 
-The optional numbers set maximum generated tokens, worker count and total context. Defaults are 32 tokens (96 for summarize), hardware-selected threads and 2,048 positions. Each call starts a fresh sequence. The CLI streams normal completions to stdout and sends metrics to stderr. Summaries are checked before delivery and identify generated, edited or extracted output on stderr. To reuse loaded weights, hold a Rust Session across requests. See [integration tests](crates/ml2-runtime/tests/session.rs).
+The optional numbers set maximum generated tokens, worker count and total context. Defaults are 32 tokens, hardware-selected threads and 2,048 positions. Each call starts a fresh sequence. The CLI streams normal completions to stdout and sends metrics to stderr. To reuse loaded weights, hold a Rust Session across requests. See [integration tests](crates/ml2-runtime/tests/session.rs).
 
 ## Verify
 
@@ -58,7 +64,7 @@ cargo test --release --locked --workspace
 cargo test --release --locked -p ml2-runtime --test session -- --ignored --test-threads=1
 ~~~
 
-For Android, install the aarch64-linux-android Rust target, set ANDROID_NDK to the Linux NDK r30 folder and run `bash scripts/android-arm64.sh`. The resulting Android API 30+ command line executable is under target/aarch64-linux-android/release. This build does not include an APK or JNI binding.
+For Android, install the aarch64-linux-android Rust target, set ANDROID_NDK to the Linux NDK r30 folder and run `bash scripts/android-arm64.sh`. The resulting Android API 30+ command line executable is under target/aarch64-linux-android/release. For the standalone connector, set `KOTLIN_HOME` and run `bash native/android/build.sh`. The build writes `ml2.jar` and `libml2_jni.so` to `target/connector/`.
 
 [High-level design](docs/HLD.md) | [Implementation](docs/LLD.md) | [Evidence](docs/VERIFICATION.md) | [Roadmap](docs/ROADMAP.md)
 

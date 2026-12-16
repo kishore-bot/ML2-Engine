@@ -12,6 +12,8 @@ use std::{
 
 /// Hard bound for the dynamic request API. Normal app opens still cap at 32.
 pub const MAX_BATCH: usize = 128;
+mod prefix;
+pub use prefix::{ExactPrefix, PrefixIdentity, StateMemory};
 
 /// The shared runtime can keep reading this vocabulary while a request runs.
 pub struct RequestVocabulary {
@@ -88,6 +90,7 @@ pub struct RequestContext<'a> {
     workspace: super::BatchWorkspace,
     context: usize,
     batch: usize,
+    reserve_bytes: u64,
     position: usize,
     ids: Vec<usize>,
     hidden: Option<Vec<f32>>,
@@ -336,6 +339,7 @@ impl Model {
             context,
             batch,
             position: 0,
+            reserve_bytes,
             ids: Vec::with_capacity(batch),
             hidden: None,
             scores: Vec::new(),

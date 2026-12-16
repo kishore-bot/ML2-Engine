@@ -4,7 +4,7 @@ Optimization study, 16 December 2026. This updates the [ARM study](ARM_MOBILE_ST
 
 ## Decision
 
-Keep the native CPU route for delivery. Use LFM2.5 1.2B Q4_K_M for English summary evaluation and SmolLM2 135M Q4_K_M for fast regression checks. Resolve the ARM reference disagreement on LFM before using its comparative speeds. The highest-priority performance experiments are ARM dispatch in ordinary sessions, avoiding repeated startup and exact attention with shared KV reads. Preserve the Adreno and Hexagon experiments behind explicit selection.
+Keep the native CPU route for delivery. Use LFM2.5 1.2B Q4_K_M for long-context profiling and SmolLM2 135M Q4_K_M for fast regression checks. Resolve the ARM reference disagreement on LFM before using its comparative speeds. The highest-priority performance experiments are ARM dispatch in ordinary sessions, avoiding repeated startup and exact attention with shared KV reads. Preserve the Adreno and Hexagon experiments behind explicit selection.
 
 ## What the measurements support
 
@@ -16,7 +16,7 @@ Keep the native CPU route for delivery. Use LFM2.5 1.2B Q4_K_M for English summa
 | Is short decode competitive? | [Three matched SmolLM2 rotations](measurements/native/compare-neon-smol.json) gave 54.04 vs 84.14 tokens/s for ML2 vs the llama.cpp runner. | Reaching that control requires about 56% higher ML2 throughput. A 9.73 ms request TTFT lead excludes loading. ML2's median open took 17.77 ms longer. |
 | Is startup worth addressing? | [One short LFM CPU request](measurements/native/neon-lfm.json) took 1,413 ms to open and 160 ms to first token after open. [Auto selection](measurements/native/auto-device.json) took 22.81 s wall time including initialization and ADB on SmolLM2. | Report cold launch, warm process, reused session and first visible text separately. Reuse a verified Session. Profile storage, digest, tokenizer and allocation costs before changing file handling. |
 
-A synthetic 7,168-token prefix followed by 1,024 forced tokens verifies capacity for one request. Natural stopping produced seven tokens in the earlier run. Neither trial establishes sustained 30-minute performance or document quality. LFM preserved three facts on [one short memo](measurements/native/summary-smoke.json). Its hybrid layer mix deserves a separate long profile.
+A synthetic 7,168-token prefix followed by 1,024 forced tokens verifies capacity for one request. Natural stopping produced seven tokens in the earlier run. Neither trial establishes sustained 30-minute performance on the target phone. LFM’s hybrid layer mix deserves a separate long profile.
 
 ## Android and firmware observations
 
@@ -65,4 +65,4 @@ The workspace already uses one release codegen unit and offers thin and fat LTO.
 
 ## Acceptance
 
-Record model and build hashes, effective settings, load time, end-to-end first visible token, prefill tokens/s, median and p95 token gaps, peak RSS, battery and Android thermal status. Report energy only with a validated sensor or external measurement. Rotate controls, match starting conditions and disclose every aborted run. Recheck app performance after OS or driver updates. For 8K, separate fixed-length stress, natural summaries with fact and number checks, and the [30-minute cumulative decode protocol](QDC.md). A short run or forced output alone cannot close the sustained milestone.
+Record model and build hashes, effective settings, load time, end-to-end first visible token, prefill tokens/s, median and p95 token gaps, peak RSS, battery and Android thermal status. Report energy only with a validated sensor or external measurement. Rotate controls, match starting conditions and disclose every aborted run. Recheck engine performance after OS or driver updates. For 8K, separate fixed-length stress, natural generation, and the [30-minute cumulative decode protocol](QDC.md). A short run or forced output alone cannot close the sustained milestone.

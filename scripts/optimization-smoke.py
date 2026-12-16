@@ -1,4 +1,4 @@
-"""Exercise real short-document and KV regressions in separate processes."""
+"""Exercise real completion, chat formatting and KV regressions in separate processes."""
 import argparse
 import hashlib
 import json
@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
+# Preserve the exact free-running completion prefixes consumed by memo-parity.py.
 MEMO = ("The new library was originally scheduled to open on 3 May. "
         "Delivery delays for the shelves forced a change. "
         "The committee approved 17 May as the new opening date. "
@@ -28,21 +29,24 @@ def main():
         r = subprocess.run([args.binary, model, kind, "@stdin",str(tokens),"4","768"],
                            input=prompt.encode(), capture_output=True, env=env, timeout=180, check=True)
         log = r.stderr.decode()
+        prompt_ids = json.loads(re.search(r'^prompt_ids=(.+)$', log, re.M)[1])
         row = dict(model=Path(model).name, mode=kind, settings=kwargs,
                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                    output=r.stdout.decode().strip(),
                    prompt_tokens=int(re.search(r'prompt_tokens: (\d+)',log)[1]),
                    generated_ids=re.findall(r'^token_id=(\d+)',log,re.M),
                    scores=re.findall(r'logits_hash: (\d+)', log))
+        if (len(prompt_ids) != row["prompt_tokens"] or not prompt_ids
+                or not row["generated_ids"] or len(row["scores"]) != 2):
+            raise ValueError(row)
         rows.append(row)
-        return row,log
+        return row, prompt_ids
     for model in (args.smol,args.lfm):
-        for memo, facts in [(MEMO,("17","may","24","laptop","deliver")),(MEMO_TWO,("19","july","36","desk","storm"))]:
-            row,log = run(model,"summarize",memo,96)
-            row["source"] = re.search(r'summary_mode=(\w+)',log)[1]
-            row["facts_present"] = all(word in row["output"].lower() for word in facts)
-            if not row["facts_present"]:
-                raise ValueError(row)
+        prompt = "List three ways to get to the park."
+        _, plain_ids = run(model, "complete", prompt, 8)
+        _, chat_ids = run(model, "chat", prompt, 8)
+        if plain_ids == chat_ids:
+            raise ValueError("chat template did not change prompt IDs")
         for repeat in (22,34):
             prompt="The board voted to approve the new policy. "*repeat+"The board voted to"
             base,_ = run(model, "complete",prompt,8,ML2_ATTN_REUSE="0")
@@ -50,7 +54,7 @@ def main():
                 trial,_ = run(model, "complete",prompt,8,**settings)
                 trial['exact'] = all(trial[k]==base[k] for k in ('generated_ids','output','scores'))
                 trial['same_tokens'] = trial['generated_ids']==base['generated_ids']
-                if len(trial["scores"])!=2 or (repeat == 22 or 'ML2_ATTN_REUSE' in settings) and not trial['exact']:
+                if (repeat == 22 or 'ML2_ATTN_REUSE' in settings) and not trial['exact']:
                     raise ValueError(trial)
     print(json.dumps(rows,indent=2))
 

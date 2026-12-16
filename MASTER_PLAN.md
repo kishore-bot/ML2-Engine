@@ -8,7 +8,7 @@
 
 [Phase 61](docs/PHASE_61.md) now reuses workers across width changes within the pool capacity. The pool rebuild finding below describes the original code. Host and emulated ARM parity checks passed on short inputs. Physical placement and sustained timing are pending.
 
-[Phase 62](docs/PHASE_62.md) compares raw and delivered summaries on 51 frozen English documents. The checker can discard required facts and the extractor can combine conflicting instructions. Keep model selection open pending independent review and Android measurements.
+[Phase 63](docs/PHASE_63.md) implements guarded endurance trials. [Phase 64](docs/PHASE_64.md) exposes the CPU engine through a C ABI and Kotlin/JNI binding. [Phase 65](docs/PHASE_65.md) found exact host scores for FP16 prefix replay on all three models at 512 positions. Tiling and compression changed scores on the two checkpoints tested. Keep these experiments opt-in. Physical endurance, connector behavior and long-context performance still need phone runs.
 
 **Start with verified loading.** Let an admitted Qwen checkpoint stay in its final buffer during verification. Keep the loaded session alive. In a host comparison using the existing decoder, this removed **1,107,409,472 request bytes** and preserved all 12 generated IDs and both score hashes. The phone latency gain remains unmeasured.
 
@@ -16,16 +16,16 @@ The next performance target is **Qwen prompt processing**. At 189 input tokens t
 
 ## Scope and priorities
 
-Ship only `arm64-v8a` on Android, initially API 30+ on Qualcomm. Keep host and emulated builds for tests. Use llama.cpp as an external control. The product goal from the existing plans is 7,168 input positions including formatting, 1,024 naturally generated tokens in an 8,192-position context and at least 4 post-first tokens/s under the thermal limits. Startup and first visible output need their own release budgets.
+Build the inference engine and thin model bindings for `arm64-v8a` on Android, initially API 30+ on Qualcomm. Keep host and emulated builds for tests. Use llama.cpp as an external control. The product goal from the existing plans is 7,168 input positions including formatting, 1,024 naturally generated tokens in an 8,192-position context and at least 4 post-first tokens/s under the thermal limits. Startup and first visible output need their own release budgets.
 
 | Order | Work | Decision to make | Repository phases / attached PLAN phases |
 |---|---|---|---|
-| [A](#a-verified-loading-measurement-and-correctness) | Instrument, replay and fix verified loading | Can a new session avoid a second file read without increasing memory failures? | 58–60 / 58, 59, 62 |
+| [A](#a-verified-loading-measurement-and-correctness) | Instrument, replay and fix verified loading | Can a new session avoid a second file read without increasing memory failures? | 58–60 / 58, 59 |
 | [B](#b-faster-execution-on-qualcomm-cpus) | Profile projections and workers separately | Which kernels, prefill widths and decode widths earn a default on each model? | 61 / 60–61 |
-| [C](#c-modular-engine-and-android-application) | Integrate the Android session, validate quality and long context | Can a user finish real work within the memory and thermal limits? | 62–65 / 59, 62–63 and app testing |
+| [C](#c-modular-engine-and-bindings) | Integrate the session API, settings and long-context profiling | Does inference fit the memory and thermal limits? | 63–65 / 59, 63 |
 | [D](#d-hardware-acceleration-and-routing) | Qualify Adreno, Hexagon and adaptive selection | Does a correct accelerated route beat tuned CPU including setup and transfers? | 66–68 / 64–65 |
 
-The letters reconcile [the existing roadmap](docs/PLAN_AFTER_57.md) with the supplied `Downloads/PLAN.md`. Keep [the original phone report](docs/measurements/arm57/REPORT.md), scripts and raw runs as the historical baseline. Evaluate all three models. The external ARM study favored LFM for documents and the later roadmap proposed Qwen. Select using held-out results. Follow [PHASES.md](PHASES.md) for the current execution order and final testing in phase 69.
+The letters reconcile [the existing roadmap](docs/PLAN_AFTER_57.md) with the supplied `Downloads/PLAN.md`. Keep [the original phone report](docs/measurements/arm57/REPORT.md), scripts and raw runs as the historical baseline. Evaluate all three models. Compare model load time, numerical parity, throughput and memory with matched prompts. Follow [PHASES.md](PHASES.md) for the current execution order and final testing in phase 69.
 
 ## Evidence and failure analysis
 
@@ -53,7 +53,7 @@ Paths below are relative to `Documents/Projects/Ml Engine` at `d078868`. The old
 
 | Finding in the old source | Consequence for ML2 |
 |---|---|
-| The CLI used `ScheduledEngine` in `src/main.rs:425`. Android opened other engine paths in `src/ffi/mod.rs:145–201`. The scheduled worker buffered results with an uncancelled flag in `src/runtime/scheduler/worker.rs:80–139`. Kotlin queued work on a single-thread executor in `android/kotlin/MlEngine.kt:210–258`. | Route CLI and app through the same session policy. Retain single-owner native state. Bound queues, propagate cancellation and time the first delivered bytes. |
+| The CLI used `ScheduledEngine` in `src/main.rs:425`. Android opened other engine paths in `src/ffi/mod.rs:145–201`. The scheduled worker buffered results with an uncancelled flag in `src/runtime/scheduler/worker.rs:80–139`. Kotlin queued work on a single-thread executor in `android/kotlin/MlEngine.kt:210–258`. | Route CLI and native bindings through the same session policy. Retain single-owner native state. Bound queues, propagate cancellation and time the first delivered bytes. |
 | The runtime checked a descriptor and llama.cpp later opened a path. Weight copies and workspace were checked in stages in `src/runtime/engine.rs:100–195` and `src/backends/llama_cpp.rs:239`. | Bind verification and reads to the same open file. Account for transient peak memory before allocation. Preserve per-attention-layer KV sizing for hybrid models from `src/backends/kv_size.rs:1–47`. |
 | Fily changed the pool and invalidated prefix state on configuration changes in `crates/ml-fily/src/profiles/mod.rs:388–396`. The llama.cpp backend tied prompt and generation thread counts together in `src/backends/llama_cpp.rs:417–446`. | Measure prefill and decode independently. Retain workers across width changes when the measurements justify it. Preserve valid state across scheduling-only changes. |
 | Calibration opened multiple placements and left no active worker. Switching could reopen the model. Execution failures could escape without recovery in `src/runtime/scheduler/mod.rs:244–324,393–465`. | Calibrate off the first interactive request, count setup costs and keep the winning session. An error after partial delivery must never duplicate the response. |
@@ -85,7 +85,7 @@ In `phone-20261215` at `ce2c51d`, all six `sum-*.err` files end at memory admiss
 
 * Extend [the phone harness](scripts/arm57-phone.py#L64) with versioned JSON metrics. Its regex extracts `final_threads` from the last governor budget. Worker spawn can fail silently. Record requested, allowed, created, active and pinned counts, actual batch history and policy transitions. Reuse [phase counters](crates/ml2-decoder/src/profiles/phases.rs#L23) and the stricter [Android parser](scripts/android-bench.py#L89). A final count of four cannot certify four participating threads throughout.
 * [The qualification script](scripts/qualify-arm.py#L23) recognizes only Smol and LFM, enforces zero request reads and ties three ARM controls together. Derive Qwen's prefix behavior from verified IDs, add its exact digest and separate resident, reload and streaming test modes. Keep the zero-read rule for resident qualification. Add negative tests for the wrong hash, wrong token count, silent fallback and missing telemetry.
-* Measure first import, fresh process with uncontrolled page cache, new session in a live process, reused session, and first request after trim. Use the same lifetimes for the reference. Log file open, read, whole-file and page hashing, parse, pool setup, retention, tokenization, queue, prefill, first prediction, first visible bytes, checked-summary delivery and decode separately. Preserve wall time where stages overlap.
+* Measure first import, fresh process with uncontrolled page cache, new session in a live process, reused session, and first request after trim. Use the same lifetimes for the reference. Log file open, read, whole-file and page hashing, parse, pool setup, retention, tokenization, queue, prefill, first prediction, first visible bytes and decode separately. Preserve wall time where stages overlap.
 * Report logical weight bytes, application reads, faults, storage counters where available, peak RSS/PSS, CPU frequency and placement, thermal status, battery and energy where measurable. Mark unavailable counters explicitly. Keep profiling-off timing controls. Record model, binary, NDK, flags, device build and driver identities with each run.
 
 ### A2. Remove the second read
@@ -106,7 +106,7 @@ For reproduction use `Model::open_for_session` with stream false/true for the co
 **Implementation**
 
 1. Create a bounded checkpoint descriptor keyed by digest with exact size and conservative peak requirements. Use size only to select a provisional allocation ceiling before verification. Reject unknown identities, truncation and inconsistent metadata. Keep one descriptor and the existing page digests.
-2. Admit only when incremental allocations fit the lower of usable system headroom and the app budget. Include weights, verification scratch and page table, tokenizer and plan, live KV and convolution state, tiles, head and other workspace, workers, panels, GPU buffers and reserve. Count existing allocations once. Preserve the current 768 MiB weight headroom floor and configurable reserve. Recheck actual shapes at request admission.
+2. Admit only when incremental allocations fit the lower of usable system headroom and the caller’s memory budget. Include weights, verification scratch and page table, tokenizer and plan, live KV and convolution state, tiles, head and other workspace, workers, panels, GPU buffers and reserve. Count existing allocations once. Preserve the current 768 MiB weight headroom floor and configurable reserve. Recheck actual shapes at request admission.
 3. Reuse the direct verified buffer. Keep bounded fallback on reservation failure or missing memory data. Under pressure reclaim optional copies, shrink batch, stream or reject safely. Add cooperative cancellation during open and reload. Current request checks cannot interrupt a blocking whole-file read. Test cancellation, changed pages, trim, reopen and failure recovery.
 4. Fix the optional candidate loop in [planning.rs](crates/ml2-runtime/src/planning.rs#L109). A nonresident primary can be fully verified, dropped and opened again when alternatives fail. Avoid speculative full scans using preflight estimates, retain one safely reusable primary or defer it, and preserve caller-approved model identity.
 
@@ -150,13 +150,13 @@ The [pool](crates/ml2-decoder/src/profiles/pool.rs#L346) creates up to N−1 wor
 | Scheduling | Compare current claims with fixed partitions for uniform rows, claims of 1/2/4 for uneven tasks, and serial thresholds for tiny jobs. Start with zero spin. Test bounded spin and Android hints individually. | Promote only repeatable end-to-end improvements under sustained heat and power constraints. |
 | Adaptive width | If rebuild cost matters, prototype a fixed maximum pool with a generation number and active subset per job. Park surplus workers. Refresh hint TIDs and affinity at safe boundaries. | Require no stale job access, missed wakeups or writes after return. Test partial spawn, errors, worker panic, rapid width changes, cancellation and shutdown against the existing [retirement protocol](crates/ml2-decoder/src/profiles/pool.rs#L195). |
 
-Keep one owner per live session. Use Tokio for admission and output. Keep compute in the dedicated pool. Avoid nested OpenMP, library or app pools. The [current tuner](crates/ml2-runtime/src/tuning.rs#L20) varies split and multi-token settings. Thread width, placement and device routing still need independent qualification.
+Keep one owner per live session. Use Tokio for admission and output. Keep compute in the dedicated pool. Avoid nested OpenMP, library or caller pools. The [current tuner](crates/ml2-runtime/src/tuning.rs#L20) varies split and multi-token settings. Thread width, placement and device routing still need independent qualification.
 
-## C. Modular engine and Android application
+## C. Modular engine and bindings
 
 ### C1. Language choices verified against the installed NDK
 
-Use Rust for model ownership, verification, tokenizer, execution plan, CPU reference, KV, worker lifetime, policy and metrics. A C ABI gives the app a stable interface. C++ supports vendor APIs and any individually proven faster kernel. A language rewrite has no measured justification.
+Use Rust for model ownership, verification, tokenizer, execution plan, CPU reference, KV, worker lifetime, policy and metrics. A C ABI gives callers a stable interface. C++ supports vendor APIs and any individually proven faster kernel. A language rewrite has no measured justification.
 
 I compiled and linked minimal **AArch64 Android API 30** programs with NDK r30 `30.0.16248370`, Clang 21.0.0. C++ probes included `std::span`. These are compiler and linker checks only.
 
@@ -169,31 +169,29 @@ I compiled and linked minimal **AArch64 Android API 30** programs with NDK r30 `
 
 For the requested 2026 C toolchain, [WG14 identifies C23 as the published standard](https://www.open-std.org/jtc1/sc22/wg14/) and [Clang describes C2y support as partial](https://clang.llvm.org/c_status.html). Check [C++26 language features](https://clang.llvm.org/cxx_status.html) separately from [Android libc++ availability and packaging](https://developer.android.com/ndk/guides/cpp-support). Pin compiler versions, use one consistent C++ runtime, and run compile, link and on-device tests before enabling any new dependency.
 
-### C2. Proposed module boundaries
+### C2. Runtime and binding boundaries
 
 | Component | Responsibility and contract |
 |---|---|
-| Android View and ViewModel | Follow [Android's architecture guidance](https://developer.android.com/topic/architecture/recommendations). The View observes immutable UI state. `InferenceViewModel` accepts load, generate, cancel and retry actions. Track request IDs, loading progress, text, finish reason and errors. Reattach after rotation and discard stale events. |
-| Repository and JNI | A proposed Kotlin `InferenceRepository` owns the long-lived engine handle, forwards lifecycle and memory trim events, and collects bounded events off the UI thread. Decode UTF-8 across token boundaries. A thin JNI adapter calls the public ABI. No Android dependencies inside kernels. |
-| `crates/ml2-ffi` and `include/ml2.h` | Add a versioned C interface for open, submit, poll, cancel, trim and close. Use opaque handles, fixed-width status codes, explicit byte lengths, sized option structs and documented ownership. Contain Rust panics and C++ exceptions. Drain in-flight native work before freeing buffers. |
-| Rust runtime and decoder | Keep the existing crate split. Move shared route eligibility and summary policy out of CLI-only code before app rollout. One session owns verified weights. Each request owns sequence state. Reuse cleared scratch under a bounded memory budget. |
+| [Kotlin and JNI](docs/ANDROID_CONNECTOR.md) | Pass model path, context, threads, batch and generation limit to the engine. Poll bounded events, preserve split UTF-8 and expose cancellation, trim and close. |
+| [Rust FFI](crates/ml2-ffi) and [C header](include/ml2.h) | ABI v1 exposes open, submit, poll, cancel, trim and close. It uses opaque handles, fixed-width status codes, explicit byte lengths and sized structs. Rust catches panics. JNI disables exceptions. Close joins in-flight native work. |
+| Rust runtime and decoder | The bindings and CLI share CPU selection, admission and governor policy. One session owns verified weights. Each request owns sequence state. Keep experimental accelerator selection in the CLI until the Phase 68 routing checks pass. |
 | Optional C++26 backend modules | Use small interfaces for backend capabilities, preparation, execution and memory reporting. Give `QnnSession`, graph handles and buffers move-only RAII ownership. Compose by backend, keep dynamic dispatch at graph boundaries and use concrete kernels inside loops. Isolate the legacy Rust OpenCL experiment from the new GPU runtime. |
 | Optional C23 kernels | Use checked pointer, length, stride and alignment contracts. No model ownership or extra pool. Expose batched functions through the C ABI, benchmark against identical Rust kernels including conversion overhead, and retain the scalar reference. |
 
-The current engine exposes an Android CLI and Rust library. JNI, the UI and these new module names are proposals. Apply MVVM to app state and use object ownership for native resources. Keep the inner tensor loops free of UI state and per-element virtual calls.
+[Phase 64](docs/PHASE_64.md) implements the Rust ABI and JNI binding for the CPU session. The accelerator ownership proposals remain separate. Keep the inner tensor loops free of UI state and per-element virtual calls.
 
-### C3. Long context and application reliability
+### C3. Long context and runtime reliability
 
 * Start with FP16 KV. Measure [existing exact query reuse](crates/ml2-decoder/src/profiles/attention.rs#L537) and [tiled attention](crates/ml2-decoder/src/profiles/attention/tile.rs) at 512, 2,048 and 7,168 positions. Track page visits, unpack time, cache misses where available and allocation peaks. Test 15/16/17-position boundaries, partial tails and LFM convolution state.
-* Compare [KV4 and KV2](crates/ml2-decoder/src/profiles/kv.rs) separately against FP16 for memory, time, logit drift and document quality. Reuse exact prefixes only with the same digest, tokenizer, template, token IDs, positions, precision and compatible state. Isolate users and invalidate on trim or mismatch.
-* Test queue saturation, stalled consumers, cancel during loading, prefill, decode and native work, backgrounding, rotation, trim, process death and immediate retry. A full channel can block [the owner](crates/ml2-runtime/src/streaming.rs#L100). Drop or close abandoned responses and measure time to stop and reclaim resources.
-* Evaluate at least 50 distinct held-out English documents per candidate with dates, negation, quantities, revisions, late facts and distractors. Score unsupported claims, omissions and evidence spans manually. Report raw generation, [checked edits and extraction](apps/cli/src/summary.rs#L174) separately. Include oversized inputs, section splits and checked delivery latency.
+* Compare [KV4 and KV2](crates/ml2-decoder/src/profiles/kv.rs) separately against FP16 for memory, time, logit drift and greedy token parity. Reuse exact prefixes only with the same digest, tokenizer, template, token IDs, positions, precision and compatible state. Isolate users and invalidate on trim or mismatch.
+* Test queue saturation, stalled consumers, cancel during loading, prefill, decode and native work, trim, close and immediate retry. A full channel can block [the owner](crates/ml2-runtime/src/streaming.rs#L100). Drop or close abandoned responses and measure time to stop and reclaim resources.
 
 ## D. Hardware acceleration and routing
 
 **Adreno history.** [Physical mixed execution](docs/SNAPDRAGON_NATIVE.md) delivered 3.80 versus 53.77 CPU tokens/s on Smol and 4.32 versus 15.87 on LFM. The recorded FP32 flags `0x16` fail the [legacy OpenCL resident FFN check](native/adreno/src/opencl.rs#L201). These measurements describe the previous backend. Keep its benchmark data for comparison.
 
-**Custom GPU research.** [Phase 66](PHASES.md#phase-66--custom-adreno-compute-runtime) defines ML2’s own CUDA-like runtime, kernel compiler and device interface. Exclude OpenCL and Vulkan from the new path. First establish which operations a normal Android app can perform using the installed kernel driver and firmware. Require a verified vector-add dispatch and readback on the actual GPU before moving to quantized projections and resident transformer blocks. Measure transfer, synchronization, setup and thermal costs. If the required interface is unavailable or unqualified, keep CPU execution active and report the reason.
+**Custom GPU research.** [Phase 66](PHASES.md#phase-66--custom-adreno-compute-runtime) defines ML2’s own CUDA-like runtime, kernel compiler and device interface. Exclude OpenCL and Vulkan from the new path. First establish which operations the binding can perform with ordinary Android application permissions using the installed kernel driver and firmware. Require a verified vector-add dispatch and readback on the actual GPU before moving to quantized projections and resident transformer blocks. Measure transfer, synchronization, setup and thermal costs. If the required interface is unavailable or unqualified, keep CPU execution active and report the reason.
 
 **Hexagon.** The [standalone QNN runner](native/hexagon/README.md) produced 0.79–0.97 tokens/s on the previous Smol W8A16 graph and matched none of three complete CPU continuations. Conversion and precision differ. Establish source weights, calibration data, tensor layout, scales, mask, positions and KV handoff before speed work. [AR128](native/hexagon/prefix128.hpp#L43) rejects clipping while [AR1](native/hexagon/decode.hpp#L236) can saturate and continue. Unify qualification policy, extend [tracing to the chunked branch](native/hexagon/ml2-htp.cpp#L78) and test 127/128/129-token boundaries and partial tails. Measure data movement per synchronous graph call.
 
@@ -202,8 +200,8 @@ The current engine exposes an Android CLI and Rust library. JNI, the UI and thes
 ## Qualification and rollout
 
 1. **Screen cheaply.** Use 4–5, 32, model-specific memo, 128 and 189 input tokens before 512, 2,048 and 7,168. Run single-variable tests, then combine winners. Rotate order, use identical IDs, log early stops and retain rejections. Report paired median changes, dispersion, sample counts and p95 with adequate repeats. Nine pairs are weak tail evidence.
-2. **Confirm on the phone.** Proposed promotion rule for speed changes is a repeatable improvement on the target workload in two independent sessions, with a paired 95% confidence interval excluding zero, no unexplained score drift, and no material tail, memory, energy or thermal regression. Establish app latency and memory budgets from the first instrumented runs. Roll back inconclusive defaults behind individual switches.
-3. **Qualify endurance separately.** Compare fixed and adaptive policies at matched starting temperature, power state and workload. Require 30 cumulative decode minutes per policy, 7,168 input positions and 1,024 unforced outputs at ≥4 post-first tokens/s in every qualifying run. Report all early stops and first versus final five minutes. Keep forced capacity tests separate. Stop at battery ≥42 °C, severe Android thermal status or missing required telemetry. [The battery watchdog](scripts/qdc-bench.py#L16) and [runtime governor](crates/ml2-runtime/src/control.rs) observe different signals. Add continuous status checks to qualification and an app-level battery guard.
+2. **Confirm on the phone.** Proposed promotion rule for speed changes is a repeatable improvement on the target workload in two independent sessions, with a paired 95% confidence interval excluding zero, no unexplained score drift, and no material tail, memory, energy or thermal regression. Establish engine latency and memory budgets from the first instrumented runs. Roll back inconclusive defaults behind individual switches.
+3. **Qualify endurance separately.** Compare fixed and adaptive policies at matched starting temperature, power state and workload. Require 30 cumulative decode minutes per policy, 7,168 input positions and 1,024 unforced outputs at ≥4 post-first tokens/s in every qualifying run. Report all early stops and first versus final five minutes. Keep forced capacity tests separate. Stop at battery ≥42 °C, severe Android thermal status or missing required telemetry. Use the [on-device qualification watchdog](scripts/sustain-watch.sh) alongside the [runtime governor](crates/ml2-runtime/src/control.rs).
 4. **Release per device.** Start on SM7635. Recheck on another 7-series and an 8-series device before broad defaults. Publish supported digests, effective kernels and known limits per build. Keep CPU fallback and per-feature rollback switches.
 
 ### Review verification

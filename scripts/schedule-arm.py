@@ -184,7 +184,7 @@ def validate(a, case, config, allowed, out, log):
                            prompt_ids=prompt_ids, token_ids=tokens, excluded=reasons)
 
 
-def device(a, report):
+def device(a, report, guarded=None):
     state = subprocess.run([a.adb, "-s", a.serial, "get-state"], capture_output=True,
                            check=True, timeout=15)
     if state.stdout.strip() != b"device":
@@ -193,7 +193,8 @@ def device(a, report):
     if "abi=arm64-v8a" not in hw or "soc=SM7635" not in hw:
         raise ValueError("expected SM7635 Android ARM64")
     mask, = [line.split(":", 1)[1].strip() for line in hw if line.startswith("Cpus_allowed_list:")]
-    digest, _ = QUAL["guarded"](a, ["sha256sum", a.model, a.ml2], 300)
+    guard = guarded or QUAL["guarded"]
+    digest, _ = guard(a, ["sha256sum", a.model, a.ml2], 300)
     model, cli = [line.split()[0] for line in digest.decode().splitlines()]
     if model != META["hashes"][a.checkpoint + ".gguf"] or not re.fullmatch("[0-9a-f]{64}", cli):
         raise ValueError("wrong checkpoint or missing binary digest")

@@ -16,7 +16,8 @@ CHECKPOINTS = {
 }
 CASES = {
     "short": ("complete", "Project progress this morning included", 32, 2),
-    "document": ("chat", "Summarize this log with dates and counts.\n" + "\n".join(
+    # Keep the profile filename expected by android-pgo.sh.
+    "document": ("chat", "Continue this sequence with the next three entries.\n" + "\n".join(
         f"On June {i}, the depot packed {9+i} boxes for the afternoon train."
         for i in range(1, 17)), 48, 4),
 }

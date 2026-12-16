@@ -27,13 +27,13 @@ python3 -B scripts/android-pgo-train.py "$run" \
 bash scripts/android-pgo.sh optimize "$run"
 ~~~
 
-The four fixed public cases use SmolLM2 135M and LFM2.5 1.2B Q4_K_M. Each runs a two-thread completion and a four-thread short document chat. Both CPU options are enabled explicitly. Each process writes to a unique profile in a newly created device directory with a five-minute deadline and 42 C battery guard. Each file is size-checked and hashed before deletion. Check for leftovers in that temporary directory if ADB disconnects. A partial run never creates a completed manifest. Keep the same CPU policy when comparing the candidates.
+The four fixed public cases use SmolLM2 135M and LFM2.5 1.2B Q4_K_M. Each runs a two-thread completion and a four-thread chat request. Both CPU options are enabled explicitly. Each process writes to a unique profile in a newly created device directory with a five-minute deadline and 42 C battery guard. Each file is size-checked and hashed before deletion. Check for leftovers in that temporary directory if ADB disconnects. A partial run never creates a completed manifest. Keep the same CPU policy when comparing the candidates.
 
 Review `training.json`, `profile.txt` and `candidates.sha256`. Examine compiler warnings for missing or stale functions. A successful merge only verifies that LLVM could read the counts. Instrumented timings are unsuitable for ranking. These short training cases do not characterize sustained long-context inference.
 
-## Validate on held-out documents
+## Validate on held-out prompts
 
-Rotate the uninstrumented `ml2-thin` and `ml2-pgo` candidates on fresh prompts and documents excluded from training. Compare at least five paired repetitions in matched thermal conditions. Keep quantization, thread count, context, batch, prompt tokens and flags identical. Record load time, first visible token, prefill, token gaps, decode rate, memory, peak battery and thermal status. Compare text and both phase hashes against the corresponding control. Reject output drift. Retest the [long-context target](QDC.md) separately before promoting any build.
+Rotate the uninstrumented `ml2-thin` and `ml2-pgo` candidates on fresh prompts excluded from training. Compare at least five paired repetitions in matched thermal conditions. Keep quantization, thread count, context, batch, prompt tokens and flags identical. Record load time, first visible token, prefill, token gaps, decode rate, memory, peak battery and thermal status. Compare text and both phase hashes against the corresponding control. Reject output drift. Retest the [long-context target](QDC.md) separately before promoting any build.
 
 ## Verification status
 

@@ -22,15 +22,8 @@ The earlier ARM64 workspace suite passed 132 tests with nine skipped. The separa
 | Scheduling | ML2_ADRENO_PHASE selects prefill, decode or both in explicit Adreno mode. ML2_BACKEND=auto with ML2_CALIBRATE=1 compares those three placements with the fixed CPU result, including initialization, score checks and a 3% threshold. | Calibration repeats work. Default auto stays on CPU for long prompts or measured CPU routes. Governor reductions pause GPU dispatch. Active allocations stay in memory accounting. |
 | Hexagon | Set the ordinary AR1 variables from the [native instructions](../native/hexagon/README.md), then ML2_HTP_AR128_CONTEXT, ML2_HTP_AR128_CONTEXT_SHA256 and ML2_HTP_AR128_GRAPH to use paired graphs for prompts of at least 128 tokens. Short prompts use AR1. | Only the original SmolLM2 135M Q4_K_M binding is eligible. Automatic HTP requires full output agreement with CPU. Above eight output tokens it requires explicit calibration. The old failed graph remains excluded from automatic selection. |
 | Models | The digest table covers 12 SmolLM2 Instruct variants across 135M, 360M and 1.7B. New storage types include IQ4_XS, IQ4_NL and Q4_1. Qwen3-4B chat uses its nonthinking template. | All twelve headers were inspected. New 135M IQ4_XS and Q4_0 each generated two tokens, and Qwen3 generated one token. No broad model-quality claim follows. |
-| English summaries | The CLI and framed interface share prompt preparation and output checks. SmolLM2 receives the full document so the model can resolve subjects and pronouns. Keep at most three source sentences for fallback. Bind numbers to signs, decimal points, currencies, months and recognized units. Reject repeated quantities. | Lexical checks can miss meaning, unusual dates, conflicting subjects or negation. Record generated, edited_generation and source_extract separately. |
 
 The memory check reserves the CPU workspace, caller reserve and an additional 128 MiB before speculative offload. Context file size is a lower-bound estimate for the HTP path. The runtime continues checking pressure during generation. A failed device dispatch cannot mark a later request as verified.
-
-## ARM summary check
-
-The first attempt removed standalone obsolete dates before generation. This also removed the subject in a store memo. The 135M model repeated the replacement date and confused it with the desk count. With the complete input restored for SmolLM2, [three short memo checks](measurements/arm-phone/summaries.txt) preserved the updated dates, quantities and causes and excluded the obsolete dates. All three were edited generations. These are development fixtures used to improve the checker. They cannot establish general summary quality.
-
-The ARM runs used QEMU max with the verified SmolLM2 135M Q4_K_M, two threads, a 256-position context and a 96-token limit. ML2_ARM_ATTN_BLOCK, ML2_MULTI_TOKEN, ML2_ARM_Q5X4 and ML2_ARM_Q6X4 were set to 1. Deployment still needs a separate held-out evaluation.
 
 ## Interpretation
 

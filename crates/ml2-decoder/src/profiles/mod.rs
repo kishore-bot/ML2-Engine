@@ -22,6 +22,7 @@ pub use phases::Phases;
 pub use pool::Parallelism;
 mod repack;
 mod request;
+pub use request::{ExactPrefix, PrefixIdentity, StateMemory};
 mod residency;
 use pool::Pool;
 pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
@@ -451,6 +452,7 @@ impl Model {
                 *row = Vec::new();
             }
         }
+        cache.profile(started.is_some());
         let threads = attention::prefill(
             queries,
             cache,
@@ -463,6 +465,7 @@ impl Model {
         if started.is_some() {
             Timer::threads(&mut self.reader.timer.phases.attention_calls, threads);
             self.reader.timer.phases.attention += since(started);
+            cache.finish_profile(&mut self.reader.timer.phases);
         }
         let start = self.reader.timer.start();
         self.residual(layer.output, outputs, &mut x[first..])?;
@@ -577,6 +580,13 @@ impl Model {
         self.reader.panels.pressure(available);
         self.hot.pressure(available);
         let emb = self.plan.embedding;
+        if self.reader.timer.enabled {
+            let reused = workspace.x.len().min(ids.len());
+            let p = &mut self.reader.timer.phases;
+            p.scratch_reused_rows += reused as u64;
+            p.scratch_new_rows += (ids.len() - reused) as u64;
+            p.activation_copy_bytes += (ids.len() * self.width * size_of::<f32>()) as u64;
+        }
         workspace.prepare(
             ids.len(),
             self.width,
@@ -613,6 +623,10 @@ impl Model {
             };
             let start = self.reader.timer.start();
             let weights = self.tensor(layer.norm)?;
+            if start.is_some() {
+                self.reader.timer.phases.activation_copy_bytes +=
+                    (z.len() * self.width * size_of::<f32>()) as u64;
+            }
             for (dst, src) in z.iter_mut().zip(x.iter()) {
                 dst.copy_from_slice(src);
                 norm(dst, &weights, self.eps);
@@ -689,6 +703,10 @@ impl Model {
             let z = &mut z[first..];
             let start = self.reader.timer.start();
             let weights = self.tensor(layer.ffn_norm)?;
+            if start.is_some() {
+                self.reader.timer.phases.activation_copy_bytes +=
+                    (z.len() * self.width * size_of::<f32>()) as u64;
+            }
             for (dst, src) in z.iter_mut().zip(x.iter()) {
                 dst.copy_from_slice(src);
                 norm(dst, &weights, self.eps);

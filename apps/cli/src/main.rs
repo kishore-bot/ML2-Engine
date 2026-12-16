@@ -1,7 +1,6 @@
 mod frames;
 mod profile;
 mod routing;
-mod summary;
 use ml2_runtime::{Config, Input, Session};
 use std::{
     env,
@@ -12,10 +11,7 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     if !(3..=6).contains(&args.len()) {
-        return Err(
-            "usage: ml2 MODEL.gguf complete|chat|summarize TEXT [TOKENS [THREADS [CONTEXT]]]"
-                .into(),
-        );
+        return Err("usage: ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]".into());
     }
     if args[2] == "@stdin" {
         use std::io::Read;
@@ -26,9 +22,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         args[2] = String::from_utf8(bytes)?;
     }
-    let summary = args[1] == "summarize";
+    if !matches!(args[1].as_str(), "complete" | "chat")
+        && !(cfg!(feature = "ablation") && args[1] == "stress")
+    {
+        return Err("expected complete or chat".into());
+    }
     let number = |i: usize| args.get(i).map(|s| s.parse::<usize>()).transpose();
-    let limit = number(3)?.unwrap_or(if summary { 96 } else { 32 });
+    let limit = number(3)?.unwrap_or(32);
     let mut cfg = Config::default();
     if let Some(n) = number(4)? {
         cfg.threads = n;
@@ -162,8 +162,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session.set_repack_budget(bytes);
     }
     if args[2] == "@frames" {
-        if !matches!(args[1].as_str(), "complete" | "chat" | "summarize") || route != "cpu" {
-            return Err("framed sessions require CPU and complete, chat or summarize".into());
+        if !matches!(args[1].as_str(), "complete" | "chat") || route != "cpu" {
+            return Err("framed sessions require CPU and complete or chat".into());
         }
         return frames::run(
             &mut session,
@@ -173,17 +173,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &recorder,
         );
     }
-    let formatted;
     let input = match args[1].as_str() {
-        "summarize" if !args[2].trim().is_empty() => {
-            formatted = summary::prompt(&args[2], session.model_hash());
-            Input::Chat(&formatted)
-        }
         #[cfg(feature = "ablation")]
         "stress" => Input::Completion(&args[2]),
         "complete" => Input::Completion(&args[2]),
         "chat" => Input::Chat(&args[2]),
-        _ => return Err("expected complete, chat or a nonempty document for summarize".into()),
+        _ => return Err("expected complete or chat".into()),
     };
     if enabled("ML2_REPLAY", false) {
         if route != "cpu" || !matches!(args[1].as_str(), "complete" | "chat") {
@@ -240,13 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             routing::Route::Adreno => adreno = true,
             routing::Route::Htp(bytes) => {
                 let mut out = io::stdout().lock();
-                if summary {
-                    let (answer, kind) = summary::checked(&args[2], &bytes);
-                    eprintln!("summary_mode={kind}");
-                    out.write_all(answer.as_bytes())?;
-                } else {
-                    out.write_all(&bytes)?;
-                }
+                out.write_all(&bytes)?;
                 writeln!(out)?;
                 return Ok(());
             }
@@ -304,16 +293,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("prompt_ids={:?}", session.prompt_ids(input, limit)?);
     }
     let mut out = io::stdout().lock();
-    let mut candidate = Vec::new();
     let mut failure = None;
     let mut delivery = recorder.begin(lifecycle);
     let mut emit = |piece: &[u8]| {
         if let Some(d) = &mut delivery {
             d.piece(piece);
-        }
-        if summary {
-            candidate.extend_from_slice(piece);
-            return true;
         }
         if let Err(e) = out.write_all(piece).and_then(|_| out.flush()) {
             failure = Some(e);
@@ -348,17 +332,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(e.into());
     }
     let report = result?;
-    if summary {
-        let (answer, kind) = summary::checked(&args[2], &candidate);
-        eprintln!("summary_mode={kind}");
-        out.write_all(answer.as_bytes())?;
-        out.flush()?;
-        if !answer.is_empty()
-            && let Some(d) = &mut delivery
-        {
-            d.visible();
-        }
-    }
     writeln!(out)?;
     if adreno {
         if let (Some(p), Some(d)) = (&report.prefill, &report.decode) {

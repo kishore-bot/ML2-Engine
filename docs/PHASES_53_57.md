@@ -37,7 +37,7 @@ The [real GGUF comparison](measurements/arm-math/parity.json) contains 12 runs i
 | SmolLM2 memo | 89 / 32 | 32 | 2,670 | 35,244 | 68,212,224 | 0.73% |
 | LFM2.5 short | 5 / 2 | 3 | 30 | 0 | 67,108,864 | 1.30% |
 
-The savings come from Phase 56. LFM2.5 ends with a convolution, so it saves projection work while retaining every attention score. The paired kernels aim to execute the same arithmetic more efficiently. Their benefit requires a timed device experiment. These checks compare ML2 against itself. They establish neither llama.cpp parity nor summary quality.
+The savings come from Phase 56. LFM2.5 ends with a convolution, so it saves projection work while retaining every attention score. The paired kernels aim to execute the same arithmetic more efficiently. Their benefit requires a timed device experiment. These checks compare ML2 against itself. Parity with llama.cpp requires a separate comparison.
 
 ### Repeat the model comparison
 

@@ -30,7 +30,7 @@ The [free-running comparison](measurements/phase52/free-memos.json) tests two me
 | 49 | `ML2_ADRENO_ASYNC=1` uses an owned OpenCL flight with dependent events. A successful read must complete before the host can consume the buffer. `ML2_ADRENO_PROFILE=1` records upload, kernel and read queue and execution time. Hardware overlap, drift and full transformer residency remain open. |
 | 50 | The [Hexagon runner](../native/hexagon/README.md) adds opt-in `decode128`, sharing a KV allocation across AR128 prefill and AR1 tail and decode. Incompatible encodings are rejected. The failed graph remains excluded from auto routing. The original ONNX, representative calibration input and compatible contexts are still required for a real accuracy decision. |
 | 51 | Explicit `ML2_TUNE=1` measures four CPU settings with matching score hashes, separate median first-token and remaining times, and a 3% improvement threshold. The session retains at most eight shapes keyed by prompt length bucket, admitted batch and thread budget. It ranks tested combinations by projected request cost. Changing model settings or trimming invalidates measurements. Automatic accelerator probes include setup costs. No unverified accelerator approval is persisted. |
-| 52 | [ARM qualification](../scripts/qualify-arm.py) compares independently chosen CPU settings at 32, 128, 189, 512, 2048 and 7168 prompt tokens. A separate [summary evaluator](../scripts/qualify-summaries.py) requires at least 50 distinct documents for qualification. Both need external inputs. |
+| 52 | [ARM qualification](../scripts/qualify-arm.py) compares independently chosen CPU settings at 32, 128, 189, 512, 2048 and 7168 prompt tokens. |
 
 ## Reproduce the comparison
 
@@ -49,7 +49,7 @@ Omit the repacking override for the default path. Use `--require-exact` to fail 
 
 ## Verification and next decision
 
-The [release checks](measurements/phase52/checks.txt), [native smoke](measurements/phase52/native-smoke.json), [short summary and KV checks](measurements/phase52/quality.json) and [binary hashes](measurements/phase52/binaries.sha256) record the host evidence. Both SmolLM2 summaries used edited generations. Both LFM summaries used generated text. At the longer tested KV length 2-bit storage changed score hashes on each model while preserving the eight observed tokens. Use the exact cache for parity checks.
+The [release checks](measurements/phase52/checks.txt), [native smoke](measurements/phase52/native-smoke.json), [historical KV checks](measurements/phase52/quality.json) and [binary hashes](measurements/phase52/binaries.sha256) record the host evidence. At the longer tested KV length 2-bit storage changed score hashes on each model while preserving the eight observed tokens. Use the exact cache for parity checks.
 
 The final WSL release run passed 115 standard Rust tests and eight explicit real-model tests. The [offline replay checks](measurements/phase52/replay-tests.txt) add four cases to the 49 Python checks in the release report. Host and Android Clippy passed with warnings denied. The QEMU tensor suite passed 32 tests in each of seven CPU and flag configurations. The [18 short SmolLM2 comparisons](measurements/phase52/short-parity.json) also matched the legacy reference wrapper with x86 repacking enabled.
 
@@ -57,6 +57,4 @@ The [WSL 8K capacity run](measurements/phase52/host-stress.log) completed on Smo
 
 A [warm streamed SmolLM2 request](measurements/phase52/residency.json) for five tokens after "The board voted to" requested 517,644,576 weight bytes without partial residency and 434,216,736 with 16 MiB. Retained memory rose from 140,544 to 16,858,880 bytes. Output was byte-identical. This is an application byte count, independent of OS storage caching.
 
-On the 3a Pro start with a short sweep. Use a reference wrapper that emits visible_sha256. Compare Q5 and Q6 separately. The physical runner requires the SM7635 and stops at 42 degrees Celsius or lost battery telemetry. The stress mode masks stop tokens and only checks capacity. Sustain mode requires 7,168 input and 1,024 natural output tokens per request, at least four post-first tokens/s each and 1,800 cumulative decode seconds. Repeated raw completion does not qualify document summaries.
-
-For held-out English summaries use JSONL with id, document, required and forbidden fields. Each required item can be a phrase or an array of alternatives. Use `--smoke` for small runs. The report distinguishes generated, edited and extracted text and screens numbers and forbidden phrases. A human must still check factual meaning. No held-out corpus was available here.
+On the 3a Pro start with a short sweep. Use a reference wrapper that emits visible_sha256. Compare Q5 and Q6 separately. The physical runner requires the SM7635 and stops at 42 degrees Celsius or lost battery telemetry. The stress mode masks stop tokens and only checks capacity. Sustain mode requires 7,168 input and 1,024 natural output tokens per request, at least four post-first tokens/s each and 1,800 cumulative decode seconds.

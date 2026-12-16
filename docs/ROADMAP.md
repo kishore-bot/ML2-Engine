@@ -16,7 +16,7 @@ See the [3a Pro optimization study](SNAPDRAGON_OPTIMIZATION.md) for ARM defaults
 - [x] Run the [physical CPU, OpenCL and incremental Hexagon comparisons](SNAPDRAGON_NATIVE.md) and exercise automatic rejection of a divergent graph.
 - [ ] Diagnose the first differing HTP prediction against the source graph and the LFM2.5 ARM output difference against llama.cpp.
 - [ ] Extend Adreno residency from the feed-forward chain to attention, KV and consecutive blocks. Measure on the device.
-- [ ] Complete the guarded 8K workload, thermal qualification and independent summary-quality evaluation.
+- [ ] Complete the guarded 8K workload and thermal qualification.
 
 ## Earlier CPU milestones and pending validation
 
@@ -35,7 +35,7 @@ See the [3a Pro optimization study](SNAPDRAGON_OPTIMIZATION.md) for ARM defaults
 - [x] Exercise ARM tensor kernels and battery telemetry on Snapdragon 7s Gen 3.
 - [ ] Validate affinity, memory pressure and broader output parity on Snapdragon 7s Gen 3.
 - [ ] Repeat the batch and residency comparison against tuned llama.cpp on the phone. Record load, time to first token, prefill, decode, peak RSS and energy separately.
-- [ ] Qualify sustained 7,168 input plus 1,024 output positions and test summary quality in a separate application layer.
+- [ ] Qualify sustained 7,168 input plus 1,024 output positions with natural stop tokens and thermal monitoring.
 
 ## ARM-first execution
 
@@ -56,13 +56,12 @@ See the [study and plan](ARM_MOBILE_STUDY.md) and [release results](RELEASE_19_2
 - [x] Build Android variants, add session calibration, OpenCL event tracking and standalone AR128 to AR1 handoff.
 - [ ] Run phone replay, profiling, PGO training and guarded thermal qualification.
 - [ ] Supply matched Hexagon graphs and verify real logits and cache quality.
-- [ ] Evaluate at least 50 distinct held-out English documents and review factuality.
 
 ## [ARM smartphone execution](ARM_PHONE.md)
 
 - [x] ARM64 attention blocking, KV refinement, additional low-bit kernels and Qwen3 chat.
 - [x] Batched Adreno feed-forward chain, phase selection and paired Hexagon graph dispatch.
-- [x] Source-backed summary checks and ARM64 emulation.
+- [x] ARM64 emulation checks.
 - [ ] Verify larger checkpoints, Android driver accuracy, cross-layer GPU residency and end-to-end phone performance.
 
 ## [Phases 53-57](PHASES_53_57.md)

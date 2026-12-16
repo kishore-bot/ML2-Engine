@@ -117,6 +117,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2-ffi"
+version = "0.1.0"
+dependencies = [
+ "ml2-runtime",
+]
+
+[[package]]
 name = "ml2-hardware"
 version = "0.1.0"
 dependencies = [

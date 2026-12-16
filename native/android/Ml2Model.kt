@@ -1,0 +1,151 @@
+package dev.ml2
+
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
+
+/** Zero threads, context or batch selects the corresponding Rust runtime default. */
+data class ModelSettings(
+    val threads: Int = 0,
+    val context: Int = 0,
+    val batch: Int = 0,
+    val outputLimit: Int = 32
+) {
+    init {
+        require(threads >= 0 && context >= 0 && batch >= 0)
+        require(outputLimit > 0)
+    }
+}
+
+enum class Mode(internal val code: Int) { COMPLETE(0), CHAT(1) }
+
+sealed class Event(val id: Long) {
+    class Ready(val sha256: String, val elapsedUs: Long) : Event(0)
+    class Text(id: Long, val text: String) : Event(id)
+    class Finished(id: Long, val generated: Int, val promptTokens: Int, val ended: Boolean,
+                   val elapsedUs: Long, val firstTokenUs: Long?) : Event(id)
+    class Cancelled(id: Long, val elapsedUs: Long) : Event(id)
+    class Failed(id: Long, val message: String, val elapsedUs: Long) : Event(id)
+}
+
+private object Native {
+    init { System.loadLibrary("ml2_jni") }
+    external fun open(path: ByteArray, context: Int, threads: Int, batch: Int): Long
+    external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
+    external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
+    external fun cancel(handle: Long, id: Long): Int
+    external fun trim(handle: Long): Int
+    external fun close(handle: Long): Int
+}
+
+// Preserve up to three bytes of an unfinished code point between native events.
+internal class Utf8Stream {
+    private val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
+    private val input = ByteBuffer.allocate(4096 + 3)
+    private val output = CharBuffer.allocate(4096 + 3)
+
+    fun push(piece: ByteArray, length: Int, end: Boolean = false): String {
+        input.put(piece, 0, length).flip()
+        output.clear()
+        check(decoder.decode(input, output, end).isUnderflow)
+        input.compact()
+        if (end) check(decoder.flush(output).isUnderflow)
+        return output.flip().toString()
+    }
+}
+
+private fun checkStatus(code: Int) {
+    when (code) {
+        0 -> Unit
+        2 -> error("ML2 session busy")
+        3 -> throw IllegalArgumentException("Invalid ML2 options or input")
+        4 -> error("ML2 session closed")
+        else -> error("ML2 native error $code")
+    }
+}
+
+/** A single streaming session. Poll from one consumer and close off the UI thread. */
+class Ml2Model private constructor(private var handle: Long, val settings: ModelSettings) : AutoCloseable {
+    private val info = LongArray(8)
+    private val bytes = ByteArray(4096)
+    private var decoder = Utf8Stream()
+    private var lastId = 0L
+    private var ready = false
+    private var trailing: Event.Finished? = null
+
+    companion object {
+        /** Start a load. Poll for Ready, Failed or Cancelled with ID 0. */
+        @JvmStatic fun open(path: String, settings: ModelSettings = ModelSettings()): Ml2Model {
+            val h = Native.open(path.encodeToByteArray(), settings.context, settings.threads, settings.batch)
+            if (h < 0) checkStatus((-h).toInt())
+            check(h > 0)
+            try {
+                return Ml2Model(h, settings)
+            } catch (failure: Throwable) {
+                Native.close(h)
+                throw failure
+            }
+        }
+    }
+
+    /** One request at a time. Returns its ID for cancellation and event correlation. */
+    @Synchronized fun submit(prompt: String, mode: Mode = Mode.COMPLETE,
+                             limit: Int = settings.outputLimit): Long {
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        decoder = Utf8Stream()
+        checkStatus(Native.submit(handle, id, mode.code, limit, prompt.encodeToByteArray()))
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /** Nonblocking. Null means no complete text or lifecycle event is available yet. */
+    @Synchronized fun poll(): Event? {
+        check(handle != 0L) { "ML2 session closed" }
+        trailing?.let {
+            trailing = null
+            ready = true
+            return it
+        }
+        val code = Native.poll(handle, info, bytes)
+        if (code == 1) return null
+        checkStatus(code)
+        val id = info[0]
+        check(id == lastId) { "Mismatched ML2 request ID" }
+        val length = info[2].toInt()
+        val elapsed = info[6]
+        return when (info[1].toInt()) {
+            1 -> Event.Ready(bytes.decodeToString(0, length), elapsed).also { ready = true }
+            2 -> decoder.push(bytes, length).takeIf { it.isNotEmpty() }?.let { Event.Text(id, it) }
+            3 -> {
+                val terminal = Event.Finished(id, info[3].toInt(), info[4].toInt(), info[5] == 1L,
+                                              elapsed, info[7].takeIf { it > 0 })
+                val tail = decoder.push(bytes, 0, true)
+                if (tail.isEmpty()) {
+                    ready = true
+                    terminal
+                } else {
+                    trailing = terminal
+                    Event.Text(id, tail)
+                }
+            }
+            4 -> Event.Cancelled(id, elapsed).also { ready = id != 0L }
+            5 -> Event.Failed(id, bytes.decodeToString(0, length), elapsed).also { ready = id != 0L }
+            else -> error("Unknown ML2 event")
+        }
+    }
+
+    /** Cancel load ID 0 or an active generation. Drain to its terminal event before retry. */
+    @Synchronized fun cancel(id: Long) = checkStatus(Native.cancel(handle, id))
+
+    @Synchronized fun trim() = checkStatus(Native.trim(handle))
+
+    @Synchronized override fun close() {
+        if (handle != 0L) {
+            val owned = handle
+            handle = 0
+            checkStatus(Native.close(owned))
+        }
+    }
+}

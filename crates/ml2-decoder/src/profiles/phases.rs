@@ -89,6 +89,16 @@ pub struct Phases {
     pub attention: Duration,
     /// Rotary embedding, FP16 rounding and KV append.
     pub kv: Duration,
+    /// One logical visit per KV head and page actually scanned by a query block.
+    pub kv_page_visits: u64,
+    pub packed_page_visits: u64,
+    /// Sum over workers. Only tiled page expansion is timed separately.
+    pub tiled_unpack: Duration,
+    /// Source bytes copied by embedding and normalization staging.
+    pub activation_copy_bytes: u64,
+    /// Pre-existing and new residual row slots in BatchWorkspace::prepare.
+    pub scratch_reused_rows: u64,
+    pub scratch_new_rows: u64,
     /// Calls by the number of threads available to them, calling thread
     /// included. The last slot counts four or more.
     pub projection_calls: [usize; 5],

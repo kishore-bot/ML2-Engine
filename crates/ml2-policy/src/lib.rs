@@ -46,6 +46,17 @@ pub struct Governor {
 }
 
 impl Governor {
+    /// Active restrictions after hysteresis. A low reading alone need not
+    /// clear a restriction from the previous sample.
+    pub fn restrictions(&self) -> &'static str {
+        match (self.thermal.current, self.memory.current) {
+            (Level::Normal, Level::Normal) => "none",
+            (Level::Normal, _) => "memory",
+            (_, Level::Normal) => "thermal",
+            _ => "thermal+memory",
+        }
+    }
+
     pub fn new(base: Budget, reserve_bytes: u64) -> Self {
         Self {
             base,
@@ -157,6 +168,7 @@ mod tests {
     fn memory_and_heat_recover_independently() {
         let mut g = Governor::new(BASE, 512 << 20);
         assert!(g.observe(Some(2), Some(1)).is_err());
+        assert_eq!(g.restrictions(), "thermal+memory");
         assert!(g.observe(None, Some(600 << 20)).is_err());
         assert_eq!(
             g.observe(None, Some(700 << 20)).unwrap(),
@@ -167,8 +179,10 @@ mod tests {
         );
         assert_eq!(g.observe(None, Some(800 << 20)).unwrap().batch, 8);
         assert_eq!(g.observe(None, Some(800 << 20)).unwrap().batch, 16);
+        assert_eq!(g.restrictions(), "thermal");
         g.observe(Some(0), None).unwrap();
         assert_eq!(g.observe(Some(0), None), Ok(BASE));
+        assert_eq!(g.restrictions(), "none");
     }
 
     #[test]

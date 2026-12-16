@@ -2,7 +2,7 @@
 
 Research note for ML2 Engine and the proposed SnapCompute design. Android ARM64, Nothing Phone (3a) Pro, Snapdragon 7s Gen 3. This is a study of the model mathematics and critical path. It draws on existing phone runs, published configurations and a static reading of the current engine.
 
-**Decision.** At 512 tokens, start with the Q5_0 matrix kernel. At 7,168 tokens, start with the inner attention loop. Treat first-token time, single-token decode and time to a checked summary as three different objectives. Keep the CPU as the reference for the measured phone. [Explore model size and prompt length in the offline calculator](model-cost.html).
+**Decision.** At 512 tokens, start with the Q5_0 matrix kernel. At 7,168 tokens, start with the inner attention loop. Measure first-token time and single-token decode separately. Keep the CPU as the reference for the measured phone. [Explore model size and prompt length in the offline calculator](model-cost.html).
 
 ## 1. From a file to a word
 
@@ -73,7 +73,7 @@ A 14-fold increase in tokens increases the causal pair count about 196-fold. Sho
 | 7,168 input, to first token | 183.842 s | 45.218 s | 38.056 s | 136.372 s |
 | 1,023 subsequent forced steps | 76.685 s | 14.916 s | 10.066 s | 60.558 s |
 
-The 512-token Q5_0 share of first-token time is 66.9%. At 7,168 tokens, attention is 74.2% before the first token and 79.0% of subsequent generation time. The long trial masked stop tokens and used a synthetic repeated input. It achieved 13.34 post-first tokens/s once. This does not establish natural 8K summarization, thermal endurance or current build performance.
+The 512-token Q5_0 share of first-token time is 66.9%. At 7,168 tokens, attention is 74.2% before the first token and 79.0% of subsequent generation time. The long trial masked stop tokens and used a synthetic repeated input. It achieved 13.34 post-first tokens/s once. This does not establish natural 8K generation, thermal endurance or current build performance.
 
 **Counterfactuals.** Holding everything else fixed, halving a measured component saves half its time. A 2x Q5_0 improvement would move 512-token TTFT from 4.44 to 2.96 seconds. At 7,168 tokens the same hypothetical improvement gives 164.81 seconds. A 2x attention improvement instead gives 115.66 seconds. Even free attention would leave 47.47 seconds in the latter profile. These are sensitivity calculations, not forecasts.
 
@@ -123,7 +123,7 @@ The dense FP16 attention cache payload is 2 times L times T times J times d time
 
 Sources include the [local GGUF headers](../measurements/arm-models/headers.json), [Liquid model configuration](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct/raw/main/config.json), [Liquid attention implementation](https://github.com/huggingface/transformers/blob/main/src/transformers/models/lfm2/modeling_lfm2.py) and [Qwen configuration](https://huggingface.co/Qwen/Qwen3-4B/raw/main/config.json).
 
-LFM2.5 has fewer attention layers than SmolLM2 135M. Its KV payload is smaller even though it has more learned weights. Test LFM2.5 for English document quality and SmolLM2 as a fast control. More projection work can still make LFM slower. Measure both with the same source facts and report actual token counts for each tokenizer.
+LFM2.5 has fewer attention layers than SmolLM2 135M. Its KV payload is smaller even though it has more learned weights. More projection work can still make LFM slower. Measure both with the same prompts and report actual token counts for each tokenizer.
 
 For long SmolLM2 prompts the FP16 KV payload at 7,168 positions is 157.5 MiB. The old phone log reports 105,909,078,528 projection weight bytes over 1,023 decode steps, about 98.73 MiB per step by the engine counter. This is a logical work count. Some data is served from caches and some may be fetched repeatedly. Neither figure is a measured DRAM bus count.
 
@@ -167,10 +167,10 @@ Use a Rust compute interface with ARM kernels, the [Qualcomm OpenCL path](https:
 | P0 | Reprofile the current CPU build with fixed settings at 189, 512, 2,048 and 7,168 tokens | Open time, TTFT, decode, component times | Same GGUF, IDs, EOS policy, temperature range and build flags |
 | P0 | Toggle Q5 four-token reuse alone at 512 | Q5 time and end-to-end TTFT | Same logits or investigate the first divergence |
 | P0 | Sweep query tiles 1/2/4/8, then toggle blocked updates at 7,168 | Attention time, first token, cache misses where available | Causality, tails, FP16 and fixed history |
-| P1 | Compare model choice, KV16 and KV4 separately | Peak RAM, decode and factual quality | English held-out summaries, dates, numbers, negatives and late evidence |
+| P1 | Compare model choice, KV16 and KV4 separately | Peak RAM, decode and score drift | Replay fixed token IDs against FP16 |
 | P1 | Test GPU capability and sufficient resident region size before scheduling | Verified dispatch counts and transfer-inclusive latency | Reject CPU fallback mislabeled as GPU |
 | P2 | Requalify HTP in the source precision, then test conversion | First differing layer or KV step, setup, TTFT and decode | Validate AR128 tails, state continuity and graph identity |
 
-Rotate matched runs and report medians, spread and rejected cases. Keep cold and warm sessions separate. The user-visible latency for a checked summary includes the entire generation and validation because [the CLI](../../apps/cli/src/main.rs) buffers candidate text. Report raw generated, edited and source-extracted answers separately. Record [Android thermal state](https://developer.android.com/games/optimize/adpf/thermal) alongside battery temperature. Respect the existing 42 C battery cutoff and the separate 30-minute natural decode gate. The [ARM verification guide](../ARM_PHONE.md) distinguishes emulation from physical trials.
+Rotate matched runs and report medians, spread and rejected cases. Keep cold and warm sessions separate. Measure time to first generated byte and first delivery separately. Record [Android thermal state](https://developer.android.com/games/optimize/adpf/thermal) alongside battery temperature. Respect the existing 42 C battery cutoff and the separate 30-minute natural decode gate. The [ARM verification guide](../ARM_PHONE.md) distinguishes emulation from physical trials.
 
 This study makes no new device, energy or performance claims. The wider proposals for a multi-generation chipset database, native driver stack and general graph compiler remain separate research and implementation work.
