@@ -12,12 +12,9 @@ ML2_BACKEND=auto ML2_PROFILE=1 ./ml2 "$MODEL" complete "The board voted to" 16 2
 ML2_BACKEND=adreno ML2_ADRENO_FFN=1 ML2_PROFILE=1 ./ml2 "$MODEL" complete "The board voted to" 16 2 256
 ~~~
 
-Auto is opt-in. The measured 3a Pro build uses its prior CPU choice. Inputs over 64 tokens also default to CPU. See [bounded selection and overrides](PHASES_33_42.md). ML2_CALIBRATE=1 requests fresh calibration. The failed HTP artifact remains excluded. A capability check skips calibration when no eligible accelerator exists. Otherwise ML2 forms a CPU reference from the actual prompt and up to eight greedy tokens. The scheduler compares median elapsed time across three probes per candidate after a CPU warmup. An alternative must beat the current choice by more than 3%. This margin is a heuristic. Probes include model execution, CPU scheduling and readback. HTP timing includes child process creation and graph setup. OpenCL driver attachment and context file hashing occur outside the timed probes. Measure process wall time separately to account for all startup work.
+[Phase 68](PHASE_68.md) replaces per-request accelerator probes. Auto uses CPU and can reuse a matching offline CPU profile. It skips unqualified HTP and Adreno backends even when their artifacts are present. `ML2_BACKEND=auto ML2_CALIBRATE=1` requires a private `ML2_ROUTE_CACHE` directory and exits after benchmarking without generating a visible answer.
 
-- CPU and Adreno must reproduce generated IDs, end status and both logit hashes on the probes. A candidate with a changed worker budget, no GPU decode work or a detached accelerator is rejected. Device-specific FFN eligibility and CPU parity checks are described in [kernel notes](../native/adreno/kernel.md).
-- HTP must reproduce token IDs and stopping behavior on each probe. The runner has no general logit-hash equivalence to a quantized CPU model. The final HTP result is buffered. A changed verified prefix or child process failure causes fallback before any output is exposed. The rest of a longer answer may diverge.
-- Decisions are per CLI invocation. No persistent device ranking or seamless mid-sequence KV migration is implemented. Probes use the full input, so auto can greatly increase first-token latency for long prompts. Use a fixed qualified route for latency comparisons.
-- For a thermal stop or memory refusal, native scheduling defers to the session governor. A detached GPU falls back to CPU in the decoder. The HTP child is monitored and can be stopped by the parent. No system-wide claim about maximum temperature follows from these checks.
+Explicit experiments buffer text until execution has passed the requested checks. The explicit Adreno command fails if no GPU work ran, the accelerator detached or execution recorded a failure. Use `ML2_DISABLE_HTP=1` or `ML2_DISABLE_ADRENO=1` to disable each experimental CLI route separately.
 
 ## SmolLM2 Hexagon
 

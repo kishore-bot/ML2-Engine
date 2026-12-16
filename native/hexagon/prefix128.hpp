@@ -21,36 +21,34 @@ class Prefix128 {
 
     // Validate all outputs, then append in the chosen cache layout. No
     // partially converted chunk is visible if quantization or validation fails.
-    uint32_t stage_outputs() {
-        uint32_t best = 0;
-        float high = -std::numeric_limits<float>::infinity();
-        for (size_t i = 0; i < size_t(chunk) * vocab; ++i) {
-            float score = logits.read(i);
-            if (!std::isfinite(score))
-                throw std::runtime_error("nonfinite AR128 logits");
-            if (i >= size_t(chunk - 1) * vocab && score > high) {
-                best = i % vocab;
-                high = score;
+    static size_t delta_index(bool interleaved, size_t plane, size_t t, size_t lane) {
+        return interleaved ? (plane * width + lane) * chunk + t
+                           : (plane * chunk + t) * width + lane;
+    }
+
+    uint32_t stage_outputs(uint32_t pos, StepAudit* rows, uint32_t expected) {
+        uint32_t best{};
+        for (uint32_t t = 0; t < chunk; ++t) {
+            if (rows) {
+                rows[t].ar = chunk;
+                rows[t].call_position = pos;
+                rows[t].position = pos + t;
+                rows[t].input = token.get<uint32_t>(t);
+                if (t + 1 == chunk) rows[t].expected = expected;
             }
+            best = select_token(logits, t, rows ? rows + t : nullptr);
         }
-        for (size_t plane = 0; plane < planes; ++plane) {
-            for (size_t t = 0; t < chunk; ++t) {
+        for (size_t plane = 0; plane < planes; ++plane)
+            for (size_t t = 0; t < chunk; ++t)
                 for (size_t lane = 0; lane < width; ++lane) {
-                    auto index = [&](bool interleaved) {
-                        return interleaved ? (plane * width + lane) * chunk + t
-                                           : (plane * chunk + t) * width + lane;
-                    };
-                    float x = delta.read(index(delta_interleaved));
-                    if (!std::isfinite(x) ||
-                        past.encode(stage.data() + index(decoder.interleaved) * past.bytes, x))
-                        throw std::runtime_error("invalid or saturated AR128 KV transfer");
+                    float value = delta.read(delta_index(delta_interleaved, plane, t, lane));
+                    size_t dst = delta_index(decoder.interleaved, plane, t, lane);
+                    stage_value(past, stage.data() + dst * past.bytes, value, pos + t, plane);
                 }
-            }
-        }
         return best;
     }
 
-    void append(size_t pos, bool last) {
+    void append(size_t pos, bool last, StepAudit* audit) {
         const size_t slots = decoder.capacity - chunk;
         const size_t target = last ? decoder.capacity - 1 : slots;
         const size_t rows = decoder.interleaved ? planes * width : planes;
@@ -71,6 +69,17 @@ class Prefix128 {
                 for (size_t n = past.bytes; n < size; n *= 2)
                     std::memcpy(tail + n, tail, std::min(n, size - n));
             }
+        }
+        if (audit) {
+            // Read the actual committed rows in canonical plane/lane order.
+            for (size_t p = 0; p < planes; ++p)
+                for (size_t t = 0; t < chunk; ++t)
+                    for (size_t lane = 0; lane < width; ++lane) {
+                        auto dst = decoder.interleaved ? (p * width + lane) * target + pos + t
+                                                       : (p * target + pos + t) * width + lane;
+                        audit[t].cache(delta.read(delta_index(delta_interleaved, p, t, lane)),
+                                       decoder.past.read(dst), p);
+                    }
         }
         if (last) {
             decoder.used = pos + chunk;
@@ -100,10 +109,10 @@ public:
 
     template<class Bulk, class Switch, class Single>
     Prediction generate(const std::vector<uint32_t>& prompt, uint32_t limit,
-                        const std::vector<uint32_t>& stop, Bulk bulk, Switch activate, Single single) {
-        validate_prompt(decoder, prompt, limit, stop);
-        require(!started && decoder.used == 0 && prompt.size() >= chunk,
-                "AR128 requires a fresh decoder and at least 128 prompt tokens");
+                        const std::vector<uint32_t>& stop, Bulk bulk, Switch activate, Single single,
+                        std::vector<StepAudit>* trace = nullptr, Reference reference = {}) {
+        validate_prompt(decoder, prompt, limit, stop, reference);
+        require(!started && decoder.used == 0, "AR128 requires a fresh decoder");
         started = true;
         auto start = Clock::now();
         uint32_t next{};
@@ -112,14 +121,23 @@ public:
             std::memcpy(position.slot->bytes.get(), &pos, sizeof(pos));
             std::memcpy(token.slot->bytes.get(), prompt.data() + pos, chunk * sizeof(uint32_t));
             bulk();
-            next = stage_outputs();
-            append(pos, pos + chunk == full);
+            StepAudit* rows = nullptr;
+            if (trace) {
+                trace->resize(trace->size() + chunk);
+                rows = trace->data() + trace->size() - chunk;
+            }
+            uint32_t expected = pos + chunk == prompt.size() && !reference.empty()
+                                    ? reference.front() : vocab;
+            next = stage_outputs(pos, rows, expected);
+            append(pos, pos + chunk == full, rows);
         }
         activate();
-        auto step = [&](uint32_t id) { return decoder.step(id, single); };
+        auto step = [&](uint32_t id, uint32_t expected) {
+            return decoder.step(id, single, trace ? &trace->emplace_back() : nullptr, expected);
+        };
         for (size_t i = full; i < prompt.size(); ++i)
-            next = step(prompt[i]);
-        return finish_prediction(next, limit, stop, start, step);
+            next = step(prompt[i], i + 1 == prompt.size() && !reference.empty() ? reference.front() : vocab);
+        return finish_prediction(next, limit, stop, start, step, reference);
     }
 };
 } // namespace ml2

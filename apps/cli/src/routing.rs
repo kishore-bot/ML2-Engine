@@ -1,18 +1,85 @@
-//! Optional per-session calibration. No candidate can write unverified probe output to stdout.
-use ml2_runtime::{GpuPhases, Input, Session};
+//! Interactive auto uses qualified CPU profiles only. Native experiments are explicit.
+use ml2_runtime::{Input, Session};
+use std::{env, path::PathBuf, time::Instant};
+mod cache;
 mod graph;
-use graph::Graph;
-use std::{
-    env,
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
-};
+pub use cache::Request;
 
-pub enum Route {
-    Cpu,
-    Adreno,
-    Htp(Vec<u8>),
+pub struct Policy {
+    pub backend: String,
+    pub calibrate: bool,
+    cache: Option<PathBuf>,
 }
+
+fn flag(name: &str) -> Result<bool, String> {
+    match env::var(name).as_deref() {
+        Ok("1") => Ok(true),
+        Ok("0") | Err(env::VarError::NotPresent) => Ok(false),
+        _ => Err(format!("{name} expects 0 or 1")),
+    }
+}
+
+impl Policy {
+    pub fn read() -> Result<Self, String> {
+        let backend = match env::var("ML2_BACKEND") {
+            Ok(b) if matches!(b.as_str(), "cpu" | "adreno" | "htp" | "hexagon" | "auto") => b,
+            Err(env::VarError::NotPresent) => "cpu".into(),
+            _ => return Err("ML2_BACKEND must be cpu, auto, adreno or htp".into()),
+        };
+        let gpu = flag("ML2_DISABLE_ADRENO")?;
+        let htp = flag("ML2_DISABLE_HTP")?;
+        let calibrate = flag("ML2_CALIBRATE")?;
+        let cache = env::var_os("ML2_ROUTE_CACHE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        if calibrate && (backend != "auto" || cache.is_none()) {
+            return Err("ML2_CALIBRATE=1 requires ML2_BACKEND=auto and ML2_ROUTE_CACHE".into());
+        }
+        match backend.as_str() {
+            "auto" => {
+                if flag("ML2_TUNE")? {
+                    return Err("auto requires offline tuning with ML2_CALIBRATE".into());
+                }
+                eprintln!(
+                    "adreno_skipped={} htp_skipped={}",
+                    if gpu { "disabled" } else { "no_qualified_gpu" },
+                    if htp { "disabled" } else { "unqualified_graph" }
+                );
+            }
+            "adreno" if gpu => return Err("Adreno disabled by ML2_DISABLE_ADRENO".into()),
+            "htp" | "hexagon" if htp => return Err("HTP disabled by ML2_DISABLE_HTP".into()),
+            "cpu" => eprintln!("selected=cpu reason=fixed"),
+            _ => eprintln!("requested={backend} reason=explicit_experiment"),
+        }
+        Ok(Self {
+            backend,
+            calibrate,
+            cache,
+        })
+    }
+
+    pub fn auto(&self, s: &mut Session, request: Request<'_>) -> Result<(), String> {
+        if let Some(dir) = &self.cache {
+            match request.resolve(s, dir, self.calibrate) {
+                Ok(()) => return Ok(()),
+                Err(e) if self.calibrate => return Err(e),
+                Err(e) => eprintln!("selected=cpu reason={e}"),
+            }
+        } else {
+            eprintln!(
+                "selected=cpu reason={}",
+                if s.measured_cpu_route() {
+                    "measured_cpu"
+                } else {
+                    "no_qualified_accelerator"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "adreno", any(target_os = "linux", target_os = "android")))]
 fn gpu_budget() -> Result<usize, String> {
     env::var("ML2_ADRENO_MIB")
         .map_or(Ok(128), |v| v.parse::<usize>())
@@ -55,258 +122,42 @@ fn parse_ids(raw: &[u8], limit: usize) -> Result<Vec<usize>, String> {
     }
     Ok(ids)
 }
-#[derive(Debug, PartialEq)]
-struct Signature {
-    ids: Vec<usize>,
-    ended: bool,
-    scores: [u64; 2],
-}
-fn probe(
-    s: &mut Session,
-    input: Input<'_>,
-    limit: usize,
-    threads: usize,
-    gpu: Option<GpuPhases>,
-) -> Result<Signature, String> {
-    let mut ids = Vec::new();
-    let m = s
-        .generate_ids(input, limit, &AtomicBool::new(false), |id, _| {
-            ids.push(id);
-            true
-        })
-        .map_err(|e| e.to_string())?;
-    let (p, d) = (
-        m.prefill.ok_or("missing prefill")?,
-        m.decode.ok_or("missing decode")?,
-    );
-    if m.final_threads != threads
-        || p.pool_threads != threads
-        || d.pool_threads != threads
-        || ids.len() < 2
-    {
-        return Err("short or throttled calibration".into());
-    }
-    if let Some(phases) = gpu {
-        let active = match phases {
-            GpuPhases::Both => p.accelerator_calls + d.accelerator_calls > 0,
-            GpuPhases::Prefill => p.accelerator_calls > 0 && d.accelerator_calls == 0,
-            GpuPhases::Decode => p.accelerator_calls == 0 && d.accelerator_calls > 0,
-        };
-        if !s.has_accelerator() || !active || p.accelerator_failures + d.accelerator_failures != 0 {
-            return Err("Adreno did not execute the requested phases".into());
-        }
-    }
-    Ok(Signature {
-        ids,
-        ended: m.ended,
-        scores: [p.logits_hash, d.logits_hash],
-    })
-}
-fn timed(mut check: impl FnMut() -> Result<(), String>) -> Result<Duration, String> {
-    let mut samples = [Duration::ZERO; 3];
-    for v in &mut samples {
-        let start = Instant::now();
-        check()?;
-        *v = start.elapsed();
-    }
-    samples.sort_unstable();
-    Ok(samples[1])
-}
-fn wins(candidate: Duration, current: Duration) -> bool {
-    candidate.as_nanos() * 100 < current.as_nanos() * 97
-}
-fn render(s: &Session, ids: &[usize]) -> Result<Route, String> {
+
+pub fn htp(s: &mut Session, input: Input<'_>, limit: usize) -> Result<Vec<u8>, String> {
+    let prompt = s.prompt_ids(input, limit).map_err(|e| e.to_string())?;
+    let graph = graph::Graph::load(s, prompt.len())?;
+    s.trim();
+    let start = Instant::now();
+    let ids = graph.run(s, &prompt, limit)?;
     let mut bytes = Vec::new();
-    for &id in ids {
+    for id in ids {
         bytes.extend_from_slice(s.visible_token(id).ok_or("invalid token")?);
     }
-    Ok(Route::Htp(bytes))
+    eprintln!(
+        "selected=htp reason=explicit_experiment runner_ms={:.2}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    Ok(bytes)
 }
-pub fn select(
-    s: &mut Session,
-    input: Input<'_>,
-    limit: usize,
-    route: &str,
-    threads: usize,
-    stream: bool,
-) -> Result<Route, String> {
-    let prompt = s.prompt_ids(input, limit).map_err(|e| e.to_string())?;
-    if route != "auto" {
-        let h = Graph::load(s, prompt.len(), false, None)?;
-        s.trim();
-        let ids = h.run(s, &prompt, limit)?;
-        return render(s, &ids);
-    }
-    // CPU-only decisions cannot authorize unverified accelerator output. A
-    // cold auto request should never prefill a document repeatedly.
-    let calibrate = env::var("ML2_CALIBRATE").as_deref() == Ok("1");
-    if !calibrate && (s.measured_cpu_route() || prompt.len() > 64 || limit < 2) {
-        eprintln!("selected=cpu reason=bounded_auto");
-        return Ok(Route::Cpu);
-    }
-    let Some(room) = s
-        .accelerator_headroom(prompt.len(), limit)
-        .map_err(|e| e.to_string())?
-    else {
-        eprintln!("selected=cpu reason=resource_budget");
-        return Ok(Route::Cpu);
+
+/// The legacy explicit experiment must not publish a silent CPU retry.
+pub fn verify_adreno(s: &Session, m: &ml2_runtime::Metrics) -> Result<(), String> {
+    let p = m.prefill.as_ref().ok_or("missing Adreno prefill report")?;
+    let d = m.decode.as_ref().ok_or("missing Adreno decode report")?;
+    let ran = match env::var("ML2_ADRENO_PHASE").as_deref() {
+        Ok("prefill") => p.accelerator_calls > 0 && d.accelerator_calls == 0,
+        Ok("decode") => p.accelerator_calls == 0 && d.accelerator_calls > 0,
+        _ => p.accelerator_calls + d.accelerator_calls > 0,
     };
-    let load_start = Instant::now();
-    let htp = if (limit <= 8 || calibrate) && env::var_os("ML2_HTP_CONTEXT").is_some() {
-        Graph::load(s, prompt.len(), true, Some(room))
-            .map_err(|e| eprintln!("htp_skipped={e}"))
-            .ok()
-    } else {
-        None
-    };
-    let htp_setup = load_start.elapsed();
-    #[cfg(all(feature = "adreno", any(target_os = "android", target_os = "linux")))]
-    let gpu = !stream
-        && gpu_budget().is_ok_and(|bytes| bytes > 0 && bytes as u64 <= room)
-        && env::var("ML2_REPACK_MIB").is_err()
-        && env::var("ML2_GGML_REPACK").as_deref() != Ok("1")
-        && ml2_adreno::available()
-            .map_err(|e| eprintln!("adreno_skipped={e}"))
-            .is_ok();
-    #[cfg(not(all(feature = "adreno", any(target_os = "android", target_os = "linux"))))]
-    let gpu = {
-        let _ = (stream, room);
-        false
-    };
-    if limit < 2 || (htp.is_none() && !gpu) {
-        eprintln!("selected=cpu");
-        return Ok(Route::Cpu);
+    if !ran || !s.has_accelerator() || p.accelerator_failures + d.accelerator_failures != 0 {
+        return Err("requested Adreno execution failed or had no dispatch".into());
     }
-    // In auto mode the NPU can return only a verified continuation. When
-    // the full request is longer than the probe, its suffix is unverified.
-    let n = if calibrate && htp.is_some() {
-        limit
-    } else {
-        limit.min(8)
-    };
-    s.enable_profiling();
-    let result = (|| {
-        let expected = probe(s, input, n, threads, None)?;
-        let mut best = timed(|| {
-            if probe(s, input, n, threads, None)? != expected {
-                return Err("unstable CPU baseline".into());
-            }
-            Ok(())
-        })?;
-        eprintln!("cpu_probe={best:?}");
-        let mut verified_htp = None;
-        if let Some(h) = &htp
-            && (n == limit || expected.ended)
-        {
-            let mut checked = None;
-            let trial = timed(|| {
-                let ids = h.run(s, &prompt, n)?;
-                if ids != expected.ids || (ids.len() < n) != expected.ended {
-                    return Err("HTP token mismatch".into());
-                }
-                checked = Some(ids);
-                Ok(())
-            });
-            match trial {
-                Ok(t) => {
-                    let t = t + htp_setup;
-                    eprintln!("htp_probe={t:?} setup={htp_setup:?}");
-                    if wins(t, best) {
-                        best = t;
-                        verified_htp = checked;
-                    }
-                }
-                Err(e) => eprintln!("htp_skipped={e}"),
-            }
-        }
-        if gpu
-            && s.accelerator_headroom(prompt.len(), limit)
-                .map_err(|e| e.to_string())?
-                .is_some_and(|free| free >= gpu_budget().unwrap_or(usize::MAX) as u64)
-        {
-            let start = Instant::now();
-            match attach(s) {
-                Ok(()) => {
-                    let setup = start.elapsed();
-                    let mut winner = None;
-                    let choices = if calibrate {
-                        &[GpuPhases::Both, GpuPhases::Prefill, GpuPhases::Decode][..]
-                    } else {
-                        &[GpuPhases::Both][..]
-                    };
-                    for &phase in choices {
-                        if !s.has_accelerator() {
-                            break;
-                        }
-                        s.set_gpu_phases(phase);
-                        let trial = timed(|| {
-                            if probe(s, input, n, threads, Some(phase))? != expected {
-                                return Err("Adreno score mismatch".into());
-                            }
-                            Ok(())
-                        });
-                        match trial {
-                            Ok(elapsed) => {
-                                let total = elapsed + setup;
-                                eprintln!(
-                                    "adreno_phase={phase:?} elapsed={elapsed:?} setup={setup:?}"
-                                );
-                                if wins(total, best) {
-                                    best = total;
-                                    winner = Some(phase);
-                                }
-                            }
-                            Err(e) => eprintln!("adreno_skipped={phase:?} reason={e}"),
-                        }
-                    }
-                    if let Some(phase) = winner
-                        && s.has_accelerator()
-                        && s.check_native_budget().is_ok()
-                    {
-                        s.set_gpu_phases(phase);
-                        eprintln!("selected=adreno phase={phase:?}");
-                        return Ok(Route::Adreno);
-                    }
-                }
-                Err(e) => eprintln!("adreno_skipped={e}"),
-            }
-            if s.has_accelerator() {
-                s.trim();
-            }
-        }
-        if let Some(ids) = verified_htp {
-            // All probe tokens already matched. Reuse the verified result
-            // only when the entire requested answer was covered.
-            eprintln!("selected=htp");
-            return render(s, &ids);
-        }
-        eprintln!("selected=cpu");
-        Ok(Route::Cpu)
-    })();
-    if env::var("ML2_PROFILE").as_deref() != Ok("1") {
-        s.disable_profiling();
-    }
-    match result {
-        Ok(route) => Ok(route),
-        Err(e) => {
-            if s.has_accelerator() {
-                s.trim();
-            }
-            s.check_native_budget().map_err(|e| e.to_string())?;
-            eprintln!("selected=cpu reason={e}");
-            Ok(Route::Cpu)
-        }
-    }
+    Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn strict_threshold() {
-        let cpu = Duration::from_millis(100);
-        assert!(!wins(Duration::from_millis(97), cpu));
-        assert!(wins(Duration::from_millis(96), cpu));
-    }
     #[test]
     fn validate_wire_ids() {
         assert_eq!(parse_ids(b"3 5\n", 2).unwrap(), vec![3, 5]);

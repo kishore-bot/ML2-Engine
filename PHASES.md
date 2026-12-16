@@ -4,7 +4,7 @@
 
 **Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
 
-[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and a read-only device probe. Physical qualification remains open. Phases 67–69 are planned. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and a read-only device probe. Physical qualification remains open. [Phase 67](docs/PHASE_67.md) excludes Hexagon pending matched device evidence. [Phase 68](docs/PHASE_68.md) separates offline CPU calibration from interactive selection. Phase 69 remains open. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -81,16 +81,21 @@ Build a CUDA-like programming model for ML2's own kernels. The new path excludes
 
 ## Phase 67 — Hexagon research
 
-- [ ] Keep the existing QNN runner isolated from the custom GPU runtime. Match source weights and calibration data, then compare logits, masks, positions, clipping and KV updates.
-- [ ] Exercise AR128 prefill, partial tails and the AR1 transition at 127, 128 and 129 tokens. Measure setup and full generation time.
+**[Excluded from auto](docs/PHASE_67.md)** — The previous graph failed all three completion comparisons. No matched physical graph pair was available.
+
+- [x] Keep QNN isolated. Add a [pinned evidence audit](docs/HTP_BUNDLE.md) for source weights, calibration, logits, masking, positions, clipping and KV transfer.
+- [x] Exercise 127, 128 and 129 tokens in host fixtures. Add strict clipping checks, AR128 tracing, teacher forcing and timing through context release.
+- [ ] Collect matched device traces and measure setup, transfer and full generation time before reconsidering the exclusion.
 
 **Exit when** the graph is qualified for a specific model and device or explicitly excluded from automatic routing.
 
 ## Phase 68 — Backend selection
 
-- [ ] Select only qualified routes. Include setup, memory pressure, data movement, synchronization and heat in the decision. Keep calibration off the interactive startup path.
-- [ ] Cache results by model digest, hardware revision, driver, runtime, precision and workload shape. Invalidate stale profiles and retain the tuned CPU baseline.
-- [ ] Fall back before publishing output. If execution fails after partial delivery, resume from verified state or return an interruption without duplicating text.
+**[CPU is the only qualified automatic route](docs/PHASE_68.md)** — Interactive auto skips calibration. On-device speed and thermal behavior remain unverified.
+
+- [x] Check live memory and thermal budgets. Account for setup, execution, transfers and waits. Keep the two experimental backends independently switchable.
+- [x] Cache only CPU decisions by model digest, platform, CPU driver and runtime identity, precision and workload shape. Ignore stale profiles and keep a fixed CPU baseline.
+- [x] Fall back before publishing output. Withhold failed experimental results and interrupt failed streams without replaying text.
 
 **Exit when** the runtime explains every backend choice and can disable each experimental path independently.
 

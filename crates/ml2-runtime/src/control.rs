@@ -61,6 +61,11 @@ impl Control {
         decision.map_err(Error::Stopped)
     }
 
+    pub fn unrestricted(&self) -> bool {
+        self.governor.restrictions() == "none"
+            && (!cfg!(target_os = "android") || self.status == Some(0))
+    }
+
     pub fn report(&self, elapsed: Duration, offset: usize, generated: usize, b: Budget) {
         // Report the actual selected width before each batch, including
         // short-lived transitions between watchdog samples. Never log text.

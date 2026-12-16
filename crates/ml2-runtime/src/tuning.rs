@@ -38,6 +38,7 @@ fn candidates(base: CpuSettings) -> Vec<CpuSettings> {
 #[derive(Default)]
 pub(super) struct Cache {
     base: Option<CpuSettings>,
+    imported: Option<((usize, usize, usize, usize), CpuSettings)>,
     entries: Vec<Sample>,
 }
 struct Sample {
@@ -46,7 +47,11 @@ struct Sample {
     trials: Vec<Trial>,
 }
 impl Cache {
+    pub(super) fn has_imported_profile(&self) -> bool {
+        self.imported.is_some()
+    }
     fn insert(&mut self, base: CpuSettings, sample: Sample) {
+        self.imported = None;
         self.base.get_or_insert(base);
         self.entries.retain(|e| e.shape != sample.shape);
         if self.entries.len() >= 8 {
@@ -61,6 +66,11 @@ impl Cache {
         threads: usize,
         limit: usize,
     ) -> Option<CpuSettings> {
+        if let Some((key, settings)) = self.imported {
+            return (key == (prompt, batch, threads, limit))
+                .then_some(settings)
+                .or(self.base);
+        }
         let shape = (prompt.next_power_of_two(), batch, threads);
         self.entries
             .iter()
@@ -85,11 +95,53 @@ fn choose(trials: &[Trial], observed: usize, requested: usize) -> CpuSettings {
 }
 
 impl Session {
+    /// A profile can only change the two kernel flags tested by calibrate().
+    /// The worker cap, precision, placement and governor remain session-owned.
+    pub fn apply_cpu_profile(
+        &mut self,
+        prompt: usize,
+        limit: usize,
+        split: bool,
+        multi: bool,
+    ) -> Result<(), Error> {
+        if self.has_accelerator() || !self.tuning_unrestricted(prompt, limit)? {
+            return Err(Error::Invalid(
+                "CPU profile needs an unrestricted CPU session",
+            ));
+        }
+        self.reset_tuning();
+        let mut settings = self.model.cpu_selection().settings();
+        self.tuning.base = Some(settings);
+        settings.decode_split = split;
+        settings.multi_token_kernel = multi;
+        self.tuning.imported = Some((
+            (
+                prompt,
+                self.config.batch.min(prompt),
+                self.config.threads,
+                limit,
+            ),
+            settings,
+        ));
+        Ok(())
+    }
+
+    pub fn tuning_platform(&self) -> Option<Vec<String>> {
+        ml2_hardware::snapdragon::tuning_platform()
+    }
+
+    pub fn tuning_unrestricted(&mut self, prompt: usize, limit: usize) -> Result<bool, Error> {
+        Ok(self.phase_threads == [self.config.threads; 2]
+            && self.accelerator_headroom(prompt, limit)?.is_some()
+            && self.control.unrestricted())
+    }
+
     pub(super) fn reset_tuning(&mut self) {
         if let Some(original) = self.tuning.base.take() {
             self.model.set_cpu(original);
         }
         self.tuning.entries.clear();
+        self.tuning.imported = None;
     }
     /// Calibrate an idle CPU-only session. The prompt is evaluated once for
     /// warmup and three times per candidate, with no user-visible token sink.
@@ -119,7 +171,11 @@ impl Session {
             let mut samples = vec![Vec::new(); options.len()];
             let mut run = |settings| -> Result<_, Error> {
                 self.model.set_cpu(settings);
-                let metrics = self.generate(input, limit, cancel, |_| true)?;
+                let mut tokens = Vec::with_capacity(limit);
+                let metrics = self.generate_ids(input, limit, cancel, |id, _| {
+                    tokens.push(id);
+                    true
+                })?;
                 let first = metrics
                     .first_token
                     .ok_or(Error::Invalid("calibration produced no token"))?;
@@ -149,6 +205,7 @@ impl Session {
                         d.logits_hash,
                         metrics.generated,
                         metrics.ended,
+                        tokens,
                     ),
                     Trial {
                         settings,
@@ -176,10 +233,10 @@ impl Session {
                     let first = v[1].first;
                     v.sort_by_key(|t| t.rest);
                     let rest = v[1].rest;
+                    v.sort_by_key(|t| t.elapsed);
                     Trial {
                         first,
                         rest,
-                        elapsed: first + rest,
                         ..v[1]
                     }
                 })
@@ -212,6 +269,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_settings_only_apply_to_the_exact_request() {
+        let base = CpuSettings::default();
+        let faster = CpuSettings {
+            decode_split: !base.decode_split,
+            ..base
+        };
+        let cache = Cache {
+            base: Some(base),
+            imported: Some(((127, 8, 2, 16), faster)),
+            ..Default::default()
+        };
+        assert_eq!(cache.lookup(127, 8, 2, 16), Some(faster));
+        for (n, b, t, l) in [
+            (128, 8, 2, 16),
+            (127, 4, 2, 16),
+            (127, 8, 1, 16),
+            (127, 8, 2, 8),
+        ] {
+            assert_eq!(cache.lookup(n, b, t, l), Some(base));
+        }
+    }
     #[test]
     fn chooses_by_phase_cost_only_for_matching_budgets() {
         let base = CpuSettings {

@@ -21,6 +21,50 @@ fn property_matches(key: &std::ffi::CStr, check: impl FnOnce(&[u8]) -> bool) -> 
 fn matches_soc(check: fn(&[u8]) -> bool) -> bool {
     property_matches(c"ro.soc.model", check)
 }
+
+/// Public build identity for CPU tuning. No device serial or user identifier.
+pub fn tuning_platform() -> Option<Vec<String>> {
+    if !cfg!(target_os = "android") {
+        let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let mut models: Vec<String> = info
+            .lines()
+            .filter_map(|s| {
+                let (key, value) = s.split_once(':')?;
+                matches!(
+                    key.trim(),
+                    "model name"
+                        | "stepping"
+                        | "microcode"
+                        | "CPU implementer"
+                        | "CPU part"
+                        | "CPU variant"
+                        | "CPU revision"
+                        | "Features"
+                        | "flags"
+                )
+                .then(|| format!("{}={}", key.trim(), value.trim()))
+            })
+            .collect();
+        models.sort_unstable();
+        return (!models.is_empty()).then_some(models);
+    }
+    let mut build = Vec::new();
+    for key in [
+        c"ro.soc.model",
+        c"ro.product.model",
+        c"ro.build.display.id",
+        c"ro.vendor.build.version.incremental",
+        c"ro.board.platform",
+    ] {
+        if !property_matches(key, |v| {
+            build.push(String::from_utf8_lossy(v).into_owned());
+            true
+        }) {
+            return None;
+        }
+    }
+    Some(build)
+}
 /// Only reuse the offline CPU decision for this tested device build.
 pub fn measured_cpu_route() -> bool {
     is_sm7635()

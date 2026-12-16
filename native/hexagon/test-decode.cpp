@@ -111,7 +111,7 @@ int main() {
                 assert(token.get<uint32_t>(0) == expected[call]);
                 write(out.slots[0], 7, 5.f);
                 write(out.slots[0], 8, call == 1 ? 4.5f : 5.f);
-                write(out.slots[1], width * 42 + 17, call == 1 ? 40000.f : 0.125f);
+                write(out.slots[1], width * 42 + 17, call == 1 ? 0.26f : 0.125f);
                 ++call;
             };
             rejects([&] { compare(d, {1, 2}, 2, exec); });
@@ -123,7 +123,7 @@ int main() {
             assert(call == 3 && rows.size() == 3 && rows[0].expected == vocab);
             assert(rows[1].best == 7 && rows[1].second == 8 && rows[1].expected == 8);
             assert(rows[1].expected_score == 4.5f && rows[1].best_score == 5.f);
-            assert(rows[1].kv_clipped == 1 && rows[1].kv_max_error == 23616.5);
+            assert(rows[1].kv_clipped == 0 && std::abs(rows[1].kv_max_error - 0.24) < 1e-6);
             assert(rows[1].max_error_plane == 42 && rows[1].blocked_mask == -100);
             assert(rows[2].best == 7 && rows[2].expected == 7 && rows[2].second == 8);
             assert(rows[2].kv_clipped == 0 && rows[2].kv_max_error == 0.125);
@@ -135,12 +135,39 @@ int main() {
         assert(trace.size() == 2 && trace[0].input == 4 && trace[1].input == 7);
         assert(trace[0].expected == vocab && result.ids == Shape({7,7}));
     });
+    for (bool transposed : {false, true}) {
+        Fixture(transposed).run([](Decoder& d, Bindings& in, Bindings& out) {
+            Tensor cache(in, "past"), mask(in, "mask");
+            auto execute = [] {};
+            write(out.slots[1], 0, 11.f);
+            write(out.slots[1], planes * width - 1, 40000.f);
+            rejects([&] { d.step(12, execute); });
+            rejects([&] { compare(d, {12, 1}, 1, execute); });
+            assert(cache.read(0) == 0 && mask.read(0) == -100.f);
+            write(out.slots[1], planes * width - 1, 0.f);
+            write(in.slots[2], 1, 0.f); // Expose a future key before its turn.
+            StepAudit audit;
+            rejects([&] { d.step(12, execute, &audit); });
+            assert(cache.read(0) == 0);
+            write(in.slots[2], 1, -100.f);
+            d.step(12, execute, &audit);
+            assert(audit.position == 0 && cache.read(0) == 11.f);
+        });
+    }
     Fixture bad;
     bad.tensors[1].v1.name = "tokens";
     rejects([&] { bad.run([](auto&...) {}); });
     Fixture range;
     range.tensors[3].v1.quantizeParams.scaleOffsetEncoding.offset = 1;
     rejects([&] { range.run([](auto&...) {}); });
+    Fixture overflow;
+    overflow.tensors[3].v1.quantizeParams.scaleOffsetEncoding.scale = 2.e38f;
+    overflow.run([](Decoder& d, Bindings& in, Bindings& out) {
+        auto exec = [] {};
+        write(out.slots[1], 0, 3.2e38f); // rounds to 2 * scale, beyond FP32
+        rejects([&] { d.step(2, exec); });
+        assert(Tensor(in, "past").read(0) == 0 && Tensor(in, "mask").read(0) == -100.f);
+    });
     Fixture(false, 8192).run([](Decoder& d, Bindings& in, Bindings&) {
         Tensor cache(in, "past");
         assert(d.capacity == 8192 && cache.read(planes * 8191 * width - 1) == 0);

@@ -70,14 +70,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::var_os("ML2_DISABLE").is_some() {
         return Err("ML2_DISABLE requires a build with --features ablation".into());
     }
-    let route = env::var("ML2_BACKEND").unwrap_or_else(|_| "cpu".into());
-    let mut adreno = match env::var("ML2_BACKEND") {
-        Err(env::VarError::NotPresent) => false,
-        Ok(v) if v == "cpu" => false,
-        Ok(v) if v == "adreno" => true,
-        Ok(v) if matches!(v.as_str(), "auto" | "htp" | "hexagon") => false,
-        _ => return Err("ML2_BACKEND must be cpu, auto, adreno or htp".into()),
-    };
+    let routing = routing::Policy::read()?;
+    let route = routing.backend.as_str();
+    let adreno = route == "adreno";
     #[cfg(not(all(feature = "adreno", any(target_os = "linux", target_os = "android"))))]
     if adreno {
         return Err("use a Linux or Android build with --features adreno".into());
@@ -122,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recorder = profile::Recorder {
         threads: cfg.threads,
         load,
-        requested_backend: route.clone(),
+        requested_backend: route.to_owned(),
         enabled: profiling,
         open_io: before_open.map(|c| c.delta()),
     };
@@ -222,25 +217,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args[1] == "stress" && route != "cpu" && route != "adreno" {
         return Err("stress requires a fixed CPU or Adreno route".into());
     }
-    if route == "auto" || route == "htp" || route == "hexagon" {
-        match routing::select(
+    if route == "auto" {
+        routing.auto(
             &mut session,
-            input,
-            limit,
-            &route,
-            cfg.threads,
-            kernels.stream_weights,
-        )? {
-            routing::Route::Cpu => {}
-            routing::Route::Adreno => adreno = true,
-            routing::Route::Htp(bytes) => {
-                let mut out = io::stdout().lock();
-                out.write_all(&bytes)?;
-                writeln!(out)?;
-                return Ok(());
-            }
+            routing::Request {
+                input,
+                limit,
+                config: cfg,
+                kernels,
+                load,
+            },
+        )?;
+        if routing.calibrate {
+            return Ok(());
         }
+    } else if matches!(route, "htp" | "hexagon") {
+        let bytes = routing::htp(&mut session, input, limit)?;
+        let mut out = io::stdout().lock();
+        out.write_all(&bytes)?;
+        writeln!(out)?;
+        return Ok(());
     } else if adreno {
+        session.enable_profiling();
         routing::attach(&mut session)?;
         use ml2_runtime::GpuPhases;
         session.set_gpu_phases(match env::var("ML2_ADRENO_PHASE").as_deref() {
@@ -273,6 +271,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             true
         })?;
+        if adreno {
+            routing::verify_adreno(&session, &m)?;
+        }
         recorder.emit(&session, &m, delivery);
         lifecycle = "reused";
         eprintln!(
@@ -294,11 +295,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut out = io::stdout().lock();
     let mut failure = None;
+    let mut staged = Vec::new();
+    let mut staged_ids = Vec::new();
+    let mut published = false;
     let mut delivery = recorder.begin(lifecycle);
     let mut emit = |piece: &[u8]| {
         if let Some(d) = &mut delivery {
             d.piece(piece);
         }
+        if adreno {
+            staged.extend_from_slice(piece);
+            return true;
+        }
+        published |= !piece.is_empty();
         if let Err(e) = out.write_all(piece).and_then(|_| out.flush()) {
             failure = Some(e);
             return false;
@@ -313,7 +322,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     let mut produce = |session: &mut Session| {
         session.generate_ids(input, limit, &cancel, |id, piece| {
-            if trace_ids {
+            if trace_ids && adreno {
+                staged_ids.push(id);
+            } else if trace_ids {
                 eprintln!("token_id={id}");
             }
             emit(piece)
@@ -329,9 +340,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "ablation"))]
     let result = produce(&mut session);
     if let Some(e) = failure {
+        eprintln!("interrupted=true reason=output_failed retry=false");
         return Err(e.into());
     }
-    let report = result?;
+    let report = result.inspect_err(|_| {
+        if published {
+            eprintln!("interrupted=true reason=generation_failed retry=false");
+        }
+    })?;
+    if adreno {
+        routing::verify_adreno(&session, &report)?;
+        for id in staged_ids {
+            eprintln!("token_id={id}");
+        }
+        out.write_all(&staged)?;
+        out.flush()?;
+        if !staged.is_empty()
+            && let Some(d) = &mut delivery
+        {
+            d.visible();
+        }
+        eprintln!("selected=adreno reason=explicit_experiment");
+    }
     writeln!(out)?;
     if adreno {
         if let (Some(p), Some(d)) = (&report.prefill, &report.decode) {

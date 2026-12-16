@@ -1,9 +1,13 @@
 #pragma once
 #include "tensors.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cinttypes>
+#include <limits>
+#include <span>
 #include <string_view>
 
 namespace ml2 {
@@ -97,6 +101,8 @@ struct Tensor {
         if (strict && (raw != code || (value < 0 && code + offset >= 0)))
             throw std::runtime_error("quantization cannot encode mask or zero");
         T v = static_cast<T>(code);
+        if (!std::isfinite(float(v + offset) * scale))
+            throw std::runtime_error("nonfinite reconstructed tensor value");
         std::memcpy(ptr, &v, sizeof(v));
         return raw != code;
     }
@@ -136,10 +142,29 @@ struct Tensor {
 // Captured only on an explicit diagnostic request. An absent reference is
 // represented by vocab, outside the range of any valid input or output ID.
 struct StepAudit {
+    static constexpr uint64_t basis = 14695981039346656037ULL;
+    static void mix(uint64_t& hash, float value) {
+        for (auto byte : std::bit_cast<std::array<uint8_t, 4>>(value))
+            hash = (hash ^ byte) * 1099511628211ULL;
+    }
     uint32_t position{}, input{}, best{}, second{}, expected = vocab;
     float best_score{}, second_score{}, expected_score{}, blocked_mask{};
     uint32_t kv_clipped{}, max_error_plane{};
     double kv_max_error{};
+    uint32_t ar = 1, call_position{};
+    uint64_t mask_hash{}, logits_hash = basis, delta_hash = basis, kv_hash = basis;
+
+    void cache(float delta, float stored, uint32_t plane) {
+        if (!std::isfinite(stored))
+            throw std::runtime_error("nonfinite KV state");
+        mix(delta_hash, delta);
+        mix(kv_hash, stored);
+        double error = std::abs(double(delta) - stored);
+        if (error > kv_max_error) {
+            kv_max_error = error;
+            max_error_plane = plane;
+        }
+    }
 
     void print(FILE* file) const {
         std::fprintf(file,
@@ -147,12 +172,58 @@ struct StepAudit {
             "blocked_mask=%.9g kv_clipped=%u kv_max_error=%.9g kv_plane=%u",
             position, input, best, best_score, second, second_score,
             double(best_score) - second_score, blocked_mask, kv_clipped, kv_max_error, max_error_plane);
+        std::fprintf(file,
+            " ar=%u call_position=%u mask=%s visible=%u mask_hash=%016" PRIx64
+            " logits_hash=%016" PRIx64 " delta_hash=%016" PRIx64 " kv_hash=%016" PRIx64,
+            ar, call_position, ar == 1 ? "external" : "internal", position + 1,
+            mask_hash, logits_hash, delta_hash, kv_hash);
         if (expected < vocab)
             std::fprintf(file, " expected=%u expected_score=%.9g gap=%.9g match=%d",
                          expected, expected_score, double(best_score) - expected_score, int(best == expected));
         std::fputc('\n', file);
     }
 };
+
+inline uint32_t select_token(const Tensor& logits, uint32_t row, StepAudit* audit) {
+    uint32_t best = 0;
+    float high = -std::numeric_limits<float>::infinity();
+    if (audit) audit->second_score = high;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        float score = logits.read(size_t(row) * vocab + i);
+        if (!std::isfinite(score))
+            throw std::runtime_error("nonfinite logits");
+        if (audit) {
+            StepAudit::mix(audit->logits_hash, score);
+            if (i == audit->expected) audit->expected_score = score;
+            if (score > high) {
+                audit->second = best;
+                audit->second_score = high;
+            } else if (score > audit->second_score) {
+                audit->second_score = score;
+                audit->second = i;
+            }
+        }
+        if (score > high) {
+            high = score;
+            best = i;
+        }
+    }
+    if (audit) {
+        audit->best = best;
+        audit->best_score = high;
+    }
+    return best;
+}
+
+// Neither path may commit a partially converted or saturated cache row.
+inline void stage_value(const Tensor& past, unsigned char* ptr, float value,
+                        uint32_t position, uint32_t plane) {
+    if (!std::isfinite(value))
+        throw std::runtime_error("nonfinite KV output");
+    if (past.encode(ptr, value))
+        throw std::runtime_error("kv_clipped=1 position=" + std::to_string(position) +
+                                 " kv_plane=" + std::to_string(plane));
+}
 
 // Static one-token SmolLM2 graph exported by Ml Engine scripts/htp/export_kv.py.
 // The last mask entry attends to the current token. Only prior slots are cached.
@@ -202,45 +273,24 @@ class Decoder {
         require(input < vocab && used < capacity, "invalid token or KV position");
         std::memcpy(token.slot->bytes.get(), &input, 4);
         std::memcpy(position.slot->bytes.get(), &used, 4);
-        execute();
-        uint32_t best = 0;
-        float high = -std::numeric_limits<float>::infinity();
-        for (uint32_t i = 0; i < vocab; ++i) {
-            float score = logits.read(i);
-            if (!std::isfinite(score))
-                throw std::runtime_error("nonfinite logits");
-            if (score > high) {
-                best = i;
-                high = score;
-            }
-        }
         if (audit) {
             *audit = {};
-            audit->position = used;
+            audit->position = audit->call_position = used;
             audit->input = input;
-            audit->best = best;
-            audit->best_score = high;
             audit->blocked_mask = blocked_mask;
             audit->expected = expected;
-            if (expected < vocab)
-                audit->expected_score = logits.read(expected);
-            audit->second_score = -std::numeric_limits<float>::infinity();
-            for (uint32_t i = 0; i < vocab; ++i) {
-                float score = logits.read(i);
-                if (i != best && score > audit->second_score) {
-                    audit->second_score = score;
-                    audit->second = i;
-                }
+            audit->mask_hash = StepAudit::basis;
+            for (size_t i = 0; i < capacity; ++i) {
+                float value = mask.read(i);
+                if (value != (i < used || i == capacity - 1 ? 0.f : blocked_mask))
+                    throw std::runtime_error("invalid attention mask before AR1 call");
+                StepAudit::mix(audit->mask_hash, value);
             }
         }
-        for (size_t i = 0; i < planes * width; ++i) {
-            float value = delta.read(i);
-            if (!std::isfinite(value))
-                throw std::runtime_error("nonfinite KV output");
-            bool clipped = past.encode(stage.data() + i * past.bytes, value);
-            if (audit && clipped)
-                ++audit->kv_clipped;
-        }
+        execute();
+        uint32_t best = select_token(logits, 0, audit);
+        for (size_t i = 0; i < planes * width; ++i)
+            stage_value(past, stage.data() + i * past.bytes, delta.read(i), used, i / width);
         // Commit only after all outputs pass. No full-cache readback or copy.
         if (used + 1 < capacity) {
             size_t slots = capacity - 1;
@@ -259,11 +309,7 @@ class Decoder {
                 for (size_t i = 0; i < planes * width; ++i) {
                     size_t index = interleaved ? i * slots + used
                                                : (i / width * slots + used) * width + i % width;
-                    double error = std::abs(double(delta.read(i)) - past.read(index));
-                    if (error > audit->kv_max_error) {
-                        audit->kv_max_error = error;
-                        audit->max_error_plane = i / width;
-                    }
+                    audit->cache(delta.read(i), past.read(index), i / width);
                 }
             }
             mask.encode(mask.slot->bytes.get() + used * mask.bytes, 0, true);
@@ -280,8 +326,11 @@ struct Prediction {
 };
 using Clock = std::chrono::steady_clock;
 using Millis = std::chrono::duration<double, std::milli>;
+using Reference = std::span<const uint32_t>;
+
 inline void validate_prompt(const Decoder& decoder, const std::vector<uint32_t>& prompt,
-                            uint32_t limit, const std::vector<uint32_t>& stop) {
+                            uint32_t limit, const std::vector<uint32_t>& stop,
+                            Reference reference = {}) {
     require(limit > 0 && limit <= decoder.capacity && !prompt.empty() &&
                 prompt.size() <= decoder.capacity - limit,
             "context budget exceeded");
@@ -289,23 +338,34 @@ inline void validate_prompt(const Decoder& decoder, const std::vector<uint32_t>&
         require(id < vocab, "invalid prompt token");
     for (auto id : stop)
         require(id < vocab, "invalid EOS token");
+    if (!reference.empty()) {
+        require(reference.size() == limit && stop.empty(), "invalid replay target count");
+        for (auto id : reference)
+            require(id < vocab, "invalid reference token");
+    }
 }
 
 template <class Step>
 Prediction finish_prediction(uint32_t next, uint32_t limit, const std::vector<uint32_t>& stop,
-                             Clock::time_point start, Step& step) {
+                             Clock::time_point start, Step& step, Reference reference) {
     Prediction result;
     result.ids.reserve(limit);
     result.ttft = Millis(Clock::now() - start).count();
-    while (true) {
-        if (std::find(stop.begin(), stop.end(), next) != stop.end()) {
-            result.ended = true;
-            break;
+    if (!reference.empty()) {
+        // Consume the reference even after a mismatch. The final ID is a target only.
+        for (size_t i = 1; i < reference.size(); ++i)
+            step(reference[i - 1], reference[i]);
+    } else {
+        while (true) {
+            if (std::find(stop.begin(), stop.end(), next) != stop.end()) {
+                result.ended = true;
+                break;
+            }
+            result.ids.push_back(next);
+            if (result.ids.size() == limit)
+                break;
+            next = step(next, vocab);
         }
-        result.ids.push_back(next);
-        if (result.ids.size() == limit)
-            break;
-        next = step(next);
     }
     result.elapsed = Millis(Clock::now() - start).count();
     return result;
@@ -314,30 +374,31 @@ Prediction finish_prediction(uint32_t next, uint32_t limit, const std::vector<ui
 template <class Execute>
 Prediction generate(Decoder& decoder, const std::vector<uint32_t>& prompt, uint32_t limit,
                     const std::vector<uint32_t>& stop, Execute execute,
-                    std::vector<StepAudit>* trace = nullptr) {
-    validate_prompt(decoder, prompt, limit, stop);
+                    std::vector<StepAudit>* trace = nullptr, Reference reference = {}) {
+    validate_prompt(decoder, prompt, limit, stop, reference);
     auto start = Clock::now();
     uint32_t next{};
-    auto step = [&](uint32_t id) {
-        return decoder.step(id, execute, trace ? &trace->emplace_back() : nullptr);
+    auto step = [&](uint32_t id, uint32_t expected) {
+        return decoder.step(id, execute, trace ? &trace->emplace_back() : nullptr, expected);
     };
-    for (auto id : prompt)
-        next = step(id);
-    return finish_prediction(next, limit, stop, start, step);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        next = step(prompt[i], i + 1 == prompt.size() && !reference.empty() ? reference.front() : vocab);
+    return finish_prediction(next, limit, stop, start, step, reference);
 }
 
-// Always consume the reference history, even after a prediction mismatch.
-// One ID must follow the prompt. The final ID is a target, never an input.
+inline std::vector<uint32_t> split_reference(std::vector<uint32_t>& ids, uint32_t prompt_length) {
+    require(prompt_length && prompt_length < ids.size(), "expected prompt followed by reference IDs");
+    std::vector<uint32_t> reference(ids.begin() + prompt_length, ids.end());
+    ids.resize(prompt_length);
+    return reference;
+}
+
 template <class Execute>
-std::vector<StepAudit> compare(Decoder& decoder, const std::vector<uint32_t>& ids,
+std::vector<StepAudit> compare(Decoder& decoder, std::vector<uint32_t> ids,
                                uint32_t prompt_length, Execute execute) {
-    require(prompt_length && prompt_length < ids.size() && ids.size() <= decoder.capacity,
-            "expected prompt followed by reference IDs within context");
-    for (auto id : ids)
-        require(id < vocab, "invalid reference token");
-    std::vector<StepAudit> rows(ids.size() - 1);
-    for (size_t i = 0; i < rows.size(); ++i)
-        decoder.step(ids[i], execute, &rows[i], i + 1 >= prompt_length ? ids[i + 1] : vocab);
+    auto reference = split_reference(ids, prompt_length);
+    std::vector<StepAudit> rows;
+    generate(decoder, ids, reference.size(), {}, execute, &rows, reference);
     return rows;
 }
 } // namespace ml2

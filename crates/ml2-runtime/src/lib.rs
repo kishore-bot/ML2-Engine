@@ -390,6 +390,11 @@ impl Session {
             self.control.report(start.elapsed(), 0, 0, budget);
         }
         let workspace_bytes = admitted.workspace;
+        if self.tuning.has_imported_profile()
+            && (!self.control.unrestricted() || self.phase_threads != [cfg.threads; 2])
+        {
+            self.reset_tuning();
+        }
         if let Some(settings) = self.tuning.lookup(ids.len(), batch, budget.threads, limit)
             && settings != self.model.cpu_selection().settings()
         {

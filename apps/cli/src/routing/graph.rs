@@ -12,7 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REJECTED: &str = "dca0aac1bc787b86041fecff3410ef037db5e42aae35dcd438307621575ca264";
 const SMOL: &str = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d";
 struct Context {
     path: PathBuf,
@@ -27,20 +26,17 @@ fn var(name: &str) -> Result<String, String> {
     env::var(name).map_err(|_| format!("missing {name}"))
 }
 impl Context {
-    fn load(prefix: &str, auto: bool, room: Option<u64>) -> Result<Self, String> {
+    fn load(prefix: &str) -> Result<Self, String> {
         let path = PathBuf::from(var(&format!("{prefix}_CONTEXT"))?);
         let graph = var(&format!("{prefix}_GRAPH"))?;
         let expected = var(&format!("{prefix}_CONTEXT_SHA256"))?;
-        if auto && expected.eq_ignore_ascii_case(REJECTED) {
-            return Err("unqualified W8A16 graph".into());
-        }
         if !path.is_absolute() || !path.is_file() || graph.trim().is_empty() {
             return Err("HTP needs an absolute file path and graph name".into());
         }
         let mut f = File::open(&path).map_err(|e| e.to_string())?;
         let bytes = f.metadata().map_err(|e| e.to_string())?.len();
-        if bytes == 0 || room.is_some_and(|n| bytes > n) {
-            return Err("empty HTP context or insufficient available memory".into());
+        if bytes == 0 {
+            return Err("empty HTP context".into());
         }
         let mut sha = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
@@ -63,12 +59,7 @@ impl Context {
     }
 }
 impl Graph {
-    pub(super) fn load(
-        s: &Session,
-        prompt_len: usize,
-        auto: bool,
-        room: Option<u64>,
-    ) -> Result<Self, String> {
+    pub(super) fn load(s: &Session, prompt_len: usize) -> Result<Self, String> {
         let runner = PathBuf::from(var("ML2_HTP_RUNNER")?);
         if !runner.is_absolute() || !runner.is_file() {
             return Err("HTP requires an absolute runner path".into());
@@ -76,7 +67,7 @@ impl Graph {
         if s.model_hash() != SMOL || s.model_hash() != var("ML2_HTP_GGUF_SHA256")? {
             return Err("HTP tokenizer/model mismatch".into());
         }
-        let decode = Context::load("ML2_HTP", auto, room)?;
+        let decode = Context::load("ML2_HTP")?;
         let requested = [
             "ML2_HTP_AR128_CONTEXT",
             "ML2_HTP_AR128_GRAPH",
@@ -85,7 +76,7 @@ impl Graph {
         .iter()
         .any(|name| env::var_os(name).is_some());
         let prefill = if prompt_len >= 128 && requested {
-            Some(Context::load("ML2_HTP_AR128", auto, room)?)
+            Some(Context::load("ML2_HTP_AR128")?)
         } else {
             None
         };
