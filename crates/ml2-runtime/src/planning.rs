@@ -60,10 +60,9 @@ impl Session {
             |b| Ok(self.model.request_workspace(positions, b)?),
         )
     }
-    /// Extra bytes left after the phone reserve and the CPU fallback
-    /// workspace. A restricted governor or missing memory reading prevents
-    /// speculative accelerator setup. The governor still checks each request.
-    pub fn accelerator_headroom(
+    /// Spare memory after reserving the request workspace and device headroom.
+    /// A restricted governor or missing memory reading prevents tuning.
+    pub(super) fn tuning_headroom(
         &mut self,
         prompt: usize,
         limit: usize,
@@ -71,9 +70,9 @@ impl Session {
         let positions = prompt
             .checked_add(limit)
             .filter(|&n| n <= self.config.context)
-            .ok_or(Error::Invalid("invalid accelerator context"))?;
+            .ok_or(Error::Invalid("invalid tuning context"))?;
         if prompt == 0 || limit == 0 {
-            return Err(Error::Invalid("empty accelerator request"));
+            return Err(Error::Invalid("empty tuning request"));
         }
         let budget = self.control.budget()?;
         if budget.threads < self.config.threads || budget.batch < self.config.batch {

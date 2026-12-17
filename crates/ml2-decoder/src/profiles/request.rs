@@ -219,23 +219,9 @@ impl Model {
         self.reader.resident.capacity() as u64
             + self.reader.partial.bytes() as u64
             + self.reader.panels.bytes() as u64
-            + self
-                .reader
-                .accelerator
-                .as_ref()
-                .map_or(0, |gpu| gpu.backend.bytes() as u64)
     }
 
-    /// The backend belongs to this verified model and is dropped on trim.
-    pub fn set_q5_backend(&mut self, backend: Box<dyn super::Q5Backend>) {
-        self.reader.panels.configure(0);
-        self.reader.accelerator = Some(super::accelerator::Accelerator::new(backend));
-    }
-    /// Configure CPU panels independently of the optional accelerator.
     pub fn set_repack_budget(&mut self, bytes: usize) {
-        if bytes != 0 {
-            self.reader.accelerator = None;
-        }
         self.reader.panels.configure(bytes);
     }
 
@@ -304,16 +290,6 @@ impl Model {
         self.reader.begin_request()?;
         let reload_time = self.prepare_request_weights(workspace, reserve_bytes, cancel)?;
         check_cancel(cancel)?;
-        let resident = self.weights_resident();
-        if let Some(gpu) = self.reader.accelerator.as_mut() {
-            gpu.floor = reserve_bytes.max(WEIGHT_HEADROOM).saturating_add(workspace);
-            let remaining = gpu.backend.budget().saturating_sub(gpu.backend.bytes()) as u64;
-            if !resident
-                || available_memory().is_none_or(|free| free < gpu.floor.saturating_add(remaining))
-            {
-                self.reader.accelerator = None;
-            }
-        }
         if self.weights_resident() && self.reader.panels.enabled() {
             self.reader.panels.begin(
                 available_memory(),
@@ -392,13 +368,6 @@ impl Model {
 }
 
 impl RequestContext<'_> {
-    /// Pause dispatch at a completed batch boundary. Keep the device allocation
-    /// visible to accounting, pressure handling and normal request cleanup.
-    pub fn enable_accelerator(&mut self, enabled: bool) {
-        if let Some(gpu) = self.model.reader.accelerator.as_mut() {
-            gpu.enabled = enabled;
-        }
-    }
     pub fn evaluate(&mut self, ids: &[i32]) -> Result<()> {
         self.evaluate_chunk(ids, true)
     }
@@ -542,7 +511,6 @@ impl RequestContext<'_> {
 
 impl Drop for RequestContext<'_> {
     fn drop(&mut self) {
-        self.enable_accelerator(true);
         self.model.reader.clear_head_scratch();
     }
 }

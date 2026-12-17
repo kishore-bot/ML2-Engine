@@ -1,4 +1,4 @@
-"""Benchmark an already authorized Android QDC session. No provisioning or uploads."""
+"""Measure CPU repeatability on an authorized Android QDC session. No provisioning or uploads."""
 import argparse
 import hashlib
 import json
@@ -54,11 +54,11 @@ exit "$rc"
 """
 
 
-def request(args, backend):
+def request(args):
     prompt = args.document if args.document is not None else (b" a"*7168 if args.long else b"The board voted to")
-    command = ["env", "ML2_BACKEND=" + backend, "ML2_PROFILE=1", "ML2_TUNE=0",
+    command = ["env", "ML2_BACKEND=cpu", "ML2_PROFILE=1", "ML2_TUNE=0",
                "ML2_STREAM=0", "ML2_REPACK_MIB=0", "ML2_WARMUPS=0", "ML2_BATCH=32",
-               "ML2_SPLIT_DECODE=1", "ML2_MULTI_TOKEN=1", "ML2_ADRENO_MIB=128",
+               "ML2_SPLIT_DECODE=1", "ML2_MULTI_TOKEN=1",
                args.ml2, args.model, "stress" if args.stress_cpu else "complete", "@stdin", str(args.tokens),
                str(args.threads), str(args.context)]
     limit = 3600 if args.long else 300
@@ -68,7 +68,7 @@ def request(args, backend):
     if job.returncode:
         reason = {42: "battery limit or sensor failure", 124: "deadline or clock failure",
                   125: "session disconnected"}.get(job.returncode, "ADB or inference failed")
-        raise ValueError(f"{backend} failed ({job.returncode}): {reason}")
+        raise ValueError(f"CPU failed ({job.returncode}): {reason}")
     row = common["parse"]("ml2", job.stdout, job.stderr, args)
     if args.long and row["prompt_tokens"] != 7168:
         raise ValueError("expected exactly 7168 prompt tokens")
@@ -83,12 +83,9 @@ def request(args, backend):
     failures = re.findall(r"\baccelerator_failures: (\d+)", log)
     if len(calls) != 2 or failures != ["0", "0"]:
         raise ValueError("missing accelerator counters or execution failure")
-    if backend == "adreno":
-        if calls[1] == 0 or "adreno_attached_after_request=true" not in log.splitlines():
-            raise ValueError("Adreno decode missing or detached")
-    elif any(calls):
+    if any(calls):
         raise ValueError("CPU control used an accelerator")
-    row.update(engine=backend, decode_calls=calls[1], prompt_sha256=hashlib.sha256(prompt).hexdigest())
+    row.update(engine="cpu", decode_calls=calls[1], prompt_sha256=hashlib.sha256(prompt).hexdigest())
     return row
 
 
@@ -102,24 +99,18 @@ def run(args):
         raise ValueError("expected an Android ARM64 device")
     rows = []
     result = dict(device=metadata, workload="7168+1024" if args.long else "short",
-                  requested_sustain=args.sustain, trials=rows, parity=False, sustained_pass=False)
+                  requested_sustain=args.sustain, trials=rows, parity=None, repeatable=False, sustained_pass=False)
     result["input_kind"] = "user_document" if args.document is not None else "synthetic"
     if args.stress_cpu:
-        row = request(args, "cpu")
+        row = request(args)
         rows.append(row)
-        result.update(workload="7168+1024 fixed length, stop IDs masked", parity=None,
+        result.update(workload="7168+1024 fixed length, stop IDs masked",
                       single_request_pass=row["post_first_tokens_s"] >= 4.0)
         return result
-    # Start with the opposite backend to leave the requested sustained run uninterrupted by controls.
-    order = ["adreno", "cpu"] if args.sustain == "cpu" else ["cpu", "adreno"]
-    if args.cpu_only:
-        order = ["cpu","cpu"]
-        result.update(parity=None, repeatable=False)
     baseline = None
     active_ms = 0
     for i in range(128):
-        backend = order[i] if i < 2 else args.sustain
-        row = request(args, backend)
+        row = request(args)
         rows.append(row)
         signature = (row["profile"]["model_sha256"], row["prompt_tokens"],
                      row["sha256"], row["profile"]["logits_hash"])
@@ -127,11 +118,8 @@ def run(args):
             baseline = signature
             continue
         if signature != baseline:
-            raise ValueError("model, length, output or logits parity failed")
-        if args.cpu_only:
-            result["repeatable"] = True
-        else:
-            result["parity"] = True
+            raise ValueError("model, length, output or logits repeatability failed")
+        result["repeatable"] = True
         if not args.sustain:
             return result
         active_ms += row["elapsed_ms"] - row["ttft_ms"]
@@ -154,10 +142,10 @@ def main():
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=2)
     parser.add_argument("--long", action="store_true", help="synthetic SmolLM2 7168+1024")
     parser.add_argument("--stress-cpu", action="store_true", help="single fixed-length CPU stress run with an ablation executable, no quality claim")
-    parser.add_argument("--sustain", choices=("cpu", "adreno"), help="repeat long workload for 30 decode minutes")
+    parser.add_argument("--sustain", choices=("cpu",), help="repeat long workload for 30 decode minutes")
     parser.set_defaults(profile=True, cutoff=42, isolate=None, ablate_arm=False)
     parser.add_argument("--cpu-only", action="store_true",
-                        help="independent CPU sustain trial with a separate CPU repeatability control")
+                        help="compatibility flag for --sustain cpu, which always runs a separate CPU control")
     parser.add_argument("--document", type=Path, help="UTF-8 completion prefix of exactly 7168 model tokens")
     args = parser.parse_args()
     if args.cpu_only and args.sustain != "cpu":

@@ -72,11 +72,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let routing = routing::Policy::read()?;
     let route = routing.backend.as_str();
-    let adreno = route == "adreno";
-    #[cfg(not(all(feature = "adreno", any(target_os = "linux", target_os = "android"))))]
-    if adreno {
-        return Err("use a Linux or Android build with --features adreno".into());
-    }
     let profiling = env::var("ML2_PROFILE").as_deref() == Ok("1");
     let before_open = profiling.then(profile::Counters::sample);
     let start = Instant::now();
@@ -89,9 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if enabled("ML2_ARM_REFERENCE", false) && route != "cpu" {
         return Err("ARM reference arithmetic requires the fixed CPU backend".into());
-    }
-    if adreno && kernels.stream_weights {
-        return Err("Adreno needs resident weights. Disable ML2_STREAM.".into());
     }
     let policy = match env::var("ML2_MEMORY_POLICY").as_deref() {
         Ok("capacity") | Err(env::VarError::NotPresent) => ml2_runtime::MemoryPolicy::Capacity,
@@ -151,9 +143,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse::<usize>()?
             .checked_mul(1 << 20)
             .ok_or("repack size overflow")?;
-        if adreno && bytes != 0 {
-            return Err("Adreno and CPU repacking use exclusive weight caches".into());
-        }
         session.set_repack_budget(bytes);
     }
     if args[2] == "@frames" {
@@ -214,8 +203,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("calibration={report:?}");
     }
     #[cfg(feature = "ablation")]
-    if args[1] == "stress" && route != "cpu" && route != "adreno" {
-        return Err("stress requires a fixed CPU or Adreno route".into());
+    if args[1] == "stress" && route != "cpu" {
+        return Err("stress requires a fixed CPU route".into());
     }
     if route == "auto" {
         routing.auto(
@@ -237,16 +226,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out.write_all(&bytes)?;
         writeln!(out)?;
         return Ok(());
-    } else if adreno {
-        session.enable_profiling();
-        routing::attach(&mut session)?;
-        use ml2_runtime::GpuPhases;
-        session.set_gpu_phases(match env::var("ML2_ADRENO_PHASE").as_deref() {
-            Ok("prefill") => GpuPhases::Prefill,
-            Ok("decode") => GpuPhases::Decode,
-            Ok("both") | Err(env::VarError::NotPresent) => GpuPhases::Both,
-            _ => return Err("ML2_ADRENO_PHASE expects prefill, decode or both".into()),
-        });
     }
     // Reuse only verified weights and session resources. Each request starts
     // with a fresh sequence. Keep stdout reserved for the final completion.
@@ -271,9 +250,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             true
         })?;
-        if adreno {
-            routing::verify_adreno(&session, &m)?;
-        }
         recorder.emit(&session, &m, delivery);
         lifecycle = "reused";
         eprintln!(
@@ -295,17 +271,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut out = io::stdout().lock();
     let mut failure = None;
-    let mut staged = Vec::new();
-    let mut staged_ids = Vec::new();
     let mut published = false;
     let mut delivery = recorder.begin(lifecycle);
     let mut emit = |piece: &[u8]| {
         if let Some(d) = &mut delivery {
             d.piece(piece);
-        }
-        if adreno {
-            staged.extend_from_slice(piece);
-            return true;
         }
         published |= !piece.is_empty();
         if let Err(e) = out.write_all(piece).and_then(|_| out.flush()) {
@@ -322,9 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     let mut produce = |session: &mut Session| {
         session.generate_ids(input, limit, &cancel, |id, piece| {
-            if trace_ids && adreno {
-                staged_ids.push(id);
-            } else if trace_ids {
+            if trace_ids {
                 eprintln!("token_id={id}");
             }
             emit(piece)
@@ -348,34 +316,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("interrupted=true reason=generation_failed retry=false");
         }
     })?;
-    if adreno {
-        routing::verify_adreno(&session, &report)?;
-        for id in staged_ids {
-            eprintln!("token_id={id}");
-        }
-        out.write_all(&staged)?;
-        out.flush()?;
-        if !staged.is_empty()
-            && let Some(d) = &mut delivery
-        {
-            d.visible();
-        }
-        eprintln!("selected=adreno reason=explicit_experiment");
-    }
     writeln!(out)?;
-    if adreno {
-        if let (Some(p), Some(d)) = (&report.prefill, &report.decode) {
-            eprintln!(
-                "adreno_calls={} adreno_failures={}",
-                p.accelerator_calls + d.accelerator_calls,
-                p.accelerator_failures + d.accelerator_failures
-            );
-        }
-        eprintln!(
-            "adreno_attached_after_request={}",
-            session.has_accelerator()
-        );
-    }
     eprintln!("{report:?}");
     recorder.emit(&session, &report, delivery);
     eprintln!("repacked_bytes={}", session.repacked_bytes());

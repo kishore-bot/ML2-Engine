@@ -4,7 +4,7 @@ ML2 loads verified GGUF models and runs completion and chat on ARM64 CPUs. Use t
 
 [Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the Rust runtime, C ABI and C++ connector.
 
-[Phases 58–69](PHASES.md) track implementation through final testing. [Phase 66](docs/PHASE_66.md) adds a CPU kernel simulator, an offline A8xx shader encoder and an optional Adreno access check. The custom path has no OpenCL or Vulkan dependency. The vector-add binary passed offline checks. GPU execution remains disabled. The existing `--adreno` build below uses the earlier OpenCL experiment. [Hexagon](docs/PHASE_67.md) stays experimental. [Auto selection](docs/PHASE_68.md) uses CPU and can reuse offline tuning results.
+[Phases 58–69](PHASES.md) track implementation through final testing. [Phase 66](docs/PHASE_66.md) adds a CPU kernel simulator, an offline A8xx shader encoder and an explicit KGSL memory and command diagnostic. The custom path has no OpenCL or Vulkan dependency. The vector-add binary passed offline checks. GPU inference remains disabled pending on-device verification. [Hexagon](docs/PHASE_67.md) stays experimental. [Auto selection](docs/PHASE_68.md) uses CPU and can reuse offline tuning results.
 
 [Verified loading and execution profiles](docs/PHASES_58_59.md) describe session admission, first-request versus reused weights, the JSON trace and offline regression checks.
 
@@ -26,7 +26,7 @@ The deployment target is Android ARM64 smartphones. Start with the [ARM phone gu
 
 ML2 runs verified GGUF checkpoints with native Rust CPU kernels. The CPU build needs no llama.cpp, ggml, GPU driver or NPU SDK. Models are external.
 
-See [Snapdragon native execution](native/README.md) for ARM64 dispatch, optional Qualcomm Adreno OpenCL projections and the separate Hexagon QNN HTP runner. See [runtime selection and numerical limits](docs/NATIVE_EXECUTION.md) for automatic routing, compressed KV and the optional lookup kernel. See [Nothing Phone (3a) Pro results](docs/SNAPDRAGON_NATIVE.md) for the measured CPU, Adreno and Hexagon paths and outstanding qualification work.
+See [Snapdragon native execution](native/README.md) for ARM64 dispatch, the Adreno command diagnostic and the separate Hexagon QNN HTP runner. See [runtime selection and numerical limits](docs/NATIVE_EXECUTION.md) for automatic routing, compressed KV and the optional lookup kernel. See [Nothing Phone (3a) Pro results](docs/SNAPDRAGON_NATIVE.md) for the measured CPU, Adreno and Hexagon paths and outstanding qualification work.
 
 See [phases 33-42](docs/PHASES_33_42.md) for current Snapdragon defaults, reusable sessions and remaining qualification work.
 
@@ -36,7 +36,6 @@ See [phases 43-52](docs/PHASES_43_52.md) for token replay, the two-model x86 com
 
 ~~~sh
 bash scripts/android-arm64.sh
-bash scripts/android-arm64.sh --adreno
 bash scripts/verify-arm-phone.sh
 ~~~
 

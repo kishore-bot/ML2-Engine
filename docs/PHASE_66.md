@@ -1,6 +1,6 @@
 # Phase 66 — Custom Adreno compute runtime
 
-**Status on 2026-12-16** — The [Rust compute crate](../crates/ml2-compute) runs integer kernels in a CPU simulator and emits A8xx machine code for offline validation. The connector can check device access on demand. No phone was attached during verification. Adreno execution remains disabled and model inference stays on its existing CPU path. This crate has no external dependencies.
+**Status on 2026-12-16** — The [Rust compute crate](../crates/ml2-compute) runs integer kernels in a CPU simulator and emits A8xx machine code for offline validation. The connector has separate read-only and write diagnostics. No phone was attached during verification. Adreno inference remains disabled and model inference stays on its existing CPU path. This crate has no external dependencies.
 
 ## Check device access from the connector
 
@@ -19,6 +19,21 @@ The [Adreno property handler](https://github.com/NothingOSS/android_kernel_msm-6
 | `UNVERIFIED` | The node opened. Check `identity.infoError` and `identity.versionError` individually. A successful lookup supplies `deviceId` and `chipId` or the `compatibility` tuple. No result establishes command submission. |
 
 In C, initialize `ml2_gpu_probe probe = { .size = sizeof(probe), .version = ML2_ABI_VERSION };` and call `ml2_gpu_probe_v1(&probe)`. On `ML2_OK`, read `probe.access` and use `label_length` for the optional label. For `ML2_GPU_UNVERIFIED` check `info_error` and `version_error`. Zero indicates success, positive values are OS errors and −1 indicates an invalid response. Other access states skip both queries.
+
+## Explicit command submission diagnostic
+
+The [Rust diagnostic](../crates/ml2-compute/src/device/submission.rs) and [Android binding](../crates/ml2-compute/src/device/submission/android.rs) implement one fixed command. Neither accepts a command stream or GPU address from the caller. The normal model path and read-only probe never invoke it. The legacy OpenCL backend, feature flag, device tests and build commands have been removed.
+
+1. Open the character device for reading and writing. Check both properties on that descriptor. Restrict this experiment to raw chip ID `0x44010000` from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. This is a candidate ID. The phone may report a different revision. A display label alone cannot enable the test.
+2. Allocate a writable result page and a GPU-read-only command page with [GPUMEM_ALLOC_ID](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c). Use the actual CPU page size and each returned mapping footprint. Reject unexpected cache modes, sizes and addresses.
+3. Create a context with per-context timestamps. Submit a 16-byte [PM4 type 7 packet](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_pm4types.h) using KGSL GPU_COMMAND. The [Gen8 memory write](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_ringbuffer.c) targets the second word of the result page. Wait for the returned timestamp with a 2,000 ms timeout. No command is retried on failure.
+4. Require the expected word and all three guard words. Detach the context before releasing mappings and allocations. Driver cleanup may take longer than the wait. Failed cleanup prevents success. If both completion and context teardown are uncertain, leave allocation teardown to the driver.
+
+Use `Ml2Model.checkAdrenoSubmission()` from a worker in the intended application process. The C equivalent is `ml2_gpu_check_submission_v1` with a size- and version-initialized `ml2_gpu_submission`. Check both the ABI return value and the stage. Only stage 0 reports verified marker completion. Other stages indicate unsupported platform, open, identity, allocation, mapping, context creation, submission, wait, readback or cleanup failure.
+
+For an independent shell check, build with `bash scripts/verify-arm-phone.sh`. The script leaves `target/arm-phone/kgsl_marker` on the host. Once deployed, run `./kgsl_marker --submit-marker` under ordinary shell permissions. Record the status, raw identity, Android build and kernel version. A successful result verifies one command-processor write in that process. It does not verify shader dispatch, model execution, speed or application permissions.
+
+Host and emulated ARM tests use a fake driver to check packet parity, 64-bit addressing, guard corruption, timeout handling and resource release. The standalone host command reports unsupported platform. The Android ARM64 build and C layout assertions passed. No physical result is available.
 
 ### Check the ARM64 interface layout
 
@@ -91,6 +106,6 @@ The last command deliberately exits with failure while the device target is unsu
 
 ## Remaining device work
 
-Record the phone build, kernel version and connector result under ordinary permissions. Obtain matching interface documentation and establish the exact GPU revision before attempting to use the experimental image. Confirm the dispatch state and synchronization rules for that revision. Verify context creation, memory allocation and mapping, submission, completion and cleanup on that device. If access or documentation is unavailable, record the limitation and keep the GPU disabled.
+Record the phone build, kernel version and connector result under ordinary permissions. Obtain matching interface documentation and establish the exact GPU revision before attempting to use the experimental image. Confirm the dispatch state and synchronization rules for that revision. Run the fixed marker diagnostic in the connector process to verify context creation, memory allocation and mapping, submission, completion and cleanup on that device. If access or documentation is unavailable, record the limitation and keep the GPU disabled.
 
 Require confirmed device execution with fallback disabled on the same vector lengths and guard checks before adding inference kernels. The [phase checklist](../PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.

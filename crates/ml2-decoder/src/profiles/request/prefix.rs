@@ -53,7 +53,6 @@ impl<'a> RequestContext<'a> {
             || ids.is_empty()
             || ids.len() >= self.context
             || !ids.len().is_multiple_of(self.batch)
-            || self.model.has_accelerator()
             || self
                 .states
                 .iter()

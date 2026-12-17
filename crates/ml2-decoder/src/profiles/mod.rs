@@ -1,8 +1,6 @@
 //! Streaming CPU reference for digest-verified plain text checkpoints.
-mod accelerator;
 mod attention;
 mod audit;
-pub use accelerator::Q5Backend;
 mod cache;
 mod document;
 mod fusion;
@@ -390,7 +388,7 @@ impl Model {
             if first < z.len() {
                 self.linear(layer.query, &z[first..], &mut queries[first..])?;
             }
-        } else if !self.overlap_qkv(layer, z, queries, keys, values)? {
+        } else {
             self.reader.project_qkv(
                 &mut self.pool,
                 [layer.query, layer.key, layer.value],
@@ -571,9 +569,6 @@ impl Model {
     pub fn phase_timing_enabled(&self) -> bool {
         self.reader.timer.enabled
     }
-    pub fn has_accelerator(&self) -> bool {
-        self.reader.accelerator.is_some()
-    }
     pub fn disable_phase_timing(&mut self) {
         self.reader.timer.enabled = false;
         self.pool.timing = None;
@@ -590,14 +585,6 @@ impl Model {
         // Stream the rest of this request. A later one may read them again.
         if available.unwrap_or(0) < (512 << 20) {
             self.reader.discard_resident();
-        }
-        if self
-            .reader
-            .accelerator
-            .as_ref()
-            .is_some_and(|gpu| available.is_none_or(|n| (n as u64) < gpu.floor))
-        {
-            self.reader.accelerator = None;
         }
         self.reader.partial.pressure(available);
         self.reader.panels.pressure(available);
@@ -629,10 +616,7 @@ impl Model {
             m.tokens += ids.len() as u64;
             m.embedding += t.elapsed();
         }
-        let allow_prune = self.prune_last
-            && !self.audit
-            && self.reader.accelerator.is_none()
-            && !self.reader.ggml_repack;
+        let allow_prune = self.prune_last && !self.audit && !self.reader.ggml_repack;
         if self.audit {
             audit::row(0, "input", &x[ids.len() - 1])?;
         }
@@ -735,9 +719,7 @@ impl Model {
                 }
             }
             if self.audit {
-                if self.reader.accelerator.is_none() {
-                    audit::row(i, "swiglu", &gate[gate.len() - 1])?;
-                }
+                audit::row(i, "swiglu", &gate[gate.len() - 1])?;
                 audit::row(i, "ffn", &x[x.len() - 1])?;
             }
         }

@@ -190,6 +190,43 @@ pub unsafe extern "C" fn ml2_gpu_probe_v1(out: *mut GpuProbe) -> i32 {
     })
 }
 
+#[repr(C)]
+pub struct GpuSubmission {
+    pub size: u32,
+    pub version: u32,
+    pub stage: u32,
+    pub os_error: i32,
+    pub chip_id: u32,
+    pub timestamp: u32,
+}
+
+/// Explicitly test one command-processor write independently of model routing.
+/// # Safety
+/// Provide a writable GpuSubmission with size and version initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_gpu_check_submission_v1(out: *mut GpuSubmission) -> i32 {
+    boundary(|| {
+        unsafe {
+            check(out)?;
+        }
+        let (stage, os_error, chip_id, timestamp) = match ml2_compute::device::check_submission() {
+            Ok(s) => (0, 0, s.chip_id, s.timestamp),
+            Err(e) => (e.stage as u32, e.errno, 0, 0),
+        };
+        unsafe {
+            out.write(GpuSubmission {
+                size: size_of::<GpuSubmission>() as u32,
+                version: VERSION,
+                stage,
+                os_error,
+                chip_id,
+                timestamp,
+            });
+        }
+        Ok(())
+    })
+}
+
 /// Start verification on a dedicated session owner.
 /// # Safety
 /// Supply valid non-overlapping typed objects and length readable path bytes.

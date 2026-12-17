@@ -8,8 +8,6 @@ rust-version.workspace = true
 serde_json = "1"
 sha2 = "0.11"
 ml2-runtime = { path = "../../crates/ml2-runtime" }
-ml2-adreno = { path = "../../native/adreno", optional = true }
 
 [features]
-adreno = ["dep:ml2-adreno"]
 ablation = ["ml2-runtime/ablation"]

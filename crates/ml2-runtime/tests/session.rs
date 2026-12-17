@@ -188,49 +188,7 @@ fn split_and_tiled_greedy_match_full_logits_across_batches() {
 
 #[test]
 #[ignore = "requires ML2_SMOL"]
-fn panel_budget_trim_stream_and_backend_failure() {
-    struct Wrong(u8);
-    impl ml2_runtime::Q5Backend for Wrong {
-        fn start(&mut self, _: usize, _: &[u8], _: &[f32], _: usize) -> Result<bool, String> {
-            Ok(self.0 == 1)
-        }
-        fn finish(&mut self, out: &mut [f32]) -> Result<(), String> {
-            out.fill(123.);
-            Err("injected failure".into())
-        }
-        fn swiglu(
-            &mut self,
-            _: [usize; 2],
-            _: [&[u8]; 2],
-            _: &[f32],
-            out: &mut [f32],
-        ) -> Result<bool, String> {
-            if self.0 != 2 {
-                return Ok(false);
-            }
-            out.fill(123.);
-            Ok(true)
-        }
-        fn budget(&self) -> usize {
-            1024
-        }
-        fn bytes(&self) -> usize {
-            0
-        }
-        fn project(
-            &mut self,
-            _: usize,
-            _: &[u8],
-            _: &[f32],
-            out: &mut [f32],
-        ) -> Result<bool, String> {
-            if self.0 != 0 {
-                return Ok(false);
-            }
-            out.fill(123.);
-            Ok(true)
-        }
-    }
+fn panel_budget_trim_stream() {
     let path = std::env::var_os("ML2_SMOL").unwrap();
     let cfg = Config {
         threads: 2,
@@ -256,46 +214,19 @@ fn panel_budget_trim_stream_and_backend_failure() {
             m.prefill.unwrap().logits_hash,
             m.decode.unwrap().logits_hash,
             m.decode.unwrap(),
-            m.prefill.unwrap().accelerator_failures,
         )
     };
     let mut s = Session::open(&path, cfg).unwrap();
     s.enable_profiling();
     let oracle = generate(&mut s);
     let verify = |s: &mut Session| {
-        let (text, pre, dec, profile, failures) = generate(s);
+        let (text, pre, dec, profile) = generate(s);
         assert_eq!(text, oracle.0);
         assert_eq!((pre, dec), (oracle.1, oracle.2));
-        (profile, failures + profile.accelerator_failures)
+        profile
     };
-    // Dispatch by phase, even when the last prefill FFN is a single row.
-    for (phase, pre, dec) in [
-        (ml2_runtime::GpuPhases::Decode, 0, 1),
-        (ml2_runtime::GpuPhases::Prefill, 1, 0),
-    ] {
-        s.set_q5_backend(Box::new(Wrong(0)));
-        s.set_gpu_phases(phase);
-        let m = s
-            .generate(
-                Input::Completion("The board voted to"),
-                2,
-                &AtomicBool::new(false),
-                |_| true,
-            )
-            .unwrap();
-        assert_eq!(m.prefill.unwrap().accelerator_failures, pre);
-        assert_eq!(m.decode.unwrap().accelerator_failures, dec);
-        assert!(!s.has_accelerator());
-    }
-    // The last prompt FFN is already a one-row dispatch. A rejected
-    // backend must be disabled exactly once across the whole request.
-    for mode in 0..3 {
-        s.set_q5_backend(Box::new(Wrong(mode)));
-        assert_eq!(verify(&mut s).1, 1);
-        assert_eq!(verify(&mut s).1, 0);
-    }
     s.set_repack_budget(8 << 20);
-    assert!(verify(&mut s).0.panel_calls > 0);
+    assert!(verify(&mut s).panel_calls > 0);
     let bytes = s.repacked_bytes();
     assert!((1..=8 << 20).contains(&bytes));
     verify(&mut s);
@@ -314,7 +245,7 @@ fn panel_budget_trim_stream_and_backend_failure() {
     .unwrap();
     s.set_repack_budget(8 << 20);
     s.enable_profiling();
-    assert_eq!(verify(&mut s).0.panel_calls, 0);
+    assert_eq!(verify(&mut s).panel_calls, 0);
     assert_eq!(s.repacked_bytes(), 0);
 }
 

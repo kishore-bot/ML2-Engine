@@ -27,7 +27,7 @@ fingerprint() {
     "$profdata" --version
     "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" --version
     sha256sum Cargo.toml Cargo.lock scripts/android-pgo.sh scripts/android-pgo-train.py scripts/qdc-bench.py
-    find apps crates native/adreno -type f \( -name '*.rs' -o -name Cargo.toml -o -name '*.cl' \) -print0 |
+    find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
         LC_ALL=C sort -z | xargs -0 sha256sum
 }
 
@@ -40,7 +40,7 @@ build() {
 }
 
 if [[ $1 == instrument ]]; then
-    [[ $out != */apps/* && $out != */crates/* && $out != */native/adreno/* ]] ||
+    [[ $out != */apps/* && $out != */crates/* ]] ||
         { echo "keep PGO output out of source trees" >&2; exit 2; }
     mkdir -- "$out"
     fingerprint >"$out/build.txt"

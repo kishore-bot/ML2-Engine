@@ -85,7 +85,6 @@ fn key(
         let Some(name) = name.to_str() else { continue };
         if name.starts_with("ML2_")
             && !name.starts_with("ML2_HTP_")
-            && !name.starts_with("ML2_ADRENO_")
             && !matches!(
                 name,
                 "ML2_CALIBRATE"

@@ -6,9 +6,8 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK/toolchains/llvm/p
 flags=()
 case "${1:-}" in
   "") ;;
-  --adreno) flags=(--features adreno --target-dir "${CARGO_TARGET_DIR:-target}/adreno") ;;
   --ablation) flags=(--features ablation --target-dir "${CARGO_TARGET_DIR:-target}/ablation") ;;
-  *) echo "usage: android-arm64.sh [--ablation|--adreno]" >&2; exit 2 ;;
+  *) echo "usage: android-arm64.sh [--ablation]" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then echo "unexpected arguments" >&2; exit 2; fi
 cargo build --locked --release -p ml2 --target aarch64-linux-android "${flags[@]}"

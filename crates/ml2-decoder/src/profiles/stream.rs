@@ -76,7 +76,6 @@ pub(super) struct Reader {
     pub(super) ggml_repack: bool,
     pub(super) resident: Vec<u8>,
     pub(super) partial: super::residency::Residency,
-    pub(super) accelerator: Option<super::accelerator::Accelerator>,
     pub(super) panels: super::repack::Panels,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
@@ -93,10 +92,19 @@ pub(super) struct Reader {
 }
 impl Reader {
     pub(super) fn discard_resident(&mut self) {
-        self.accelerator = None;
         self.panels.clear();
         self.partial.clear();
         self.resident = Vec::new();
+    }
+    pub(super) fn resident_rows(&self, s: Span) -> Result<&[u8], String> {
+        let end = s
+            .rows
+            .checked_mul(s.stride)
+            .and_then(|n| s.start.checked_add(n))
+            .ok_or("matrix extent overflow")?;
+        self.resident
+            .get(s.start..end)
+            .ok_or_else(|| "short matrix".into())
     }
     #[cfg(test)]
     fn new(mut file: impl Read + Seek + Send + 'static, tile: usize) -> Result<Self, String> {
@@ -143,7 +151,6 @@ impl Reader {
             ggml_repack: false,
             resident: Vec::new(),
             partial: Default::default(),
-            accelerator: None,
             panels: Default::default(),
             jobs,
             done,
@@ -354,70 +361,6 @@ impl Reader {
         {
             return Err("projection batch shape mismatch".into());
         }
-        if inputs.len() > 1
-            && !self.ggml_repack
-            && let Some(gpu) = self.accelerator.as_mut().filter(|gpu| gpu.enabled)
-            && gpu.backend.supports_group(false)
-        {
-            let start = self.timer.start();
-            match gpu.group(s, None, &self.resident, inputs) {
-                Ok(Some(scores)) => {
-                    for (y, row) in out.iter_mut().zip(scores.chunks_exact(s.rows)) {
-                        for (dst, &v) in y.iter_mut().zip(row) {
-                            *dst = update(*dst, v);
-                        }
-                    }
-                    let p = &mut self.timer.phases;
-                    let elapsed = since(start);
-                    p.accelerator_calls += 1;
-                    p.accelerator_time += elapsed;
-                    p.q4k_gpu_calls += usize::from(s.kind == Kind::Q4K);
-                    p.q6k_gpu_calls += usize::from(s.kind == Kind::Q6K);
-                    p.projection += elapsed;
-                    p.projection_bytes += (s.rows * s.stride) as u64;
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.timer.phases.accelerator_failures += 1;
-                    self.accelerator = None;
-                }
-            }
-        }
-        if let [x] = inputs
-            && (s.kind == Kind::Q5_0 || (matches!(s.kind, Kind::Q4K | Kind::Q6K) && s.cols >= 4096))
-            && let Some(gpu) = self.accelerator.as_mut().filter(|gpu| gpu.enabled)
-        {
-            let start = self.timer.start();
-            let projected = if s.kind == Kind::Q5_0 {
-                gpu.project(s, &self.resident, x)
-            } else {
-                gpu.project_k(s, &self.resident, x)
-            };
-            match projected {
-                Ok(Some(scores)) => {
-                    for (y, &score) in out[0].iter_mut().zip(scores) {
-                        *y = update(*y, score);
-                    }
-                    if start.is_some() {
-                        let p = &mut self.timer.phases;
-                        let elapsed = since(start);
-                        p.accelerator_time += elapsed;
-                        p.accelerator_calls += 1;
-                        p.q4k_gpu_calls += usize::from(s.kind == Kind::Q4K);
-                        p.q6k_gpu_calls += usize::from(s.kind == Kind::Q6K);
-                        p.projection += elapsed;
-                        p.projection_bytes += (s.rows * s.stride) as u64;
-                    }
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    self.timer.phases.accelerator_failures += 1;
-                    self.accelerator = None;
-                }
-            }
-        }
         if let [x] = inputs
             && s.kind == Kind::Q5_0
             && self.panels.enabled()
@@ -487,10 +430,9 @@ impl Reader {
                 y.resize(s.rows, 0.);
             }
         }
-        // The Q5_0 accelerator and repacked panels have their own decode
-        // routes. Never silently replace them with a regular CPU projection.
+        // Repacked Q5_0 panels have their own decode path.
         let special = inputs.len() == 1
-            && (self.accelerator.as_ref().is_some_and(|gpu| gpu.enabled) || self.panels.enabled())
+            && self.panels.enabled()
             && spans.iter().any(|s| s.kind == Kind::Q5_0);
         let uses_k_blocks = |s: Span| match s.kind {
             Kind::Q4_0 | Kind::Q4_1 | Kind::IQ4NL | Kind::Q5_0 | Kind::Q8_0 => Some(false),
@@ -514,7 +456,6 @@ impl Reader {
             && pool.config.split_decode
             && pool.threads() > 1
             && !self.resident.is_empty()
-            && self.accelerator.is_none()
             && !self.ggml_repack
             && !self.panels.enabled()
             && spans
@@ -554,7 +495,7 @@ impl Reader {
             if s.stride == 0 || s.stride > self.tile || s.rows == 0 {
                 return Err("invalid tile range".into());
             }
-            let weights = super::accelerator::rows(&self.resident, s)?;
+            let weights = self.resident_rows(s)?;
             let chunk = projection_chunk(s.rows, threads, false, false);
             for (w, y) in weights
                 .chunks(chunk * s.stride)
@@ -1651,7 +1592,7 @@ mod tests {
     }
     #[test]
     fn failed_consumer_and_short_read_leave_no_pending_tiles() {
-        // A test binary can be relinked while a long accelerator suite runs.
+        // A test binary can be relinked while a long suite runs.
         // Keep the source immutable and exercise the actual prefetch worker.
         let end = 2 * 65536;
         let file = std::io::Cursor::new(vec![0x47u8; end]);

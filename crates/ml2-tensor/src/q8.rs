@@ -1,4 +1,4 @@
-//! Q8_0 blocks for CPU and GPU projections. No per-row heap allocation.
+//! Q8_0 blocks for CPU projections. No per-row heap allocation.
 #![forbid(unsafe_code)]
 
 /// Nonnegative finite FP32 to IEEE binary16, ties to even. The subnormal

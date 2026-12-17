@@ -62,14 +62,11 @@ pub struct Phases {
     /// Panel lookup and first-use conversion, included in projection.
     pub repack: Duration,
     pub panel_calls: usize,
-    pub q4k_gpu_calls: usize,
-    pub q6k_gpu_calls: usize,
-    pub cooperative_calls: usize,
     pub shared_qkv_calls: usize,
     /// Shared QKV calls published as a single CPU worker job.
     pub fused_qkv_calls: usize,
     pub fused_cpu_calls: usize,
-    pub fused_gpu_calls: usize,
+    /// Retained in profiling output for the CPU qualification checks.
     pub accelerator_calls: usize,
     pub accelerator_failures: usize,
     pub accelerator_time: Duration,

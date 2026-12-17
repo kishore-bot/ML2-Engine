@@ -97,23 +97,6 @@ impl PackedK {
         Ok((values, scale))
     }
 
-    /// Pack directly into GPU activation storage, with no CPU
-    /// group sums or padding. Each 260-byte block is one little-endian f32
-    /// scale followed by 256 signed bytes. Discard the output on error.
-    pub fn pack_gpu(x: &[f32], dst: &mut [u8]) -> Result<(), &'static str> {
-        let chunks = Self::input_blocks(x)?;
-        let (out, tail) = dst.as_chunks_mut::<260>();
-        if !tail.is_empty() || out.len() != chunks.len() {
-            return Err("invalid Q8_K GPU destination length");
-        }
-        for (block, chunk) in out.iter_mut().zip(chunks) {
-            let (values, scale) = Self::quantize_block(chunk)?;
-            block[..4].copy_from_slice(&scale.to_le_bytes());
-            block[4..].copy_from_slice(&values.map(|v| v as u8));
-        }
-        Ok(())
-    }
-
     pub fn new(x: &[f32]) -> Result<Self, &'static str> {
         let chunks = Self::input_blocks(x)?;
         let count = chunks.len();
@@ -534,42 +517,6 @@ mod tests {
         let run = |q4| reference_affine(q4, 1000.1, 0.07821, 0.00123, 821259, 172433).to_bits();
         assert_eq!(run(true), 0x477d_faad);
         assert_eq!(run(false), 0x477d_faae);
-    }
-
-    #[test]
-    fn gpu_activation_blocks_match_cpu_and_preserve_bounds() {
-        let mut x = [0.0; 4 * 256];
-        x[..8].copy_from_slice(&[-127., 127., -0.5, 0.5, -1.5, 1.5, -2.5, 2.5]);
-        x[256..260].copy_from_slice(&[127., -127., 125., -126.]);
-        for (i, v) in x[768..].iter_mut().enumerate() {
-            *v = (i as f32 * 0.7).cos() * 12.3;
-        }
-        let cpu = PackedK::new(&x).unwrap();
-        let mut bytes = [0xaa; 4 * 260 + 2];
-        let dst = &mut bytes[1..=4 * 260];
-        PackedK::pack_gpu(&x, dst).unwrap();
-        for (block, expected) in dst.as_chunks::<260>().0.iter().zip(cpu.blocks()) {
-            assert_eq!(&block[..4], &expected.scale.to_le_bytes());
-            assert_eq!(&block[4..], &expected.values.map(|v| v as u8));
-        }
-        assert_eq!(&dst[4..12], &[129, 127, 0, 0, 254, 2, 254, 2]);
-        assert_eq!(bytes[0], 0xaa);
-        assert_eq!(bytes[4 * 260 + 1], 0xaa);
-    }
-
-    #[test]
-    fn gpu_activation_rejects_bad_input_and_size() {
-        for len in [0, 259, 261, 520] {
-            let mut dst = vec![0xab; len];
-            assert!(PackedK::pack_gpu(&[1.; 256], &mut dst).is_err());
-            assert!(dst.iter().all(|&b| b == 0xab));
-        }
-        for len in [0, 255, 257, 512] {
-            assert!(PackedK::pack_gpu(&vec![1.; len], &mut [0; 260]).is_err());
-        }
-        for value in [f32::INFINITY, f32::NAN, f32::from_bits(1)] {
-            assert!(PackedK::pack_gpu(&[value; 256], &mut [0; 260]).is_err());
-        }
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]

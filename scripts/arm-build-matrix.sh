@@ -20,7 +20,7 @@ unset CARGO_PROFILE_THIN_LTO CARGO_PROFILE_FAT_LTO
 for tool in "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" "$tc/llvm-objdump"; do
     [[ -x $tool ]] || { echo "missing Android tool $tool" >&2; exit 2; }
 done
-for source in apps crates native/adreno; do
+for source in apps crates; do
     [[ $out != "$PWD/$source" && $out != "$PWD/$source/"* ]] ||
         { echo "choose a directory outside the source trees" >&2; exit 2; }
 done
@@ -29,12 +29,12 @@ mkdir "$out/src"
 # Use one immutable workspace copy. Concurrent edits cannot skew later variants.
 inputs() {
     sha256sum Cargo.lock Cargo.toml
-    find apps crates native/adreno -type f \( -name '*.rs' -o -name Cargo.toml -o -name '*.cl' \) -print0 |
+    find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
         sort -z | xargs -0 sha256sum
 }
 inputs > "$out/source.sha256"
 cp --parents Cargo.lock Cargo.toml "$out/src"
-find apps crates native/adreno -type f \( -name '*.rs' -o -name Cargo.toml -o -name '*.cl' \) \
+find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) \
     -exec cp --parents -t "$out/src" -- {} +
 sha256sum scripts/arm-build-matrix.sh > "$out/helper.sha256"
 cd "$out/src"

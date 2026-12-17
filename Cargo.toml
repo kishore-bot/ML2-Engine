@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ml2-hardware", "crates/ml2-tensor", "crates/ml2-policy", "crates/ml2-decoder", "crates/ml2-runtime", "crates/ml2-ffi", "crates/ml2-compute", "apps/cli", "native/adreno"]
+members = ["crates/ml2-hardware", "crates/ml2-tensor", "crates/ml2-policy", "crates/ml2-decoder", "crates/ml2-runtime", "crates/ml2-ffi", "crates/ml2-compute", "apps/cli"]
 
 [workspace.package]
 version = "0.1.0"

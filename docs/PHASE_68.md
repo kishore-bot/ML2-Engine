@@ -1,13 +1,13 @@
 # Phase 68 — Backend selection
 
-**Decision on 2026-12-17** — The only qualified automatic route is CPU. [Custom Adreno](PHASE_66.md) has an offline shader and no verified dispatch. The older OpenCL experiment remains explicit. [Hexagon](PHASE_67.md) is excluded. The Rust session and model connector retain their CPU defaults.
+**Decision on 2026-12-17** — The only qualified automatic route is CPU. [Custom Adreno](PHASE_66.md) has an offline shader and a separate command diagnostic. The OpenCL backend was removed. [Hexagon](PHASE_67.md) is excluded. The Rust session and model connector retain their CPU defaults.
 
 | CLI setting | Behavior |
 |---|---|
 | `ML2_BACKEND=cpu` or unset | Run the fixed CPU policy. No route cache or accelerator setup. |
 | `ML2_BACKEND=auto` | Use a matching CPU profile when configured. Otherwise use the existing CPU settings. No native graph reads, child processes, driver attachment or prompt calibration. |
 | `ML2_BACKEND=htp` or `hexagon` | Explicit standalone QNN experiment. Check context digests, buffer the result and require a successful child exit. |
-| `ML2_BACKEND=adreno` | Explicit legacy experiment requiring an Adreno build. Publish after checking attachment, requested dispatch and failure counters. |
+| `ML2_BACKEND=adreno` | Reject before opening the model. A verified marker alone cannot qualify inference. |
 
 Set `ML2_DISABLE_HTP=1` or `ML2_DISABLE_ADRENO=1` independently. Explicit requests for a disabled backend fail before loading a model. Automatic selection reports exclusions and the CPU choice on stderr. The experimental switches do not change the offline shader encoder.
 

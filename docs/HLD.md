@@ -4,7 +4,6 @@ ML2 answers one completion or single-turn chat request at a time. The design opt
 
 ~~~text
 apps/cli
-  -> ml2-adreno    optional session backend through Qualcomm OpenCL
   -> ml2-runtime   session lifetime, cancellation, sampling, timing
        -> ml2-policy    fresh readings, admission limits, hysteresis
        -> ml2-hardware  CPU selection and Android thermal status
@@ -13,11 +12,14 @@ apps/cli
             -> ml2-tensor    GGUF, quantization and CPU kernels
                  -> ml2-hardware   topology and CPU capabilities
 
+ml2-ffi
+  -> ml2-compute   explicit KGSL checks, separate from model routing
+
 native/hexagon/ml2-htp
   -> QNN System and QNN HTP    separate compiled graph runner
 ~~~
 
-Memory ownership follows lifetime. The decoder owns the reader, optional resident weights and small decoded tensor cache. Each request borrows the decoder exclusively and owns its KV pages. Metrics leave the request by value. Model-specific layouts stay inside the decoder. An optional Adreno backend owns buffers for the lifetime of one verified model. Hexagon runs in a separate executable with its own graph format. See [native execution](../native/README.md).
+Memory ownership follows lifetime. The decoder owns the reader, optional resident weights and small decoded tensor cache. Each request borrows the decoder exclusively and owns its KV pages. Metrics leave the request by value. Model-specific layouts stay inside the decoder. The Adreno diagnostic owns two temporary buffers for one command. Hexagon runs in a separate executable with its own graph format. See [native execution](../native/README.md).
 
 ## Research decisions
 

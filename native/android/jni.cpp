@@ -47,6 +47,19 @@ JNI_METHOD(jint, probeAdreno)(JNIEnv* env, jobject, jintArray info, jbyteArray l
     return ML2_OK;
 }
 
+JNI_METHOD(jint, checkAdrenoSubmission)(JNIEnv* env, jobject, jintArray info) noexcept {
+    if (!info || env->GetArrayLength(info) < 4) return ML2_INVALID;
+    ml2_gpu_submission result{};
+    result.size = sizeof(result);
+    result.version = ML2_ABI_VERSION;
+    const auto rc = ml2_gpu_check_submission_v1(&result);
+    if (rc != ML2_OK) return rc;
+    const jint fields[]{static_cast<jint>(result.stage), result.os_error,
+                        static_cast<jint>(result.chip_id), static_cast<jint>(result.timestamp)};
+    env->SetIntArrayRegion(info, 0, 4, fields);
+    return env->ExceptionCheck() ? ML2_INTERNAL : ML2_OK;
+}
+
 // Positive values are handles. Negative values encode synchronous ABI errors.
 JNI_METHOD(jlong, open)(JNIEnv* env, jobject, jbyteArray path,
                         jint context, jint threads, jint batch) noexcept {

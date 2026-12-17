@@ -31,8 +31,8 @@ class Driver(unittest.TestCase):
             self.assertEqual(guard[:4], ["sh", "-c", qdc["GUARD"], "guard"])
             self.assertIn("/tmp/bench $file", guard)
             self.assertIn("@stdin", guard)
-            gpu = "ML2_BACKEND=adreno" in guard
-            self.launches.append("adreno" if gpu else "cpu")
+            self.assertIn("ML2_BACKEND=cpu", guard)
+            self.launches.append("cpu")
             long = guard[-1] == "8192"
             self.assertEqual(kw["input"], b" a"*7168 if long else b"The board voted to")
             stats = ("jobs: 2, pinned_workers: 0, pool_threads: 2, shared_qkv_calls: 0, "
@@ -40,12 +40,10 @@ class Driver(unittest.TestCase):
             log = ("battery_deci_c=310\nload_ms=100 sha256=" + "a"*64 +
                    f"\nMetrics {{ prompt_tokens: {7168 if long else 4}, generated: {guard[-3]}, "
                    "ended: false, first_token: Some(1s), elapsed: 251s, final_threads: 2, " +
-                   stats+"0, "+stats+str(int(gpu))+" }\nbattery_deci_c=320\n")
+                   stats+"0, "+stats+"0 }\nbattery_deci_c=320\n")
             if "stress" in guard:
                 log += "benchmark_only=fixed_length_stop_ids_masked\n"
-            if gpu:
-                log += "adreno_attached_after_request=true\n"
-            if corrupt and (gpu or "stress" in guard):
+            if corrupt and (len(self.launches) > 1 or "stress" in guard):
                 log = log.replace(*corrupt)
             return subprocess.CompletedProcess(cmd, 0, b"out\n", log.encode())
 
@@ -58,9 +56,10 @@ class Driver(unittest.TestCase):
     def test_short(self):
         rc, result = self.simulate()
         self.assertEqual(rc,0)
-        self.assertTrue(result["parity"])
+        self.assertIsNone(result["parity"])
+        self.assertTrue(result["repeatable"])
         self.assertFalse(result["sustained_pass"])
-        self.assertEqual(self.launches, ["cpu", "adreno"])
+        self.assertEqual(self.launches, ["cpu", "cpu"])
 
     def test_cpu_only_requires_distinct_control(self):
         rc, result = self.simulate("--sustain", "cpu", "--cpu-only")
@@ -71,12 +70,11 @@ class Driver(unittest.TestCase):
         self.assertEqual(result["decode_seconds"], 2000)
 
     def test_30_decode_minutes(self):
-        for mode in ("cpu", "adreno"):
-            rc, result = self.simulate("--sustain", mode)
-            self.assertEqual(rc,0)
-            self.assertEqual(result["decode_seconds"], 2000)
-            self.assertTrue(result["sustained_pass"])
-            self.assertEqual(self.launches[1:], [mode]*8)
+        rc, result = self.simulate("--sustain", "cpu")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["decode_seconds"], 2000)
+        self.assertTrue(result["sustained_pass"])
+        self.assertEqual(self.launches, ["cpu"]*9)
 
     def test_stress_separate_from_natural_and_sustained(self):
         rc, result = self.simulate("--stress-cpu")
@@ -88,14 +86,14 @@ class Driver(unittest.TestCase):
         self.assertEqual(rc,1)
 
     def test_too_slow(self):
-        rc, result = self.simulate("--sustain", "adreno", corrupt=("elapsed: 251s", "elapsed: 270s"))
+        rc, result = self.simulate("--sustain", "cpu", corrupt=("elapsed: 251s", "elapsed: 270s"))
         self.assertEqual(rc,1)
         self.assertFalse(result["sustained_pass"])
 
     def test_invalidating_telemetry(self):
         for change in [("310","420"), ("7168", "7167"), ("ended: false", "ended: true"),
-                       ("logits_hash: 1", "logits_hash: 0"), ("accelerator_calls: 1","accelerator_calls: 0"),
-                       ("accelerator_failures: 0","accelerator_failures: 1"), ("request=true","request=false")]:
+                       ("logits_hash: 1", "logits_hash: 0"), ("accelerator_calls: 0","accelerator_calls: 1"),
+                       ("accelerator_failures: 0","accelerator_failures: 1")]:
             rc, result = self.simulate("--long", corrupt=change)
             self.assertEqual(rc,1,change)
             self.assertFalse(result["qualified"])

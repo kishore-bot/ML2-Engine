@@ -24,7 +24,7 @@ impl Policy {
         let backend = match env::var("ML2_BACKEND") {
             Ok(b) if matches!(b.as_str(), "cpu" | "adreno" | "htp" | "hexagon" | "auto") => b,
             Err(env::VarError::NotPresent) => "cpu".into(),
-            _ => return Err("ML2_BACKEND must be cpu, auto, adreno or htp".into()),
+            _ => return Err("ML2_BACKEND must be cpu, auto, htp or hexagon".into()),
         };
         let gpu = flag("ML2_DISABLE_ADRENO")?;
         let htp = flag("ML2_DISABLE_HTP")?;
@@ -47,6 +47,11 @@ impl Policy {
                 );
             }
             "adreno" if gpu => return Err("Adreno disabled by ML2_DISABLE_ADRENO".into()),
+            "adreno" => {
+                return Err(
+                    "Adreno inference unavailable: no qualified KGSL model dispatch".into(),
+                );
+            }
             "htp" | "hexagon" if htp => return Err("HTP disabled by ML2_DISABLE_HTP".into()),
             "cpu" => eprintln!("selected=cpu reason=fixed"),
             _ => eprintln!("requested={backend} reason=explicit_experiment"),
@@ -77,31 +82,6 @@ impl Policy {
         }
         Ok(())
     }
-}
-
-#[cfg(all(feature = "adreno", any(target_os = "linux", target_os = "android")))]
-fn gpu_budget() -> Result<usize, String> {
-    env::var("ML2_ADRENO_MIB")
-        .map_or(Ok(128), |v| v.parse::<usize>())
-        .map_err(|e| e.to_string())?
-        .checked_mul(1 << 20)
-        .ok_or_else(|| "Adreno budget overflow".into())
-}
-#[cfg(all(feature = "adreno", any(target_os = "linux", target_os = "android")))]
-pub fn attach(session: &mut Session) -> Result<(), String> {
-    let budget = gpu_budget()?;
-    let mib = budget >> 20;
-    let start = Instant::now();
-    let name = ml2_adreno::attach(session, budget)?;
-    eprintln!(
-        "adreno_device={name:?} budget_mib={mib} init_ms={:.2}",
-        start.elapsed().as_secs_f64() * 1000.
-    );
-    Ok(())
-}
-#[cfg(not(all(feature = "adreno", any(target_os = "linux", target_os = "android"))))]
-pub fn attach(_: &mut Session) -> Result<(), String> {
-    Err("Adreno feature unavailable".into())
 }
 
 fn parse_ids(raw: &[u8], limit: usize) -> Result<Vec<usize>, String> {
@@ -138,21 +118,6 @@ pub fn htp(s: &mut Session, input: Input<'_>, limit: usize) -> Result<Vec<u8>, S
         start.elapsed().as_secs_f64() * 1000.
     );
     Ok(bytes)
-}
-
-/// The legacy explicit experiment must not publish a silent CPU retry.
-pub fn verify_adreno(s: &Session, m: &ml2_runtime::Metrics) -> Result<(), String> {
-    let p = m.prefill.as_ref().ok_or("missing Adreno prefill report")?;
-    let d = m.decode.as_ref().ok_or("missing Adreno decode report")?;
-    let ran = match env::var("ML2_ADRENO_PHASE").as_deref() {
-        Ok("prefill") => p.accelerator_calls > 0 && d.accelerator_calls == 0,
-        Ok("decode") => p.accelerator_calls == 0 && d.accelerator_calls > 0,
-        _ => p.accelerator_calls + d.accelerator_calls > 0,
-    };
-    if !ran || !s.has_accelerator() || p.accelerator_failures + d.accelerator_failures != 0 {
-        return Err("requested Adreno execution failed or had no dispatch".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

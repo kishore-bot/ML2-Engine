@@ -136,8 +136,8 @@ Use the [Roofline model](https://people.eecs.berkeley.edu/~kubitron/courses/cs25
 ```mermaid
 flowchart TD
     R[Rust session and measured cost policy] --> C[ARM CPU and NEON]
-    R --> G[OpenCL queue and Adreno]
-    R --> N[QNN HTP compiled graphs]
+    R -. research .-> G[Custom Adreno compiler and KGSL]
+    R -. research .-> N[QNN HTP compiled graphs]
     C --> M[Shared LPDDR and memory fabric]
     G --> M
     N --> M
@@ -152,11 +152,11 @@ This is a logical programming model for [Snapdragon 7s Gen 3](https://www.qualco
 | Placement | Evidence and decision |
 |---|---|
 | ARM CPU | Own tokenization, reference math, fallback and KV by default. Partition by independent output rows or head groups. Use a persistent pool. Compare 2, 3 and 4 workers separately for prefill and decode. |
-| Adreno | Test a whole eligible feed-forward chain in prefill. The old mixed SmolLM2 route fell from 53.77 CPU to 3.80 mixed tokens/s in one profiled pair with 1,320 decode calls. The [recorded driver](../SNAPDRAGON_NATIVE.md) exposed FP32 flags 0x16. The [strict resident chain](../../native/adreno/src/opencl.rs) requires 0xa0, so this driver configuration fails that gate. Check capabilities again after a driver change. A CPU oracle cannot prove GPU execution. |
+| Adreno | Test a whole eligible feed-forward chain in prefill. The old mixed SmolLM2 route fell from 53.77 CPU to 3.80 mixed tokens/s in one profiled pair with 1,320 decode calls. The [recorded driver](../SNAPDRAGON_NATIVE.md) exposed FP32 flags 0x16. The retired OpenCL chain required 0xa0. See the [KGSL checks](../PHASE_66.md) for current work. A CPU oracle cannot prove GPU execution. |
 | Hexagon | The previous incremental W8A16 graph matched none of three complete answers. Restore source graph and calibration parity before speed comparisons. Test the paired AR128 prefill and AR1 decode graphs with identical KV encodings. Arbitrary GGUF blocks do not define an HTP executable. |
 | Hybrid | Include compilation amortized over actual reuse, layout conversion, queue time, copies, fences, compute and synchronization. Compare total critical path with a tuned fixed CPU route. Parallel work can contend for the same memory bandwidth. |
 
-Use a Rust compute interface with ARM kernels, the [Qualcomm OpenCL path](https://www.qualcomm.com/developer/blog/2024/11/introducing-new-opn-cl-gpu-backend-llama-cpp-for-qualcomm-adreno-gpu) and [QNN HTP](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-10/htp_backend.html). A custom kernel can still rely on a vendor driver. [Mesa Freedreno](https://docs.mesa3d.org/drivers/freedreno.html) documents an alternate stack. It does not establish a supported raw command ABI for a stock Android app. [Rust's bare-metal Hexagon target](https://doc.rust-lang.org/rustc/platform-support/hexagon-unknown-none-elf.html) provides a compilation target. Loading DSP modules and access to tensor hardware still depend on device and SDK support.
+Use a Rust compute interface with ARM kernels, the [custom KGSL interface](../PHASE_66.md) and [QNN HTP](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-10/htp_backend.html). A custom kernel can still rely on a vendor driver. [Mesa Freedreno](https://docs.mesa3d.org/drivers/freedreno.html) documents an alternate stack. It does not establish a supported raw command ABI for a stock Android app. [Rust's bare-metal Hexagon target](https://doc.rust-lang.org/rustc/platform-support/hexagon-unknown-none-elf.html) provides a compilation target. Loading DSP modules and access to tensor hardware still depend on device and SDK support.
 
 [AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer) and [QNN shared buffer registration](https://docs.qualcomm.com/nav/home/htp_shared_buffer_tutorial.html?product=924033590759186372) are candidates for reducing copies. Verify compatible formats, import success, ownership transitions, fences, cache maintenance and actual transferred bytes. Shared LPDDR by itself proves none of these.
 

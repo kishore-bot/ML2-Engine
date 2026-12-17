@@ -1,9 +1,0 @@
-[package]
-name = "ml2-adreno"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-
-[dependencies]
-ml2-runtime = { path = "../../crates/ml2-runtime" }
-ml2-tensor = { path = "../../crates/ml2-tensor" }

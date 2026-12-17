@@ -34,7 +34,7 @@ fn candidates(base: CpuSettings) -> Vec<CpuSettings> {
     result
 }
 // The cache belongs to one verified model, process and device. It holds
-// timings, never prompt contents, tokens or accelerator approvals.
+// timings and excludes prompt contents and tokens.
 #[derive(Default)]
 pub(super) struct Cache {
     base: Option<CpuSettings>,
@@ -104,7 +104,7 @@ impl Session {
         split: bool,
         multi: bool,
     ) -> Result<(), Error> {
-        if self.has_accelerator() || !self.tuning_unrestricted(prompt, limit)? {
+        if !self.tuning_unrestricted(prompt, limit)? {
             return Err(Error::Invalid(
                 "CPU profile needs an unrestricted CPU session",
             ));
@@ -132,7 +132,7 @@ impl Session {
 
     pub fn tuning_unrestricted(&mut self, prompt: usize, limit: usize) -> Result<bool, Error> {
         Ok(self.phase_threads == [self.config.threads; 2]
-            && self.accelerator_headroom(prompt, limit)?.is_some()
+            && self.tuning_headroom(prompt, limit)?.is_some()
             && self.control.unrestricted())
     }
 
@@ -154,9 +154,6 @@ impl Session {
     ) -> Result<Calibration, Error> {
         if !(2..=32).contains(&limit) {
             return Err(Error::Invalid("calibration needs 2..32 output tokens"));
-        }
-        if self.model.has_accelerator() {
-            return Err(Error::Invalid("calibrate before attaching an accelerator"));
         }
         let original = self.model.cpu_selection().clone();
         let base = self.tuning.base.unwrap_or_else(|| original.settings());

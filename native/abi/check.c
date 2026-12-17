@@ -13,6 +13,8 @@ static_assert(sizeof(ml2_event) == 4152);
 static_assert(sizeof(ml2_gpu_probe) == 148);
 static_assert(offsetof(ml2_gpu_probe, info_error) == 116);
 static_assert(offsetof(ml2_gpu_probe, compatibility) == 132);
+static_assert(sizeof(ml2_gpu_submission) == 24);
+static_assert(offsetof(ml2_gpu_submission, chip_id) == 16);
 
 static int receive(ml2_handle handle, uint64_t id, ml2_event *event) {
     const struct timespec delay = {.tv_nsec = 1000000};
@@ -67,6 +69,14 @@ int main(int argc, char **argv) {
         probe.access < ML2_GPU_UNSUPPORTED_PLATFORM || probe.access > ML2_GPU_UNVERIFIED) return 1;
     if (probe.access != ML2_GPU_UNVERIFIED && (probe.device_id || probe.chip_id ||
         probe.info_error || probe.version_error || probe.compatibility[0])) return 1;
+    ml2_gpu_submission submission = {.size = sizeof(submission) - 1, .version = ML2_ABI_VERSION};
+    if (ml2_gpu_check_submission_v1(&submission) != ML2_INVALID) return 1;
+#if !defined(__ANDROID__) || !defined(__aarch64__)
+    submission.size = sizeof(submission);
+    if (ml2_gpu_check_submission_v1(&submission) != ML2_OK ||
+        submission.stage != ML2_GPU_STAGE_UNSUPPORTED_PLATFORM || submission.os_error ||
+        submission.chip_id || submission.timestamp) return 1;
+#endif
     ml2_options options = {sizeof(options), ML2_ABI_VERSION, 512, 2, 16};
     ml2_handle handle = 0;
     if (ml2_open_v1(&options, (const uint8_t *)argv[1], (uint32_t)strlen(argv[1]),

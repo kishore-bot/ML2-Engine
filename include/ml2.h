@@ -27,6 +27,20 @@ typedef struct {
     uint32_t device_id, chip_id;
     uint32_t compatibility[4]; /* driver major/minor, device major/minor */
 } ml2_gpu_probe;
+/* Completion of one fixed marker command conveys no shader capability. */
+enum {
+    ML2_GPU_MARKER_VERIFIED = 0, ML2_GPU_STAGE_UNSUPPORTED_PLATFORM = 1,
+    ML2_GPU_STAGE_OPEN = 2, ML2_GPU_STAGE_IDENTITY = 3,
+    ML2_GPU_STAGE_ALLOCATE = 4, ML2_GPU_STAGE_MAP = 5,
+    ML2_GPU_STAGE_CONTEXT = 6, ML2_GPU_STAGE_SUBMIT = 7,
+    ML2_GPU_STAGE_WAIT = 8, ML2_GPU_STAGE_READBACK = 9,
+    ML2_GPU_STAGE_CLEANUP = 10
+};
+typedef struct {
+    uint32_t size, version, stage;
+    int32_t os_error; /* positive errno if available, otherwise zero */
+    uint32_t chip_id, timestamp; /* only populated on ML2_GPU_MARKER_VERIFIED */
+} ml2_gpu_submission;
 enum {
     ML2_OK = 0, ML2_AGAIN = 1, ML2_BUSY = 2, ML2_INVALID = 3,
     ML2_CLOSED = 4, ML2_INTERNAL = 5
@@ -70,6 +84,9 @@ typedef struct {
  * Close invalidates the handle, cancels and joins the worker. Calls can race
  * with close. Do not block the UI thread waiting for close. */
 int32_t ml2_gpu_probe_v1(ml2_gpu_probe *out);
+/* Explicit, synchronous KGSL diagnostic. Run on a worker. ML2_OK means the
+ * report is valid. Check stage for marker verification or a failed step. */
+int32_t ml2_gpu_check_submission_v1(ml2_gpu_submission *out);
 int32_t ml2_open_v1(const ml2_options *options, const uint8_t *path,
                     uint32_t length, ml2_handle *out);
 int32_t ml2_submit_v1(ml2_handle handle, const ml2_request *request,

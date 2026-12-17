@@ -1,5 +1,7 @@
 # Android ARM64 model connector
 
+Use `Ml2Model.checkAdrenoSubmission()` on a worker only when explicitly testing GPU access. This separate call opens the device for writing. It requests two temporary allocations, a context and one fixed command. `AdrenoSubmission.MarkerVerified` returns the raw chip ID and timestamp after readback and cleanup. `AdrenoSubmission.Failed` returns the stage and optional OS error. The timestamp wait requests two seconds and driver teardown may take longer. This check does not execute shaders or change model routing.
+
 The [Kotlin connector](../native/android/Ml2Model.kt) uses [C++26 JNI](../native/android/jni.cpp) and the [Rust session ABI](../include/ml2.h). The caller supplies the model path, settings, polling loop and lifecycle. The connector has no Android framework dependency.
 
 ## Build

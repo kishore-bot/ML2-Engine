@@ -30,6 +30,26 @@ data class AdrenoProbe(
     val identity: KgslIdentity? = null
 )
 
+enum class SubmissionStage(internal val code: Int) {
+    UNSUPPORTED_PLATFORM(1), OPEN(2), IDENTITY(3), ALLOCATE(4), MAP(5),
+    CONTEXT(6), SUBMIT(7), WAIT(8), READBACK(9), CLEANUP(10)
+}
+
+sealed class AdrenoSubmission {
+    data class MarkerVerified(val chipId: UInt, val timestamp: UInt) : AdrenoSubmission()
+    data class Failed(val stage: SubmissionStage, val osError: Int?) : AdrenoSubmission()
+}
+
+internal fun decodeSubmission(info: IntArray): AdrenoSubmission {
+    if (info[0] == 0) {
+        check(info[1] == 0 && info[2] != 0)
+        return AdrenoSubmission.MarkerVerified(info[2].toUInt(), info[3].toUInt())
+    }
+    val stage = SubmissionStage.entries.firstOrNull { it.code == info[0] }
+        ?: error("Unknown GPU submission stage")
+    return AdrenoSubmission.Failed(stage, info[1].takeIf { it != 0 })
+}
+
 internal fun decodeProbe(info: IntArray, bytes: ByteArray): AdrenoProbe {
     val access = when (info[0]) {
         1 -> AdrenoAccess.UNSUPPORTED_PLATFORM
@@ -64,6 +84,7 @@ sealed class Event(val id: Long) {
 private object Native {
     init { System.loadLibrary("ml2_jni") }
     external fun probeAdreno(info: IntArray, label: ByteArray): Int
+    external fun checkAdrenoSubmission(info: IntArray): Int
     external fun open(path: ByteArray, context: Int, threads: Int, batch: Int): Long
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
@@ -114,6 +135,13 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
             val bytes = ByteArray(96)
             checkStatus(Native.probeAdreno(info, bytes))
             return decodeProbe(info, bytes)
+        }
+
+        /** Explicit, blocking KGSL marker check. Run on a worker. Leaves inference unchanged. */
+        @JvmStatic fun checkAdrenoSubmission(): AdrenoSubmission {
+            val info = IntArray(4)
+            checkStatus(Native.checkAdrenoSubmission(info))
+            return decodeSubmission(info)
         }
 
         /** Start a load. Poll for Ready, Failed or Cancelled with ID 0. */

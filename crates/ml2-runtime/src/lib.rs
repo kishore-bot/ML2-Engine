@@ -14,7 +14,7 @@ use control::Control;
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
 use ml2_decoder::{CpuSelection, Model, RequestVocabulary};
-pub use ml2_decoder::{LoadProfile, Phases, Q5Backend, arm_isa, dispatch::KernelProfile};
+pub use ml2_decoder::{LoadProfile, Phases, arm_isa, dispatch::KernelProfile};
 use std::{
     fmt,
     path::Path,
@@ -114,25 +114,7 @@ impl Kernels {
         Self::default()
     }
 }
-/// Select accelerator work without transferring the CPU-owned KV cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GpuPhases {
-    Prefill,
-    Decode,
-    #[default]
-    Both,
-}
-impl GpuPhases {
-    fn enabled(self, decode: bool) -> bool {
-        match self {
-            Self::Both => true,
-            Self::Prefill => !decode,
-            Self::Decode => decode,
-        }
-    }
-}
 pub struct Session {
-    gpu_phases: GpuPhases,
     model: Model,
     vocab: RequestVocabulary,
     config: Config,
@@ -190,7 +172,6 @@ impl Session {
             tuning: tuning::Cache::default(),
             last_profile: None,
             phase_threads: [config.threads; 2],
-            gpu_phases: GpuPhases::Both,
         })
     }
     pub fn load_profile(&self) -> LoadProfile {
@@ -229,25 +210,11 @@ impl Session {
     pub fn is_smollm2(hash: &str) -> bool {
         Model::is_smollm2_digest(hash)
     }
-    pub fn set_gpu_phases(&mut self, phases: GpuPhases) {
-        self.gpu_phases = phases;
-    }
     pub fn model_hash(&self) -> &str {
         self.model.model_sha256()
     }
     pub fn retained_bytes(&self) -> u64 {
         self.model.retained_bytes()
-    }
-    /// False after trim, a numerical mismatch or memory-pressure detachment.
-    pub fn has_accelerator(&self) -> bool {
-        self.model.has_accelerator()
-    }
-
-    /// Install a fresh, model-exclusive projection accelerator. A trim detaches it.
-    pub fn set_q5_backend(&mut self, backend: Box<dyn Q5Backend>) {
-        self.reset_tuning();
-        self.model.set_q5_backend(backend);
-        self.gpu_phases = GpuPhases::Both;
     }
     pub fn set_repack_budget(&mut self, bytes: usize) {
         self.reset_tuning();
@@ -458,11 +425,6 @@ impl Session {
             if let Some(p) = &mut profile {
                 p.observe_budget(offset, generated, budget.threads, budget.batch);
             }
-            ctx.enable_accelerator(
-                budget.threads == cfg.threads
-                    && budget.batch == cfg.batch
-                    && self.gpu_phases.enabled(pending.is_some()),
-            );
             // Refresh the budget after any backpressure from a token consumer.
             let decode_start = if pending.is_some() && target_ns.is_some() {
                 if !tried_hint {

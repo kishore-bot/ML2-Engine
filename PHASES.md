@@ -4,7 +4,7 @@
 
 **Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
 
-[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and a read-only device probe. Physical qualification remains open. [Phase 67](docs/PHASE_67.md) excludes Hexagon pending matched device evidence. [Phase 68](docs/PHASE_68.md) separates offline CPU calibration from interactive selection. Phase 69 remains open. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and independent KGSL discovery and marker checks. Physical qualification remains open. [Phase 67](docs/PHASE_67.md) excludes Hexagon pending matched device evidence. [Phase 68](docs/PHASE_68.md) separates offline CPU calibration from interactive selection. Phase 69 remains open. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -67,7 +67,7 @@
 
 Build a CUDA-like programming model for ML2's own kernels. The new path excludes OpenCL, Vulkan, CUDA libraries and third-party GPU inference frameworks. CUDA source and binary compatibility are outside the goal. The phone's kernel driver and firmware remain prerequisites.
 
-**In progress** — The [CPU reference checks](docs/PHASE_66.md) passed on x86-64 and emulated ARM64. The connector can query KGSL chip and version metadata. The ARM64 layout matches the published SM7635 header. The offline A8xx encoder produced a 256-byte vector-add binary that passed the ISA checks. Steps 66.1 and 66.3 still need on-device validation. Physical dispatch and inference kernels in 66.4–66.5 remain pending.
+**In progress** — The [CPU reference checks](docs/PHASE_66.md) passed on x86-64 and emulated ARM64. The connector can query KGSL chip and version metadata. The ARM64 layout matches the published SM7635 header. A separate diagnostic allocates and maps two buffers, submits a command-processor marker, waits and checks readback. Only simulated tests and cross-builds have run. The offline A8xx encoder produced a 256-byte vector-add binary that passed the ISA checks. Steps 66.1 and 66.3 still need on-device validation. Physical dispatch and inference kernels in 66.4–66.5 remain pending.
 
 | Step | Work | Evidence required to advance |
 |---|---|---|
@@ -77,7 +77,7 @@ Build a CUDA-like programming model for ML2's own kernels. The new path excludes
 | 66.4 First device execution | Launch vector addition through the device binding. Wait on an event and compare readback against the interpreter for aligned and partial workgroups. | Correct repeated results, unchanged guard regions and confirmed GPU execution with CPU fallback disabled for this probe. |
 | 66.5 Inference kernels | Add reductions, Q4_K, Q6_K and Q5_0 projections, RMSNorm, RoPE, attention and FFN in that order. Keep reusable weights and intermediates resident within the memory budget. | Compare each operation against CPU, then measure consecutive layers including transfers, synchronization and setup. |
 
-**Exit when** the device has a documented support status. If access, correctness or performance fails, keep GPU routing disabled and report the reason. The existing OpenCL experiment stays separate from the new build. See [Android's application sandbox](https://source.android.com/docs/security/app-sandbox) for why connector access must be established on the target device.
+**Exit when** the device has a documented support status. If access, correctness or performance fails, keep GPU routing disabled and report the reason. The OpenCL backend and its tests have been removed. See [Android's application sandbox](https://source.android.com/docs/security/app-sandbox) for why connector access must be established on the target device.
 
 ## Phase 67 — Hexagon research
 

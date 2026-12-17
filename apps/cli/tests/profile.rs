@@ -3,6 +3,20 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::process::Command;
 
+fn cli() -> Command {
+    let binary = env!("CARGO_BIN_EXE_ml2");
+    // Cargo runs the test binary under QEMU, but its children need the same
+    // runner on hosts without a system-wide ARM binfmt registration.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))]
+    if let Ok(runner) = std::env::var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER") {
+        let mut parts = runner.split_whitespace();
+        let mut command = Command::new(parts.next().expect("empty ARM test runner"));
+        command.args(parts).arg(binary);
+        return command;
+    }
+    Command::new(binary)
+}
+
 fn run(model: &str, mode: &str, limit: &str) -> (Vec<u8>, Vec<Value>, Vec<u32>) {
     scheduled(model, mode, limit, "dynamic", "4", "4")
 }
@@ -15,7 +29,7 @@ fn scheduled(
     prefill: &str,
     decode: &str,
 ) -> (Vec<u8>, Vec<Value>, Vec<u32>) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ml2"))
+    let output = cli()
         .args([model, "complete", "The board voted to", limit, "4", "1024"])
         .env("ML2_BACKEND", "cpu")
         .env("ML2_BATCH", "32")
@@ -59,6 +73,20 @@ fn scheduled(
 }
 
 #[test]
+fn adreno_rejects_inference_before_loading_or_publishing() {
+    let output = cli()
+        .args(["missing.gguf", "complete", "hello"])
+        .env("ML2_BACKEND", "adreno")
+        .env("ML2_DISABLE_ADRENO", "0")
+        .env("ML2_CALIBRATE", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Adreno inference unavailable"));
+}
+
+#[test]
 fn phase_overrides_cannot_exceed_the_session_budget() {
     for (key, value) in [
         ("ML2_PREFILL_THREADS", "0"),
@@ -67,7 +95,7 @@ fn phase_overrides_cannot_exceed_the_session_budget() {
         ("ML2_PLACEMENT", "invalid"),
         ("ML2_ARM_ISA", "invalid"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ml2"))
+        let out = cli()
             .args(["missing.gguf", "complete", "abc", "1", "4"])
             .env(key, value)
             .output()

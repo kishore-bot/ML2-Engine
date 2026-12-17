@@ -12,25 +12,17 @@ arm=aarch64-unknown-linux-musl
 android=aarch64-linux-android
 cpu=${QEMU_CPU_MODEL:-max}
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="$QEMU_AARCH64 -cpu $cpu"
-# Rust's self-contained musl bundles dl functions into libc. The adreno
-# loader explicitly requests libdl on Linux. Resolve it without a host ABI.
-mkdir -p "$CARGO_TARGET_DIR/compat"
-printf 'INPUT(-lc)\n' > "$CARGO_TARGET_DIR/compat/libdl.a"
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Lnative=$CARGO_TARGET_DIR/compat"
 
 cargo clippy --workspace --release --locked --target "$android" --all-features --all-targets -- -D warnings
 mkdir -p target/arm-phone
-for flavor in ml2 ml2-adreno; do
-    args=()
-    if [[ $flavor = ml2-adreno ]]; then args=(--features adreno); fi
-    cargo build --release --locked -p ml2 --target "$android" "${args[@]}"
-    cp "$CARGO_TARGET_DIR/$android/release/ml2" "target/arm-phone/$flavor"
-done
+cargo build --release --locked -p ml2 --target "$android"
+cp "$CARGO_TARGET_DIR/$android/release/ml2" target/arm-phone/ml2
+cargo build --release --locked -p ml2-compute --example kgsl_marker --target "$android"
+cp "$CARGO_TARGET_DIR/$android/release/examples/kgsl_marker" target/arm-phone/kgsl_marker
 if [[ -n ${QNN_SDK_ROOT:-} ]]; then
     bash native/hexagon/build-android.sh
     cp target/aarch64-linux-android/release/ml2-htp target/arm-phone/ml2-htp
 fi
-bash native/adreno/host/check-arm64.sh
 cargo test --workspace --release --locked --target "$arm" --all-features
 for cfg in 0 1; do
     ML2_ARM_ATTN_BLOCK="$cfg" ML2_KV_REFINE="$cfg" \
@@ -38,5 +30,5 @@ for cfg in 0 1; do
 done
 if [[ -n ${ML2_SMOL:-} ]]; then
     cargo test --release --locked --target "$arm" -p ml2-runtime --test session \
-        panel_budget_trim_stream_and_backend_failure -- --ignored --test-threads=1
+        panel_budget_trim_stream -- --ignored --test-threads=1
 fi

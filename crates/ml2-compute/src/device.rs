@@ -1,9 +1,53 @@
-//! Read-only discovery for the calling process. Never submit commands or change routing.
+//! Read-only discovery and a separate, explicit KGSL submission diagnostic.
 #[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
 use std::io;
 
 #[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
 mod kgsl;
+#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
+mod submission;
+
+/// Failure stage for the fixed command-processor diagnostic. Stable C ABI values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Stage {
+    UnsupportedPlatform = 1,
+    Open,
+    Identity,
+    Allocate,
+    Map,
+    Context,
+    Submit,
+    Wait,
+    Readback,
+    Cleanup,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SubmissionError {
+    pub stage: Stage,
+    /// Positive OS error, or zero for a local check.
+    pub errno: i32,
+}
+
+/// Verified command processor write. Carries no shader or model qualification.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub chip_id: u32,
+    pub timestamp: u32,
+}
+
+/// Explicit, synchronous diagnostic. Call off the UI thread. Does not change
+/// routing, accept user command streams, execute shaders or fall back to CPU.
+pub fn check_submission() -> Result<Submission, SubmissionError> {
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    return submission::check();
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    Err(SubmissionError {
+        stage: Stage::UnsupportedPlatform,
+        errno: 0,
+    })
+}
 
 /// Independent GETPROPERTY results. Errors are positive errno values or -1
 /// for malformed data. Neither property qualifies the instruction set.

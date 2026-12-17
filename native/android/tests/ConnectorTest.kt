@@ -30,8 +30,18 @@ fun main(args: Array<String>) {
     fields[0] = 3
     fields[1] = 13
     check(decodeProbe(fields, label) == AdrenoProbe(AdrenoAccess.DENIED, 13, "GPU"))
+    check(decodeSubmission(intArrayOf(0, 0, 0x81000001u.toInt(), -1)) ==
+        AdrenoSubmission.MarkerVerified(0x81000001u, UInt.MAX_VALUE))
+    check(decodeSubmission(intArrayOf(8, 110, 0, 0)) ==
+        AdrenoSubmission.Failed(SubmissionStage.WAIT, 110))
+    check(decodeSubmission(intArrayOf(9, 0, 0, 0)) ==
+        AdrenoSubmission.Failed(SubmissionStage.READBACK, null))
+    check(runCatching { decodeSubmission(intArrayOf(99, 0, 0, 0)) }.isFailure)
+    check(runCatching { decodeSubmission(IntArray(4)) }.isFailure)
     if (args.isEmpty()) return
     check(Ml2Model.probeAdreno() == AdrenoProbe(AdrenoAccess.UNSUPPORTED_PLATFORM, null, null))
+    check(Ml2Model.checkAdrenoSubmission() ==
+        AdrenoSubmission.Failed(SubmissionStage.UNSUPPORTED_PLATFORM, null))
 
     val path = args.single()
     val settings = ModelSettings(threads = 2, context = 512, batch = 8, outputLimit = 12)

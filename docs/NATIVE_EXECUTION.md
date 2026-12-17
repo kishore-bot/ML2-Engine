@@ -9,12 +9,11 @@ Use the [native build guide](../native/README.md). The following examples assume
 ~~~sh
 ML2_BACKEND=cpu ./ml2 "$MODEL" complete "The board voted to" 16 2 256
 ML2_BACKEND=auto ML2_PROFILE=1 ./ml2 "$MODEL" complete "The board voted to" 16 2 256
-ML2_BACKEND=adreno ML2_ADRENO_FFN=1 ML2_PROFILE=1 ./ml2 "$MODEL" complete "The board voted to" 16 2 256
 ~~~
 
 [Phase 68](PHASE_68.md) replaces per-request accelerator probes. Auto uses CPU and can reuse a matching offline CPU profile. It skips unqualified HTP and Adreno backends even when their artifacts are present. `ML2_BACKEND=auto ML2_CALIBRATE=1` requires a private `ML2_ROUTE_CACHE` directory and exits after benchmarking without generating a visible answer.
 
-Explicit experiments buffer text until execution has passed the requested checks. The explicit Adreno command fails if no GPU work ran, the accelerator detached or execution recorded a failure. Use `ML2_DISABLE_HTP=1` or `ML2_DISABLE_ADRENO=1` to disable each experimental CLI route separately.
+The explicit HTP experiment buffers text until the requested checks pass. `ML2_BACKEND=adreno` returns an error before loading weights. The [KGSL command test](PHASE_66.md) runs independently of model selection.
 
 ## SmolLM2 Hexagon
 
@@ -47,13 +46,12 @@ The [T-MAC project](https://github.com/microsoft/T-MAC) motivated the lookup des
 ~~~sh
 cargo test --release --workspace --all-features --locked
 cargo clippy --release --workspace --all-features --all-targets --locked -- -D warnings
-cargo build --release --locked -p ml2 --features adreno
+cargo build --release --locked -p ml2
 python3 -B scripts/native-smoke.py target/release/ml2 "$ML2_SMOL" "$ML2_LFM"
 python3 -B scripts/test_awq.py
 python3 -B scripts/test_qdc_bench.py
-bash native/adreno/host/check.sh
-bash scripts/android-arm64.sh --adreno
+bash scripts/verify-arm-phone.sh
 bash native/hexagon/build-android.sh
 ~~~
 
-The smoke script uses a deliberately wrong process peer to test rejection and fallback. It cannot measure QNN accuracy. The GPU host shim checks arithmetic on x86. It cannot measure OpenCL driver behavior. The QDC harness only operates on a pre-authorized serial and prepositioned files. Hardware qualification requires identical inputs, raw output checks, real thermal readings and the sustained runs described in the linked protocol.
+The smoke script uses a deliberately wrong process peer to test rejection and fallback. It cannot measure QNN accuracy. The KGSL tests use a mock driver on the host. Physical verification requires an Android device. The QDC harness only operates on a pre-authorized serial and prepositioned files. Hardware qualification requires identical inputs, raw output checks, real thermal readings and the sustained runs described in the linked protocol.

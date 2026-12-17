@@ -166,11 +166,8 @@ impl Recorder {
                 })
             })
             .collect();
-        let mixed = pre.accelerator_calls + dec.accelerator_calls != 0;
         let fallback = if pre.accelerator_failures + dec.accelerator_failures != 0 {
             Some("accelerator_failure")
-        } else if self.requested_backend == "adreno" && !mixed {
-            Some("no_accelerator_dispatch")
         } else if !r.resident_at_end && load.retention_reason != "stream" {
             Some("weights_not_resident")
         } else {
@@ -179,7 +176,7 @@ impl Recorder {
         let mut row = json!({
             "schema_version": 1, "lifecycle": d.lifecycle, "model_sha256": s.model_hash(),
             "output_sha256": d.hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "requested_backend": self.requested_backend, "backend": if mixed {"mixed_adreno"} else {"cpu"},
+            "requested_backend": self.requested_backend, "backend": "cpu",
             "fallback_reason": fallback, "prompt_tokens": m.prompt_tokens, "generated": m.generated,
             "ended": m.ended, "load_ms": if fresh {ms(self.load)} else {0.},
             "open": open, "ttft_ms": m.first_token.map(ms), "elapsed_ms": ms(m.elapsed),
