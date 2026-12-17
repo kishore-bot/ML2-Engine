@@ -4,6 +4,7 @@ mod audit;
 mod cache;
 mod document;
 mod fusion;
+mod kernels;
 mod kv;
 mod loading;
 use loading::{Admission, Retention, check_cancel};
@@ -29,7 +30,7 @@ mod stream;
 mod verify;
 use crate::Tokenizer;
 pub use ml_tensor::cpu_settings::{CoreSet, CpuSelection, CpuSettings};
-use ml_tensor::gguf::{Span, Value, index, metadata};
+use ml_tensor::gguf::{Header, Span, Value};
 use phases::{Timer, since};
 use sha2::Digest;
 use std::{
@@ -118,6 +119,7 @@ fn gate_exp(x: f32) -> f32 {
         .mul_add(square, r * f32::from_bits(0x3f7ffff6));
     power.mul_add(poly, power)
 }
+#[cfg(any(not(ml2_c_math), test))]
 #[inline]
 fn norm_scale(x: &[f32], eps: f32) -> f32 {
     ((x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32 + eps)
@@ -135,19 +137,13 @@ fn norm_rows(src: &[Vec<f32>], dst: &mut [Vec<f32>], w: &[f32], eps: f32) -> Res
         if x.len() != w.len() || z.len() != w.len() {
             return Err("normalization width mismatch".into());
         }
-        let scale = norm_scale(x, eps);
-        for ((y, v), a) in z.iter_mut().zip(x).zip(w) {
-            *y = *v * scale * a;
-        }
+        kernels::rms(Some(x), z, w, eps);
     }
     Ok(())
 }
 
 fn norm(x: &mut [f32], w: &[f32], eps: f32) {
-    let scale = norm_scale(x, eps);
-    for (y, a) in x.iter_mut().zip(w) {
-        *y = *y * scale * a;
-    }
+    kernels::rms(None, x, w, eps);
 }
 impl Model {
     pub fn open(path: &Path, tile: usize) -> Result<Self> {
@@ -243,7 +239,7 @@ impl Model {
             size,
             keep,
             &mut prefix,
-            cpu.settings().threads > 1,
+            cpu.settings().threads,
             cancel,
             &mut profile,
         )?;
@@ -262,8 +258,9 @@ impl Model {
             return Ok(None);
         };
         let parse = Instant::now();
-        let spans = index(&prefix, size)?;
-        let m = metadata(&prefix)?;
+        let header = Header::parse(&prefix)?;
+        let spans = header.index(size)?;
+        let m = header.metadata();
         let uint = |key: &str| match m.get(key) {
             Some(Value::Uint(n)) => Ok(*n as usize),
             _ => Err("missing integer"),
@@ -282,7 +279,7 @@ impl Model {
             width / uint(&format!("{arch}.attention.head_count"))?
         };
         check_cancel(cancel)?;
-        let tokenizer = Tokenizer::load(&prefix)?;
+        let tokenizer = Tokenizer::load(&header)?;
         let plan = Plan::compile(spans, arch, uint(&format!("{arch}.block_count"))?, head)?;
         profile.parse = parse.elapsed();
         check_cancel(cancel)?;
@@ -651,17 +648,8 @@ impl Model {
                         audit::row(i, "conv_input", &projected[ids.len() - 1])?;
                     }
                     let kernel = self.tensor(kernel)?;
-                    let w = self.width;
                     for (row, abc) in z.iter_mut().zip(projected) {
-                        for j in 0..w {
-                            let bx = abc[j] * abc[j + 2 * w];
-                            row[j] = bx.mul_add(
-                                kernel[3 * j + 2],
-                                last[j].mul_add(kernel[3 * j + 1], old[j] * kernel[3 * j]),
-                            ) * abc[j + w];
-                            old[j] = last[j];
-                            last[j] = bx;
-                        }
+                        kernels::conv3(abc, &kernel, old, last, row)?;
                     }
                     if first < ids.len() {
                         self.residual(output, &z[first..], &mut x[first..])?;

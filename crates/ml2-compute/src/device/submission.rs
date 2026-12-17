@@ -1,9 +1,9 @@
-//! A single fixed command-processor diagnostic for the SM7635 KGSL UAPI.
-//! No caller-provided addresses, command bytes, or shader execution.
-use super::{Identity, Stage, Submission, SubmissionError};
+//! Fixed SM7635 KGSL diagnostics. No caller-supplied command buffers.
+use super::{Identity, ShaderCheck, Stage, Submission, SubmissionError};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 mod android;
+mod shader;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 pub(super) use android::check;
 
@@ -13,6 +13,7 @@ const READ_ONLY: u32 = 1 << 24;
 const GUARD: u32 = 0xa55a_9669;
 const MARKER: u32 = 0x324c_4d21;
 const WAIT_MS: u32 = 2000;
+const CONTEXT_FLAGS: u32 = 0x52; // NO_GMEM_ALLOC | PREAMBLE | PER_CONTEXT_TS
 
 fn error(stage: Stage, errno: i32) -> SubmissionError {
     SubmissionError {
@@ -65,10 +66,10 @@ trait Driver {
     fn page(&self) -> u64;
     fn allocate(&self, flags: u32) -> Result<Allocation>;
     fn map(&self, a: Allocation, offset: i64) -> Result<Self::Map>;
-    fn write(&self, map: &mut Self::Map, words: [u32; 4]);
-    fn read(&self, map: &Self::Map) -> [u32; 4];
-    fn create(&self) -> Result<u32>;
-    fn submit(&self, context: u32, ib: Allocation, out: Allocation) -> Result<u32>;
+    fn write(&self, map: &mut Self::Map, words: &[u32]);
+    fn read(&self, map: &Self::Map, words: &mut [u32]);
+    fn create(&self) -> Result<(u32, u32)>;
+    fn submit(&self, context: u32, ib: Allocation, out: Allocation, bytes: u64) -> Result<u32>;
     fn wait(&self, context: u32, timestamp: u32, timeout_ms: u32) -> Result<()>;
     fn destroy(&self, context: u32) -> Result<()>;
     fn unmap(&self, map: Self::Map) -> Result<()>;
@@ -84,10 +85,19 @@ fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 fn mapped<D: Driver, T>(
     d: &D,
     flags: u32,
+    live: Option<Allocation>,
     f: impl FnOnce(Allocation, &mut D::Map) -> Result<T>,
 ) -> Result<T> {
     let a = d.allocate(flags)?;
+    // A repeated ID belongs to the outer scope. Never map or free it twice.
+    if live.is_some_and(|other| other.id == a.id) {
+        return Err(error(Stage::Allocate, 0));
+    }
     let result = a.offset(d.page(), flags).and_then(|offset| {
+        // Both live ranges are aligned, single-page payloads.
+        if live.is_some_and(|other| other.gpu == a.gpu) {
+            return Err(error(Stage::Allocate, 0));
+        }
         let mut map = d.map(a, offset)?;
         finish(f(a, &mut map), d.unmap(map))
     });
@@ -97,7 +107,7 @@ fn mapped<D: Driver, T>(
     finish(result, d.free(a.id))
 }
 
-fn run(d: &impl Driver) -> Result<Submission> {
+fn run(d: &impl Driver, kernel: Option<ShaderCheck>) -> Result<Submission> {
     let identity = d.identity();
     let info = identity.info.map_err(|e| error(Stage::Identity, e))?;
     let version = identity
@@ -106,24 +116,40 @@ fn run(d: &impl Driver) -> Result<Submission> {
     if info.chip_id != ADRENO_810 || version[..2] != [3, 14] {
         return Err(error(Stage::Identity, 0));
     }
-    mapped(d, 0, |out, data| {
-        mapped(d, READ_ONLY, |ib, code| {
-            if out.gpu == ib.gpu || out.id == ib.id {
-                return Err(error(Stage::Allocate, 0));
-            }
-            d.write(data, [GUARD, !MARKER, GUARD, GUARD]);
-            d.write(code, marker(out.gpu));
-            let ctx = d.create()?;
+    mapped(d, 0, None, |out, data| {
+        mapped(d, READ_ONLY, Some(out), |ib, code| {
+            let test = kernel.map(|k| shader::prepare(k, ib, out)).transpose()?;
+            let bytes = if let Some(t) = &test {
+                d.write(data, &t.input);
+                d.write(code, &t.code);
+                t.command_bytes
+            } else {
+                d.write(data, &[GUARD, !MARKER, GUARD, GUARD]);
+                d.write(code, &marker(out.gpu));
+                16
+            };
+            let (ctx, flags) = d.create()?;
             if ctx == 0 {
                 return Err(error(Stage::Context, 0));
             }
-            let result = d.submit(ctx, ib, out).and_then(|timestamp| {
+            if flags & CONTEXT_FLAGS != CONTEXT_FLAGS {
+                return finish(Err(error(Stage::Context, 0)), d.destroy(ctx));
+            }
+            let result = d.submit(ctx, ib, out, bytes).and_then(|timestamp| {
                 if timestamp == 0 {
                     return Err(error(Stage::Submit, 0));
                 }
                 d.wait(ctx, timestamp, WAIT_MS)?;
-                if d.read(data) != [GUARD, MARKER, GUARD, GUARD] {
-                    return Err(error(Stage::Readback, 0));
+                if let Some(t) = &test {
+                    let mut values = vec![0; t.input.len()];
+                    d.read(data, &mut values);
+                    t.validate(&values)?;
+                } else {
+                    let mut words = [0; 4];
+                    d.read(data, &mut words);
+                    if words != [GUARD, MARKER, GUARD, GUARD] {
+                        return Err(error(Stage::Readback, 0));
+                    }
                 }
                 Ok(Submission {
                     chip_id: info.chip_id,

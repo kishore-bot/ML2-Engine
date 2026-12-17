@@ -27,7 +27,7 @@ fingerprint() {
     "$profdata" --version
     "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" --version
     sha256sum Cargo.toml Cargo.lock scripts/android-pgo.sh scripts/android-pgo-train.py scripts/qdc-bench.py
-    find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
+    find apps crates -type f \( -name '*.rs' -o -name '*.c' -o -name '*.cpp' -o -name Cargo.toml \) -print0 |
         LC_ALL=C sort -z | xargs -0 sha256sum
 }
 

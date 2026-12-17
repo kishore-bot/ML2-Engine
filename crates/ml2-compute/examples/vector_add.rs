@@ -1,7 +1,10 @@
 //! Run CPU checks, export offline shader bytes, or probe with no fallback.
 use ml2_compute::{
     device,
-    kernel::{Kernel, Target},
+    kernel::{
+        Kernel, Target,
+        a8xx::{ElementwiseF32, Inference},
+    },
     simulator::{Arguments, CpuSimulator, Launch},
 };
 use std::{fs::File, io::Write, process::ExitCode};
@@ -15,8 +18,32 @@ fn main() -> ExitCode {
         args.next(),
         args.next(),
     ) {
-        (Some("emit-a8xx"), Some(path), None) => {
-            let image = match kernel.emit_a8xx() {
+        (
+            Some(
+                op @ ("emit-a8xx" | "emit-residual-f32" | "emit-gate-f32" | "emit-matvec-f32"
+                | "emit-rms-f32" | "emit-softmax-f32"),
+            ),
+            Some(path),
+            None,
+        ) => {
+            let encoded = match op {
+                "emit-residual-f32" => Ok(ElementwiseF32::ResidualAdd.emit_a8xx()),
+                "emit-gate-f32" => Ok(ElementwiseF32::GateProduct.emit_a8xx()),
+                "emit-matvec-f32" | "emit-rms-f32" | "emit-softmax-f32" => {
+                    let kernel = match op {
+                        "emit-matvec-f32" => Inference::MatVec { scale: 0.5 },
+                        "emit-rms-f32" => Inference::RmsNorm { epsilon: 1e-5 },
+                        _ => Inference::Softmax,
+                    };
+                    let weights = (op != "emit-softmax-f32").then_some(128..144);
+                    let dispatch = kernel
+                        .emit_a8xx(4, 4, 64..128, weights, 192..256)
+                        .expect("fixed four-column diagnostic layout");
+                    Ok(dispatch.image)
+                }
+                _ => kernel.emit_a8xx(),
+            };
+            let image = match encoded {
                 Ok(image) => image,
                 Err(e) => {
                     eprintln!("A8xx encoding failed: {e:?}");
@@ -45,7 +72,9 @@ fn main() -> ExitCode {
             Target::Adreno
         }
         _ => {
-            eprintln!("usage: vector_add cpu-simulator|emit-a8xx <new-file>|adreno");
+            eprintln!(
+                "usage: vector_add cpu-simulator|adreno|emit-a8xx <new-file>|emit-{{residual,gate,matvec,rms,softmax}}-f32 <new-file>"
+            );
             return ExitCode::from(2);
         }
     };

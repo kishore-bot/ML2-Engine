@@ -1,6 +1,6 @@
 # Phase 63 — Sustained execution and thermal control
 
-**Status** — The CPU harness and runtime instrumentation are implemented. The host tests exercised the guard with simulated sensors and the CLI emitted live progress on a short SmolLM2 request. No physical SM7635 session qualified here. The thermal service format, accessible frequency files, battery sensors, overhead, capacity and sustained throughput still require device validation.
+**Status** — The [SM7635 comparison](SM7635_CROSSOVER.md) exercises the guard on a physical phone during repeated loads, prompt processing and natural generation. The separate 30-minute decode requirement per policy and long-context capacity tests remain open.
 
 Use the [Phase 63 harness](../scripts/sustain-arm.py) for this gate. The earlier battery-only experiments remain historical comparisons. No phone provisioning or installation occurs in this harness.
 

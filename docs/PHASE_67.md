@@ -1,5 +1,11 @@
 # Phase 67 — Hexagon research
 
+## Consistency across captures
+
+The auditor checks tensor sizes and the effective FP32 blocked value of the external AR1 mask across prompt lengths, replay and greedy runs. AR128 uses an internal mask. Each AR128 run is compared to the matching AR1 reference.
+
+The auditor indexes AR1 prompt histories in a prefix tree. Repeated histories must agree on both predicted IDs and scores, logits, cache deltas, committed KV fingerprints and KV error measurements. The report counts these comparisons in `shared_prompt_steps_checked`. A zero count means there were no repeated histories. These checks can find inconsistent evidence without certifying an internal mask or enabling HTP.
+
 **Decision on 2026-12-17** — Exclude all HTP graphs from automatic routing. The [earlier SmolLM2 W8A16 trial](../native/hexagon/README.md#physical-smollm2-trial-on-snapdragon-7s-gen-3) matched zero of three full CPU answers and measured 0.79–0.97 post-first tokens/s. No matched source, calibration and device capture for the new graph pair was available in this offline run. Those earlier measurements cannot qualify a new graph.
 
 The [standalone QNN runner](../native/hexagon/ml2-htp.cpp) remains independent of the Rust compute crate. Only explicit HTP requests use the graph runner. CPU sessions and automatic selection load no QNN libraries or contexts.

@@ -12,6 +12,9 @@ tokio = { version = "1.54.2", features = ["sync"], optional = true }
 
 [features]
 ablation = ["ml2-decoder/ablation"]
+native-math = ["ml2-decoder/native-math"]
+native-q6 = ["ml2-decoder/native-q6"]
+native-q4 = ["ml2-decoder/native-q4"]
 async-stream = ["dep:tokio"]
 
 [dev-dependencies]

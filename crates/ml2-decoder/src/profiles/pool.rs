@@ -339,22 +339,18 @@ impl<'a, T> Chunks<'a, T> {
         }
     }
 
-    /// SAFETY: each i may be used at most once per job, even on failure.
-    unsafe fn apply(
-        &self,
-        i: usize,
-        work: impl FnOnce(&mut [T]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    // Returning a raw slice does not borrow anything. The dispatcher must
+    // establish unique ownership before dereferencing a claimed range.
+    fn range(&self, i: usize) -> Result<*mut [T], String> {
         let start = i
             .checked_mul(self.chunk)
             .filter(|&n| n < self.len)
             .ok_or("invalid chunk index")?;
         let n = self.chunk.min(self.len - start);
-        // SAFETY: start..start+n is in the original allocation and disjoint
-        // from every other claim. For ZSTs add preserves the original aligned
-        // non-null address and ranges share no bytes, as in chunks_mut.
-        // The callback cannot retain the slice past its invocation.
-        work(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), n) })
+        Ok(std::ptr::slice_from_raw_parts_mut(
+            self.ptr.wrapping_add(start),
+            n,
+        ))
     }
 }
 
@@ -679,9 +675,93 @@ impl Pool {
             return Err("empty task chunk".into());
         }
         let count = items.len().div_ceil(chunk);
+        let chunks = Chunks::new(items, chunk);
+        self.dispatch_indices(parallel, count, batch, |i| {
+            // SAFETY: each index is unique and the job joins before return.
+            work(i, unsafe { &mut *chunks.range(i)? })
+        })
+    }
+
+    /// Concatenate three logical task ranges without materializing a vector
+    /// of per-stripe descriptors. Each output may have a different tail.
+    pub(super) fn for_three<T: Send>(
+        &mut self,
+        outputs: [&mut [T]; 3],
+        widths: [usize; 3],
+        work: impl Fn(usize, usize, &mut [T]) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        if widths.contains(&0) {
+            return Err("empty task chunk".into());
+        }
+        let mut ends = [0; 3];
+        let mut count = 0usize;
+        for (i, out) in outputs.iter().enumerate() {
+            count = count
+                .checked_add(out.len().div_ceil(widths[i]))
+                .ok_or("too many task chunks")?;
+            ends[i] = count;
+        }
+        let mut iter = outputs.into_iter();
+        let ranges = widths.map(|w| Chunks::new(iter.next().unwrap(), w));
+        self.dispatch_indices(true, count, Some(self.claim_batch), |i| {
+            let m = usize::from(i >= ends[0]) + usize::from(i >= ends[1]);
+            let j = if m == 0 { i } else { i - ends[m - 1] };
+            // SAFETY: prefix sums map each claim to a unique (matrix, stripe).
+            // The three input slices are exclusive until all workers join.
+            work(m, j, unsafe { &mut *ranges[m].range(j)? })
+        })
+    }
+
+    /// Each task borrows the same row range from every token. Metadata is
+    /// bounded by the batch size, regardless of the number of worker stripes.
+    pub(super) fn for_columns<const N: usize>(
+        &mut self,
+        parallel: bool,
+        outputs: &mut [Vec<f32>],
+        rows: std::ops::Range<usize>,
+        width: usize,
+        work: impl Fn(usize, &mut [&mut [f32]]) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        let tokens = outputs.len();
+        if !(1..=N).contains(&tokens)
+            || width == 0
+            || rows.is_empty()
+            || outputs.iter().any(|y| y.len() < rows.end)
+        {
+            return Err("invalid projection ranges".into());
+        }
+        let mut columns = outputs
+            .iter_mut()
+            .map(|y| Chunks::new(&mut y[rows.clone()], width));
+        let ranges: [_; N] = std::array::from_fn(|_| columns.next());
+        self.dispatch_indices(
+            parallel,
+            rows.len().div_ceil(width),
+            Some(self.claim_batch),
+            |i| {
+                let mut views: [&mut [f32]; N] = std::array::from_fn(|_| &mut [][..]);
+                for (view, column) in views[..tokens].iter_mut().zip(&ranges) {
+                    // SAFETY: columns borrow distinct token buffers. For each
+                    // column, i selects a unique stripe. Only this callback gets
+                    // these slices and all workers retire before outputs return.
+                    *view = unsafe { &mut *column.as_ref().unwrap().range(i)? };
+                }
+                work(i, &mut views[..tokens])
+            },
+        )
+    }
+
+    // Issue each index at most once, including serial execution and errors.
+    fn dispatch_indices(
+        &mut self,
+        parallel: bool,
+        count: usize,
+        batch: Option<usize>,
+        work: impl Fn(usize) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
         if !parallel || self.threads() == 1 || count < 2 {
-            for (i, part) in items.chunks_mut(chunk).enumerate() {
-                work(i, part)?;
+            for i in 0..count {
+                work(i)?;
             }
             return Ok(());
         }
@@ -690,27 +770,20 @@ impl Pool {
         if count > usize::MAX - self.threads() {
             return Err("too many task chunks".into());
         }
-        let chunks = Chunks::new(items, chunk);
-        // SAFETY: fetch_add or disjoint fixed partitions assign unique
+        // fetch_add or disjoint fixed partitions assign unique
         // indices below count. The stop store only writes count. Retire
         // joins all active tasks before this borrow ends, even on unwind.
         let fixed = self.fixed && batch.is_some();
         let width = claim_width(count, self.threads(), batch.unwrap_or(1));
         if width == 1 {
-            return self.run(count, count, fixed, &|i| unsafe {
-                chunks.apply(i, |ys| work(i, ys))
-            });
+            return self.run(count, count, fixed, &work);
         }
         // Each claim owns a disjoint run of consecutive task indices. Within
         // the run, propagate the first error before executing the next task.
         self.run(count.div_ceil(width), count, fixed, &|claim| {
             let start = claim * width;
             for i in start..start.saturating_add(width).min(count) {
-                // SAFETY: disjoint claims partition 0..count. The last one
-                // is truncated at count, and run waits for all active claims.
-                unsafe {
-                    chunks.apply(i, |ys| work(i, ys))?;
-                }
+                work(i)?;
             }
             Ok(())
         })
@@ -799,6 +872,72 @@ mod tests {
             pin_fast,
             ..Parallelism::default()
         })
+    }
+
+    #[test]
+    fn grouped_claims_cover_each_output_once_and_recover_from_errors() {
+        for threads in [1, 2, 4] {
+            let mut p = pool(threads, false);
+            for fixed in [false, true] {
+                p.fixed = fixed;
+                for batch in [1, 4] {
+                    p.claim_batch = batch;
+                    for lengths in [[0, 0, 0], [0, 1, 0], [31, 0, 89], [203, 211, 47]] {
+                        let mut outputs = lengths.map(|n| vec![0usize; n]);
+                        let widths = [7, 3, 2];
+                        let [a, b, c] = &mut outputs;
+                        p.for_three([a, b, c], widths, |m, i, ys| {
+                            for (j, v) in ys.iter_mut().enumerate() {
+                                *v += 1000 * m + i * widths[m] + j + 1;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        for (m, values) in outputs.iter().enumerate() {
+                            assert!(
+                                values
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(j, &v)| v == 1000 * m + j + 1)
+                            );
+                        }
+                    }
+                    let mut columns = vec![vec![0.; 79]; 5];
+                    assert!(
+                        p.for_columns::<4>(true, &mut columns, 0..79, 2, |_, _| Ok(()))
+                            .is_err()
+                    );
+                    assert!(
+                        p.for_columns::<8>(true, &mut columns, 0..80, 2, |_, _| Ok(()))
+                            .is_err()
+                    );
+                    assert!(
+                        p.for_columns::<8>(true, &mut columns, 0..79, 0, |_, _| Ok(()))
+                            .is_err()
+                    );
+                    let failed = p.for_columns::<8>(true, &mut columns, 0..79, 2, |i, _| {
+                        if i == 5 {
+                            return Err("stop".into());
+                        }
+                        Ok(())
+                    });
+                    assert_eq!(failed.unwrap_err(), "stop");
+                    p.for_columns::<8>(true, &mut columns, 1..78, 2, |_, ys| {
+                        for y in ys {
+                            for v in y.iter_mut() {
+                                *v += 1.;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    for y in &columns {
+                        assert_eq!((y[0], y[78]), (0., 0.));
+                        assert_eq!(y[1..78], [1.; 77]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

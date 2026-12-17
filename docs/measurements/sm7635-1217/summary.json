@@ -1,0 +1,283 @@
+{
+  "seconds": 1202.595,
+  "token_limit": 64,
+  "trials": 134,
+  "paired_trials": 130,
+  "terminal": "window_end",
+  "hashes": {
+    "rust-arm64": "ada0f5f7bad9d7cfe5415d1af529ec8d7269f17d130261a064ea56137e091e66",
+    "native-arm64": "7095337438283eb5191aa30f8356e3ba049f656b771ded7ef509cee33deeac80",
+    "cpp-arm64": "ecc7a71be86fa6f6e3a60ca4188b400583edf045705247ee83d59379b9ac0a39",
+    "all-arm64": "1a8ca914d3c1d7866cb60217d57f1e1e41ec2c7f66dbada8b9e6c5ca04cc13ea",
+    "ref-i8mm": "423c6f57117b5109adddd02c2a94889d1687c335325a45c0e348c9eccf80459a",
+    "smol.gguf": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+    "lfm.gguf": "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+    "qwen.gguf": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+  },
+  "samples": 1194,
+  "sensor_span_s": 1201.05,
+  "max_sample_gap_s": 1.46,
+  "peak_status": 0,
+  "events": 0,
+  "battery_c": [
+    35.0,
+    36.0
+  ],
+  "models": {
+    "smol": {
+      "medians": {
+        "rust-arm64": {
+          "n": 9,
+          "load_ms": 106.558,
+          "ttft_ms": 1820.994,
+          "tps": 42.24,
+          "tps_range": [
+            38.153,
+            42.437
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "native-arm64": {
+          "n": 9,
+          "load_ms": 99.867,
+          "ttft_ms": 1824.17,
+          "tps": 42.254,
+          "tps_range": [
+            42.069,
+            42.896
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "cpp-arm64": {
+          "n": 9,
+          "load_ms": 94.157,
+          "ttft_ms": 1820.822,
+          "tps": 42.27,
+          "tps_range": [
+            42.147,
+            43.316
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 4572288
+          }
+        },
+        "all-arm64": {
+          "n": 9,
+          "load_ms": 93.967,
+          "ttft_ms": 1819.112,
+          "tps": 42.299,
+          "tps_range": [
+            41.894,
+            43.043
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 3654720,
+            "cpp_q6_sdot": 4572288
+          }
+        },
+        "ref-i8mm": {
+          "n": 9,
+          "load_ms": 163,
+          "ttft_ms": 12852.083,
+          "tps": 32.655,
+          "tps_range": [
+            17.452,
+            44.691
+          ]
+        }
+      },
+      "matched": true,
+      "ml2": [
+        "f03e925ef330df8e4e740100c6e8a226ed05da9a7ecef11a16fdf71d50790d19",
+        64,
+        false
+      ],
+      "reference": [
+        "f03e925ef330df8e4e740100c6e8a226ed05da9a7ecef11a16fdf71d50790d19",
+        64,
+        false
+      ],
+      "logits": [
+        "e4d85d4a50b26a1b",
+        "9180706af40162bc"
+      ]
+    },
+    "lfm": {
+      "medians": {
+        "rust-arm64": {
+          "n": 9,
+          "load_ms": 500.755,
+          "ttft_ms": 3096.616,
+          "tps": 15.51,
+          "tps_range": [
+            15.367,
+            15.576
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "native-arm64": {
+          "n": 9,
+          "load_ms": 503.433,
+          "ttft_ms": 3094.35,
+          "tps": 15.382,
+          "tps_range": [
+            15.056,
+            15.561
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "cpp-arm64": {
+          "n": 9,
+          "load_ms": 536.099,
+          "ttft_ms": 3087.293,
+          "tps": 15.455,
+          "tps_range": [
+            14.744,
+            15.59
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 8146944
+          }
+        },
+        "all-arm64": {
+          "n": 9,
+          "load_ms": 496.832,
+          "ttft_ms": 2887.929,
+          "tps": 15.605,
+          "tps_range": [
+            15.402,
+            16.031
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 124462080,
+            "cpp_q6_sdot": 8146944
+          }
+        },
+        "ref-i8mm": {
+          "n": 9,
+          "load_ms": 903,
+          "ttft_ms": 2061.437,
+          "tps": 14.458,
+          "tps_range": [
+            11.671,
+            16.394
+          ]
+        }
+      },
+      "matched": false,
+      "ml2": [
+        "de546ab405a9a8732fd04f82a8ab2e82c9c6c73774ece7b7186cf4ae28966d75",
+        10,
+        true
+      ],
+      "reference": [
+        "f3ddd357661ea67805d433cb6ab54c6fbc77b7820c78f1dc24b30312e791a706",
+        13,
+        true
+      ],
+      "logits": [
+        "20625692eb342114",
+        "650ac0fcd02f7e0b"
+      ]
+    },
+    "qwen": {
+      "medians": {
+        "rust-arm64": {
+          "n": 8,
+          "load_ms": 792.746,
+          "ttft_ms": 5827.566,
+          "tps": 10.265,
+          "tps_range": [
+            10.145,
+            10.286
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "native-arm64": {
+          "n": 8,
+          "load_ms": 784.648,
+          "ttft_ms": 5812.179,
+          "tps": 10.237,
+          "tps_range": [
+            10.132,
+            10.334
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 0
+          }
+        },
+        "cpp-arm64": {
+          "n": 8,
+          "load_ms": 772.058,
+          "ttft_ms": 5823.377,
+          "tps": 10.267,
+          "tps_range": [
+            10.203,
+            10.336
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 0,
+            "cpp_q6_sdot": 99565568
+          }
+        },
+        "all-arm64": {
+          "n": 8,
+          "load_ms": 810.072,
+          "ttft_ms": 5062.955,
+          "tps": 10.331,
+          "tps_range": [
+            9.78,
+            10.362
+          ],
+          "native_calls": {
+            "cpp_q4_sdot": 194822144,
+            "cpp_q6_sdot": 99565568
+          }
+        },
+        "ref-i8mm": {
+          "n": 8,
+          "load_ms": 1539.5,
+          "ttft_ms": 3500.627,
+          "tps": 10.52,
+          "tps_range": [
+            9.273,
+            12.292
+          ]
+        }
+      },
+      "matched": true,
+      "ml2": [
+        "f03e925ef330df8e4e740100c6e8a226ed05da9a7ecef11a16fdf71d50790d19",
+        64,
+        false
+      ],
+      "reference": [
+        "f03e925ef330df8e4e740100c6e8a226ed05da9a7ecef11a16fdf71d50790d19",
+        64,
+        false
+      ],
+      "logits": [
+        "6065b67c3e897438",
+        "f5d5ced6a835edab"
+      ]
+    }
+  }
+}

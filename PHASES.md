@@ -2,9 +2,9 @@
 
 **Target** — Android ARM64 on Qualcomm Snapdragon, starting with SM7635 and Adreno 810. The [master plan](MASTER_PLAN.md) contains the code review and evidence. These phases continue [phases 53–57](docs/PHASES_53_57.md) and retain the numbering of the [earlier roadmap](docs/PLAN_AFTER_57.md).
 
-**Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. Physical SM7635 qualification and latency measurements remain open.
+**Phases 58 and 59 are implemented.** [Host checks and Android instructions](docs/PHASES_58_59.md) cover the loader and profiler. The Android ARM64 release builds. The [SM7635 measurements](docs/SM7635_CROSSOVER.md) cover startup and generation. Full qualification remains open.
 
-[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. The phone sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an offline A8xx encoder and independent KGSL discovery and marker checks. Physical qualification remains open. [Phase 67](docs/PHASE_67.md) excludes Hexagon pending matched device evidence. [Phase 68](docs/PHASE_68.md) separates offline CPU calibration from interactive selection. Phase 69 remains open. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
+[Phase 60](docs/PHASE_60.md) has a reproducible host comparison. Numerical promotion remains blocked. [Phase 61](docs/PHASE_61.md) has working scheduling controls and host and emulated ARM checks. A guarded phone comparison covers Rust, C23 and C++26 builds at four threads. The wider scheduling sweep remains open. [Phase 63](docs/PHASE_63.md) adds a guarded qualification harness. [Phase 64](docs/PHASE_64.md) exposes the Rust session through the C ABI and Kotlin/JNI connector. [Phase 65](docs/PHASE_65.md) adds isolated long-context measurements. [Phase 66](docs/PHASE_66.md) adds a CPU simulator, an A8xx encoder and separate KGSL marker and shader diagnostics. Application qualification remains open. [Phase 67](docs/PHASE_67.md) excludes Hexagon pending matched device evidence. [Phase 68](docs/PHASE_68.md) separates offline CPU calibration from interactive selection. Phase 69 remains open. Keep Rust CPU execution available throughout. GPU and NPU research may finish with a documented unsupported result for a device. Neither blocks the CPU test run. **Phase 69 is the final testing phase.**
 
 ## Phase 58 — Verified model loading
 
@@ -42,7 +42,8 @@
 
 - [x] Record battery temperature, Android thermal status, effective thread count, frequency where available, memory and decode rate throughout a request.
 - [x] Implement continuous qualification guards for battery ≥42 °C, severe Android thermal status or missing required telemetry. Keep forced-length capacity runs separate from natural generation.
-- [ ] Run the [guarded sweep and paired endurance trials](docs/PHASE_63.md) on the target phone. Simulated guard tests passed.
+- [x] Complete a [20-minute wall-clock comparison](docs/SM7635_CROSSOVER.md) across Rust, C, C++ and the pinned reference on SM7635.
+- [ ] Run the [guarded sweep and paired endurance trials](docs/PHASE_63.md) on the target phone.
 
 **Exit when** the harness records every throttle, recovery, early stop and abort with its cause.
 
@@ -67,7 +68,7 @@
 
 Build a CUDA-like programming model for ML2's own kernels. The new path excludes OpenCL, Vulkan, CUDA libraries and third-party GPU inference frameworks. CUDA source and binary compatibility are outside the goal. The phone's kernel driver and firmware remain prerequisites.
 
-**In progress** — The [CPU reference checks](docs/PHASE_66.md) passed on x86-64 and emulated ARM64. The connector can query KGSL chip and version metadata. The ARM64 layout matches the published SM7635 header. A separate diagnostic allocates and maps two buffers, submits a command-processor marker, waits and checks readback. Only simulated tests and cross-builds have run. The offline A8xx encoder produced a 256-byte vector-add binary that passed the ISA checks. Steps 66.1 and 66.3 still need on-device validation. Physical dispatch and inference kernels in 66.4–66.5 remain pending.
+**In progress** — Direct KGSL memory allocation, mapping, command submission, completion and marker readback passed under the Android shell on SM7635. [Device evidence](docs/PHASE_66.md) distinguishes the marker, fixed A8xx shader checks and model execution. Ten guarded shader diagnostics passed twice, including 127 elements across two workgroups and a three-stage attention calculation. The encoder supports integer vector addition, FP32 residual and gate operations, scaled matrix-vector multiplication, RMSNorm and softmax. Application permissions, quantized layers and full GPU inference remain open.
 
 | Step | Work | Evidence required to advance |
 |---|---|---|
@@ -83,7 +84,7 @@ Build a CUDA-like programming model for ML2's own kernels. The new path excludes
 
 **[Excluded from auto](docs/PHASE_67.md)** — The previous graph failed all three completion comparisons. No matched physical graph pair was available.
 
-- [x] Keep QNN isolated. Add a [pinned evidence audit](docs/HTP_BUNDLE.md) for source weights, calibration, logits, masking, positions, clipping and KV transfer.
+- [x] Keep QNN isolated. Add a [pinned evidence audit](docs/HTP_BUNDLE.md) for source weights, calibration, logits, masking, positions, clipping, KV transfer, graph tensor sizes and shared prompt histories.
 - [x] Exercise 127, 128 and 129 tokens in host fixtures. Add strict clipping checks, AR128 tracing, teacher forcing and timing through context release.
 - [ ] Collect matched device traces and measure setup, transfer and full generation time before reconsidering the exclusion.
 

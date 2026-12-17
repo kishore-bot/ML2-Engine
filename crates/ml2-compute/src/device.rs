@@ -37,11 +37,40 @@ pub struct Submission {
     pub timestamp: u32,
 }
 
+/// Fixed, generated shader tests only. The caller cannot provide commands,
+/// addresses, machine code or dimensions. No model backend is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderCheck {
+    Vector,
+    VectorTail,
+    VectorGroups,
+    Residual,
+    Tail,
+    Gate,
+    MatVec,
+    RmsNorm,
+    Softmax,
+    Attention,
+}
+
+pub fn check_shader(kernel: ShaderCheck) -> Result<Submission, SubmissionError> {
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    return submission::check(Some(kernel));
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        let _ = kernel;
+        Err(SubmissionError {
+            stage: Stage::UnsupportedPlatform,
+            errno: 0,
+        })
+    }
+}
+
 /// Explicit, synchronous diagnostic. Call off the UI thread. Does not change
 /// routing, accept user command streams, execute shaders or fall back to CPU.
 pub fn check_submission() -> Result<Submission, SubmissionError> {
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    return submission::check();
+    return submission::check(None);
     #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
     Err(SubmissionError {
         stage: Stage::UnsupportedPlatform,

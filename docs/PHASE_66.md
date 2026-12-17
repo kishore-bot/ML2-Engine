@@ -1,6 +1,6 @@
 # Phase 66 — Custom Adreno compute runtime
 
-**Status on 2026-12-16** — The [Rust compute crate](../crates/ml2-compute) runs integer kernels in a CPU simulator and emits A8xx machine code for offline validation. The connector has separate read-only and write diagnostics. No phone was attached during verification. Adreno inference remains disabled and model inference stays on its existing CPU path. This crate has no external dependencies.
+**Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. Model execution remains on CPU.
 
 ## Check device access from the connector
 
@@ -8,7 +8,7 @@ Call `Ml2Model.probeAdreno()` on a worker in the process that will run inference
 
 The [probe](../crates/ml2-compute/src/device.rs) opens `/dev/kgsl-3d0` read-only on Android ARM64. If it is a character device, the [KGSL binding](../crates/ml2-compute/src/device/kgsl.rs) requests device info and compatibility versions, then closes the descriptor. It reads the optional display label separately from `/sys/class/kgsl/kgsl-3d0/gpu_model`. No contexts, mappings or compute commands are requested.
 
-Nothing's [C5.0 release](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/README.md) covers build `261023-2146`. The [earlier phone inspection](SNAPDRAGON_OPTIMIZATION.md) recorded a later build `261106-1007` and the label `Adreno810v1`. The published [Volcano device tree](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/proprietary/graphics-devicetree/gpu/volcano-gpu.dtsi) and [driver list](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno-gpulist.h) reference Gen8 3.0. Treat this as a candidate until the installed chip, driver and instruction set are established.
+Nothing's [C5.0 release](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/README.md) covers build `261023-2146`. The [earlier phone inspection](SNAPDRAGON_OPTIMIZATION.md) recorded a later build `261106-1007` and the label `Adreno810v1`. The published [Volcano device tree](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/proprietary/graphics-devicetree/gpu/volcano-gpu.dtsi) and [driver list](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno-gpulist.h) reference Gen8 3.0. The device run used build `C5.0-261106-1007` and kernel `6.1.172-android14-11-g4538f521463f-ab16467005`. The public sources describe a different build.
 
 The [Adreno property handler](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno.c) returns the raw chip ID. Preserve it in hexadecimal. The [KGSL header](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/include/uapi/linux/msm_kgsl.h) freezes the driver compatibility number at 3.14. The [version handler](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c) also reports a device version. Neither number qualifies a feature or identifies the installed firmware.
 
@@ -22,18 +22,18 @@ In C, initialize `ml2_gpu_probe probe = { .size = sizeof(probe), .version = ML2_
 
 ## Explicit command submission diagnostic
 
-The [Rust diagnostic](../crates/ml2-compute/src/device/submission.rs) and [Android binding](../crates/ml2-compute/src/device/submission/android.rs) implement one fixed command. Neither accepts a command stream or GPU address from the caller. The normal model path and read-only probe never invoke it. The legacy OpenCL backend, feature flag, device tests and build commands have been removed.
+The [Rust diagnostic](../crates/ml2-compute/src/device/submission.rs) and [Android binding](../crates/ml2-compute/src/device/submission/android.rs) implement a fixed marker and a separate set of closed shader diagnostics. Neither accepts a command stream or GPU address from the caller. The normal model path and read-only probe never invoke it. The legacy OpenCL backend, feature flag, device tests and build commands have been removed.
 
-1. Open the character device for reading and writing. Check both properties on that descriptor. Restrict this experiment to raw chip ID `0x44010000` from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. This is a candidate ID. The phone may report a different revision. A display label alone cannot enable the test.
-2. Allocate a writable result page and a GPU-read-only command page with [GPUMEM_ALLOC_ID](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c). Use the actual CPU page size and each returned mapping footprint. Reject unexpected cache modes, sizes and addresses.
-3. Create a context with per-context timestamps. Submit a 16-byte [PM4 type 7 packet](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_pm4types.h) using KGSL GPU_COMMAND. The [Gen8 memory write](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_ringbuffer.c) targets the second word of the result page. Wait for the returned timestamp with a 2,000 ms timeout. No command is retried on failure.
+1. Open the character device for reading and writing. Check both properties on that descriptor. Restrict this experiment to raw chip ID `0x44010000` from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. The tested phone reported this exact identity. A display label alone cannot enable the test.
+2. Allocate a writable result page and a GPU-read-only command page with [GPUMEM_ALLOC_ID](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c). Use the actual CPU page size and each returned mapping footprint. Reject unexpected cache modes, sizes, repeated IDs and aliases before the second mapping. A repeated allocation ID is released once.
+3. Create a context and check the returned preamble, no-GMEM and per-context timestamp flags before submission. Submit a 16-byte [PM4 type 7 packet](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_pm4types.h) using KGSL GPU_COMMAND. The [Gen8 memory write](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_ringbuffer.c) targets the second word of the result page. Wait for the returned timestamp with a 2,000 ms timeout. No command is retried on failure.
 4. Require the expected word and all three guard words. Detach the context before releasing mappings and allocations. Driver cleanup may take longer than the wait. Failed cleanup prevents success. If both completion and context teardown are uncertain, leave allocation teardown to the driver.
 
 Use `Ml2Model.checkAdrenoSubmission()` from a worker in the intended application process. The C equivalent is `ml2_gpu_check_submission_v1` with a size- and version-initialized `ml2_gpu_submission`. Check both the ABI return value and the stage. Only stage 0 reports verified marker completion. Other stages indicate unsupported platform, open, identity, allocation, mapping, context creation, submission, wait, readback or cleanup failure.
 
 For an independent shell check, build with `bash scripts/verify-arm-phone.sh`. The script leaves `target/arm-phone/kgsl_marker` on the host. Once deployed, run `./kgsl_marker --submit-marker` under ordinary shell permissions. Record the status, raw identity, Android build and kernel version. A successful result verifies one command-processor write in that process. It does not verify shader dispatch, model execution, speed or application permissions.
 
-Host and emulated ARM tests use a fake driver to check packet parity, 64-bit addressing, guard corruption, timeout handling and resource release. The standalone host command reports unsupported platform. The Android ARM64 build and C layout assertions passed. No physical result is available.
+Host and emulated ARM tests use a fake driver to check packet parity, 64-bit addressing, guard corruption, timeout handling and resource release. The standalone host command reports unsupported platform. The Android ARM64 build and C layout assertions passed. The phone returned `marker_verified=true`, `shader_dispatches=0`, `model_dispatches=0`, `fallback=false`.
 
 ### Check the ARM64 interface layout
 
@@ -48,38 +48,72 @@ cc="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 "$cc" -std=c23 -fsyntax-only -Wall -Werror -I target/phase64-arm native/abi/check_kgsl.c
 ~~~
 
+## Closed A810 shader diagnostic
+
+The [final phone transcript](measurements/sm7635-1217/kgsl.txt) records two complete passes of ten fixed shader checks. All output and guard checks passed, including 127 elements across two workgroups. Each operation created a new KGSL context, so timestamp 1 is local to each check. No model dispatches ran.
+
+The first hardware test failed at readback. An instrumented build found 3 correct results, 61 untouched outputs and no changes outside the output. The encoder and simulator had both put the group ID in per-lane register `r1.x`. We changed the device configuration and instruction input to shared slot 192, following the [workgroup ID lowering](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_compiler_nir.c) and [register layout](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3.h). The simulator now poisons the old location, and the packet and XML checks independently require slot 192.
+
+The [example](../crates/ml2-compute/examples/kgsl_shader.rs) accepts a single kernel name. Its [command builder](../crates/ml2-compute/src/device/submission/shader.rs) puts generated instructions and commands in disjoint regions of a GPU-read-only page. One private data page holds deterministic inputs, outputs and guard words. The caller cannot pass addresses, binaries, dimensions or command packets. Each launch uses one or two 64-lane workgroups and the same KGSL identity checks and timestamp deadline as the marker. Every expected output must be written. Changes to input or guard words fail the check.
+
+The implementation uses public [register definitions](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/registers/adreno/a6xx.xml), [PM4 fields](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/registers/adreno/adreno_pm4.xml), [compute dispatch examples](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/computerator/a6xx.cc) and [special-function encodings](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat4.xml). These sources are references only. The runtime links no graphics library.
+
+Build with `bash scripts/verify-arm-phone.sh`. Use `./kgsl_shader vector` on the supported device after the marker succeeds. Check each stage separately and stop at the first error. The sequence is `vector`, `vector-tail`, `vector-groups`, `residual`, `tail`, `gate`, `matvec`, `rms`, `softmax`, `attention`. The vector cases use the integer interpreter as the oracle, including overflow and a 63-element tail. The four-column FP32 attention check issues scaled key/query multiplication, stable softmax and a transposed value projection. The three dispatches share one private data page and return all intermediate results for inspection. RMSNorm, softmax and attention allow absolute error up to 1e-5. The other checks require exact bits.
+
 ## Offline Adreno machine code
 
-The [Rust encoder](../crates/ml2-compute/src/kernel/a8xx.rs) emits a candidate A8xx shader through `Kernel::emit_a8xx()`. It shares validation and register allocation with the CPU compiler. Its supported form is a bounds guard, two input loads into distinct registers, one or more wrapping i32 additions or subtractions, and a single output store. Multiplication and division are rejected. The separate `compile(Target::Adreno)` execution request still returns `UnsupportedTarget`.
+The [Rust encoder](../crates/ml2-compute/src/kernel/a8xx.rs) emits a candidate A8xx shader through `Kernel::emit_a8xx()`. It shares validation and register allocation with the CPU compiler. Its supported form is a bounds guard, two input loads into distinct registers, one or more wrapping i32 additions or subtractions, and a single output store. Integer multiplication and division are rejected. The separate `compile(Target::Adreno)` execution request still returns `UnsupportedTarget`.
 
-[Mesa's device table](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) classifies Adreno 810 as A8xx. ML2 uses the public descriptions for [branches](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat0.xml), [arithmetic](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat2.xml) and [global memory](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat6.xml) as offline references. The [compiler settings](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_compiler.c) and [operand delay rules](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_delay.c) informed the delay slots. Actual scheduling, reconvergence, cache behavior and register setup remain unverified on silicon. The Rust crate has no Mesa dependency.
+[Mesa's device table](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) classifies Adreno 810 as A8xx. ML2 uses the public descriptions for [branches](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat0.xml), [arithmetic](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat2.xml) and [global memory](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat6.xml) as offline references. The [compiler settings](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_compiler.c) and [operand delay rules](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_delay.c) informed the delay slots. The XML checks alone cannot establish scheduling, reconvergence, cache visibility or register setup on silicon. The Rust crate has no Mesa dependency.
 
 | Proposed dispatch state | Convention |
 |---|---|
-| Workgroup | 64 lanes along X. The local X ID is in `r0.x` and the group X ID is in `r1.x`. |
+| Workgroup | 64 lanes along X. The local X ID is in `r0.x` and the group X ID is in shared slot 192 (`r48.x`). |
 | Constants | `c0.xy`, `c0.zw` and `c1.xy` hold the left, right and output base addresses as low/high pairs. `c1.z` holds the element count. |
 | Memory | The layout checks nonzero aligned bases, byte ranges, output overlap and lengths from 1 through 2²⁹. The index is checked before scaling by four, so the largest in-range byte offset fits a signed 32-bit register. |
 | Binary | Vector addition emits 17 little-endian 64-bit instructions including END and 15 alignment NOPs, totaling 256 bytes. The image contains no command stream or device mappings. |
 
-### Reproduce the binary
+### Offline FP32 operations
+
+`ElementwiseF32::ResidualAdd` and `ElementwiseF32::GateProduct` emit candidate FP32 addition and multiplication respectively. GateProduct expects an already activated gate and the up projection. The kernels reuse the same guarded indexing, raw 32-bit memory transfers and distinct output buffer. They do not execute the activation, dispatch a shader or select a model backend.
+
+The scalar instruction tests check signed zero, cancellation, partial workgroups and widths including 576 and 2,048. x86-64 and emulated ARM64 exports were byte-identical. Hardware float behavior, including denormals, remains unverified.
+
+| Candidate | SHA-256 |
+| --- | --- |
+| Residual add | `f335ac860adfc1ed60d4ad2dd456323b265f758645c9246c6e95eb47637adab1` |
+| Gate product | `212845c5525208b5828fc8a64095bba780c400c7510dc885d253ccffa5414c37` |
+| Scaled matrix-vector product, width 4 | `4f8c5088258054d24bb93285af7c5dd171f3e3ef5c14afbec1df783b1b7b5aa2` |
+| RMSNorm, width 4 | `882c2cb7a51faa9a1985a4fd38ca116a05d6cc5e67fb03e41417facdd219ed7c` |
+| Softmax, width 4 | `25a50ecf38d0381d9c496e7435722ae5ce93c485adb24823856182ee3d3c6895` |
+
+### Reproduce the binaries
 
 The exporter creates a new file and refuses to replace an existing one. From the repository root in Linux or WSL, run the following with a fresh output directory.
 
 ~~~sh
 out=$(mktemp -d)
 cargo run --locked --release -p ml2-compute --example vector_add -- emit-a8xx "$out/vector_add.bin"
-sha256sum "$out/vector_add.bin"
+cargo run --locked --release -p ml2-compute --example vector_add -- emit-residual-f32 "$out/residual.bin"
+cargo run --locked --release -p ml2-compute --example vector_add -- emit-gate-f32 "$out/gate.bin"
+sha256sum "$out"/*.bin
 ~~~
 
-The x86-64 and emulated AArch64 exports both produced `5743cced7bbe823928ec5639c30318c555921368da4f0dd8be0acaa70d96779d`. The [Rust tests](../crates/ml2-compute/tests/a8xx.rs) decode bytes with a scalar model and verify the addresses and results of vector addition and a two-operation subtraction kernel. They include partial groups, a carry across a 32-bit address boundary and the last group at the length limit.
+The x86-64 and emulated AArch64 exports both produced `c7c3798924a890e6f733a7f4fb7c6beb7eb278420df2cacbd58d38cd8f1cd033`. The [Rust tests](../crates/ml2-compute/tests/a8xx.rs) decode bytes with a scalar model and verify the addresses and results of vector addition and a two-operation subtraction kernel. They include partial groups, a carry across a 32-bit address boundary and the last group at the length limit.
 
 ### Independently check the encoding
 
-The optional [Python checker](../scripts/check-adreno-isa.py) uses Python 3.10+ and five XML files from the [pinned ISA directory](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/). Supply a local copy of that directory as `isa`. This workspace cached it in `target/phase66-check/isa`. The checker verifies each XML digest before parsing and checks every instruction field against the expected vector-add sequence. It rejected all 2,048 single-bit changes and four length changes.
+The optional [Python checker](../scripts/check-adreno-isa.py) uses Python 3.10+ and five core XML files plus `ir3-cat4.xml` for the row kernels from the [pinned ISA directory](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/). Supply a local copy of that directory as `isa`. This workspace cached it in `target/phase66-check/isa`. The checker verifies each XML digest before parsing and checks every instruction field against the requested operation. All six binaries passed. Each instruction word rejected all 64 single-bit changes. Each file also rejected four length changes.
 
 ~~~sh
 isa=target/phase66-check/isa
 python3 -B scripts/check-adreno-isa.py "$isa" "$out/vector_add.bin" --mutations
+python3 -B scripts/check-adreno-isa.py "$isa" "$out/residual.bin" --kernel residual-f32 --mutations
+python3 -B scripts/check-adreno-isa.py "$isa" "$out/gate.bin" --kernel gate-f32 --mutations
+for k in matvec-f32 rms-f32 softmax-f32; do
+    cargo run --locked --release -p ml2-compute --example vector_add -- "emit-$k" "$out/$k.bin"
+    python3 -B scripts/check-adreno-isa.py "$isa" "$out/$k.bin" --kernel "$k" --mutations
+done
 ~~~
 
 ## CPU reference implementation
@@ -102,10 +136,10 @@ The last command deliberately exits with failure while the device target is unsu
 |---|---|
 | Linux x86-64 and emulated AArch64 Linux (QEMU) | All 18 compute tests passed on each, including 1,440 comparisons between source and compiled instructions. The example ran lengths 1, 63, 64, 65, 128 and 1025 three times each with 64 lanes per group. Every result matched the interpreter and scalar wrapping addition, both guards survived and live buffer bytes returned to zero. |
 | Strict Adreno request on host and QEMU | Unsupported platform and target, zero dispatches. |
-| Android ARM64 API 30, NDK r30 | Verified the pinned KGSL layout and cross-built the example, C client and JNI library. No device execution or performance measurement. |
+| Android ARM64 API 30, NDK r30 | Verified the pinned KGSL layout and cross-built the example, C client and JNI library. See the separate physical checks above. |
 
 ## Remaining device work
 
-Record the phone build, kernel version and connector result under ordinary permissions. Obtain matching interface documentation and establish the exact GPU revision before attempting to use the experimental image. Confirm the dispatch state and synchronization rules for that revision. Run the fixed marker diagnostic in the connector process to verify context creation, memory allocation and mapping, submission, completion and cleanup on that device. If access or documentation is unavailable, record the limitation and keep the GPU disabled.
+Verify application permissions using the connector under its normal identity. Keep the shell diagnostic separate. The [row compiler](../crates/ml2-compute/src/kernel/a8xx/inference.rs) supports up to 128 columns with a single scalar reduction per row. Multirow inputs require power-of-two widths. These are bounded arithmetic checks. Full layers require wider reductions, quantized projections, RoPE, KV handling and matching intermediate scores.
 
-Require confirmed device execution with fallback disabled on the same vector lengths and guard checks before adding inference kernels. The [phase checklist](../PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.
+Keep the GPU disabled for model routing until layer parity, safe memory budgets and end-to-end speed including transfers are measured. The [phase checklist](../PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.

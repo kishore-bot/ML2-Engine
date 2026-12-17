@@ -11,3 +11,6 @@ ml2-runtime = { path = "../../crates/ml2-runtime" }
 
 [features]
 ablation = ["ml2-runtime/ablation"]
+native-math = ["ml2-runtime/native-math"]
+native-q6 = ["ml2-runtime/native-q6"]
+native-q4 = ["ml2-runtime/native-q4"]

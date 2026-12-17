@@ -20,7 +20,7 @@ pub(super) fn read(
     size: usize,
     keep: usize,
     prefix: &mut Vec<u8>,
-    parallel: bool,
+    threads: usize,
     cancel: &AtomicBool,
     profile: &mut LoadProfile,
 ) -> Result<(Sha256, Pages)> {
@@ -30,7 +30,7 @@ pub(super) fn read(
         keep,
         prefix,
         Mode {
-            parallel,
+            threads,
             direct: !crate::ablation::disabled("resident"),
         },
         cancel,
@@ -39,8 +39,74 @@ pub(super) fn read(
 }
 
 struct Mode {
-    parallel: bool,
+    threads: usize,
     direct: bool,
+}
+
+// A rolling window of immutable blocks from the final allocation. Each
+// verifier consumes the same slices in order. Backpressure bounds how far
+// reads can get ahead of either digest and keeps cancellation responsive.
+fn pipeline(
+    file: &mut impl Read,
+    size: usize,
+    prefix: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    profile: &mut LoadProfile,
+    pages: &mut Pages,
+) -> Result<Sha256> {
+    debug_assert!(prefix.is_empty() && prefix.capacity() >= size);
+    let storage = &mut prefix.spare_capacity_mut()[..size];
+    let hash = thread::scope(|scope| -> Result<Sha256> {
+        let (whole, blocks) = sync_channel::<&[u8]>(1);
+        let (parts, chunks) = sync_channel::<&[u8]>(1);
+        let worker = thread::Builder::new()
+            .name("ml2-sha".into())
+            .spawn_scoped(scope, move || {
+                let mut hash = Sha256::new();
+                let mut elapsed = std::time::Duration::ZERO;
+                for block in blocks {
+                    let started = Instant::now();
+                    hash.update(block);
+                    elapsed += started.elapsed();
+                }
+                (hash, elapsed)
+            })
+            .map_err(|e| e.to_string())?;
+        let verifier = thread::Builder::new()
+            .name("ml2-pages".into())
+            .spawn_scoped(scope, move || {
+                let mut elapsed = std::time::Duration::ZERO;
+                for block in chunks {
+                    let started = Instant::now();
+                    pages.extend(block.chunks(PAGE).map(digest));
+                    elapsed += started.elapsed();
+                }
+                elapsed
+            })
+            .map_err(|e| e.to_string())?;
+        for chunk in storage.chunks_mut(BLOCK) {
+            check_cancel(cancel)?;
+            let started = Instant::now();
+            chunk.fill(std::mem::MaybeUninit::new(0));
+            // SAFETY: every byte in this disjoint block was initialized above.
+            let block = unsafe { chunk.assume_init_mut() };
+            file.read_exact(block).map_err(|e| e.to_string())?;
+            profile.read += started.elapsed();
+            profile.bytes_read += block.len() as u64;
+            whole.send(block).map_err(|_| "file verification stopped")?;
+            parts.send(block).map_err(|_| "page verification stopped")?;
+        }
+        drop((whole, parts));
+        let (hash, elapsed) = worker.join().map_err(|_| "file verifier panicked")?;
+        profile.file_hash = elapsed;
+        profile.page_hash = verifier.join().map_err(|_| "page verifier panicked")?;
+        check_cancel(cancel)?;
+        Ok(hash)
+    })?;
+    // SAFETY: every chunk in the reserved range was initialized, read in
+    // full and joined above. No partial buffer is published on error.
+    unsafe { prefix.set_len(size) };
+    Ok(hash)
 }
 
 fn read_with_mode(
@@ -48,11 +114,12 @@ fn read_with_mode(
     size: usize,
     keep: usize,
     prefix: &mut Vec<u8>,
-    Mode { parallel, direct }: Mode,
+    Mode { threads, direct }: Mode,
     cancel: &AtomicBool,
     profile: &mut LoadProfile,
 ) -> Result<(Sha256, Pages)> {
     check_cancel(cancel)?;
+    let parallel = threads > 1;
     let mut hash = Sha256::new();
     let mut pages = Vec::new();
     pages
@@ -61,6 +128,10 @@ fn read_with_mode(
     // Only use storage that has already passed the admission and reservation
     // checks. Keep reads bounded even if the file grows after metadata().
     if direct && prefix.is_empty() && keep >= size && prefix.capacity() >= size {
+        if threads >= 3 && size > BLOCK {
+            let hash = pipeline(file, size, prefix, cancel, profile, &mut pages)?;
+            return Ok((hash, pages));
+        }
         let started = Instant::now();
         while prefix.len() < size {
             check_cancel(cancel)?;
@@ -199,7 +270,10 @@ mod tests {
             size,
             keep,
             prefix,
-            Mode { parallel, direct },
+            Mode {
+                threads: if parallel { 2 } else { 1 },
+                direct,
+            },
             &AtomicBool::new(false),
             &mut profile,
         )?;
@@ -217,7 +291,7 @@ mod tests {
                 Ok(out.len())
             }
         }
-        for direct in [true, false] {
+        for (direct, threads) in [(true, 2), (false, 2), (true, 3)] {
             let cancel = AtomicBool::new(false);
             let mut data = Vec::with_capacity(BLOCK * 3);
             let result = read_with_mode(
@@ -225,15 +299,63 @@ mod tests {
                 BLOCK * 3,
                 BLOCK * 3,
                 &mut data,
-                Mode {
-                    parallel: true,
-                    direct,
-                },
+                Mode { threads, direct },
                 &cancel,
                 &mut LoadProfile::default(),
             );
             assert_eq!(result.err().as_deref(), Some("cancelled"));
-            assert_eq!(data.len(), BLOCK);
+            assert_eq!(data.len(), if threads == 3 { 0 } else { BLOCK });
+        }
+    }
+    #[test]
+    fn pipeline_keeps_both_digest_orders_and_rejects_partial_reads() {
+        let size = BLOCK * 4 + PAGE + 17;
+        let data: Vec<_> = (0..=size).map(|i| (i / 139) as u8).collect();
+        let mut prefix = Vec::with_capacity(size);
+        let ptr = prefix.as_ptr();
+        let mut profile = LoadProfile::default();
+        let cancel = AtomicBool::new(false);
+        let mut file = data.as_slice();
+        let (hash, pages) = read_with_mode(
+            &mut file,
+            size,
+            size,
+            &mut prefix,
+            Mode {
+                threads: 3,
+                direct: true,
+            },
+            &cancel,
+            &mut profile,
+        )
+        .unwrap();
+        assert_eq!(prefix.as_ptr(), ptr);
+        assert_eq!(file, &data[size..]);
+        assert_eq!(prefix, data[..size]);
+        assert_eq!(profile.bytes_read, size as u64);
+        assert_eq!(hash.finalize(), Sha256::digest(&data[..size]));
+        assert_eq!(
+            pages,
+            data[..size].chunks(PAGE).map(digest).collect::<Vec<_>>()
+        );
+        prefix.clear();
+        for cut in [0, BLOCK - 1, size - 1] {
+            assert!(
+                read_with_mode(
+                    &mut &data[..cut],
+                    size,
+                    size,
+                    &mut prefix,
+                    Mode {
+                        threads: 3,
+                        direct: true
+                    },
+                    &cancel,
+                    &mut LoadProfile::default()
+                )
+                .is_err()
+            );
+            assert!(prefix.is_empty());
         }
     }
     #[test]

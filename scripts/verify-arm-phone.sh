@@ -17,8 +17,8 @@ cargo clippy --workspace --release --locked --target "$android" --all-features -
 mkdir -p target/arm-phone
 cargo build --release --locked -p ml2 --target "$android"
 cp "$CARGO_TARGET_DIR/$android/release/ml2" target/arm-phone/ml2
-cargo build --release --locked -p ml2-compute --example kgsl_marker --target "$android"
-cp "$CARGO_TARGET_DIR/$android/release/examples/kgsl_marker" target/arm-phone/kgsl_marker
+cargo build --release --locked -p ml2-compute --example kgsl_marker --example kgsl_shader --target "$android"
+cp "$CARGO_TARGET_DIR/$android/release/examples/"kgsl_{marker,shader} target/arm-phone/
 if [[ -n ${QNN_SDK_ROOT:-} ]]; then
     bash native/hexagon/build-android.sh
     cp target/aarch64-linux-android/release/ml2-htp target/arm-phone/ml2-htp

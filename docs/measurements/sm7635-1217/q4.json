@@ -1,0 +1,100 @@
+{
+  "hashes": {
+    "rust-arm64": "726cb39e3a16a97880c214a2bc12781993da641271819a3a2ea37cf70b39d2e6",
+    "q4-arm64": "c01c64c869c2f87f970fa9a60f2869dc2b19e94fc19c408f9be53f32d5d7f6c9",
+    "qwen.gguf": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+  },
+  "tokens": 4,
+  "signature": [
+    [
+      "98286eedcb68aa9e39027bda85e09e2545e184ac84d6d8f5d24d9ceec5e74a77",
+      "6065b67c3e897438",
+      "bc98f398a1874539"
+    ],
+    "98286eedcb68aa9e39027bda85e09e2545e184ac84d6d8f5d24d9ceec5e74a77",
+    4,
+    false
+  ],
+  "trials": [
+    {
+      "pair": 0,
+      "engine": "rust-arm64",
+      "q4_calls": 0,
+      "load_ms": 753.2998950000001,
+      "ttft_ms": 5910.599789,
+      "projection_ms": 5309.02783,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 0,
+      "engine": "q4-arm64",
+      "q4_calls": 24352768,
+      "load_ms": 740.9350000000001,
+      "ttft_ms": 5535.841457,
+      "projection_ms": 4931.689717,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 1,
+      "engine": "q4-arm64",
+      "q4_calls": 24352768,
+      "load_ms": 749.174219,
+      "ttft_ms": 5547.178904,
+      "projection_ms": 4941.274559,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 1,
+      "engine": "rust-arm64",
+      "q4_calls": 0,
+      "load_ms": 749.855156,
+      "ttft_ms": 5821.988123,
+      "projection_ms": 5223.611669,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 2,
+      "engine": "rust-arm64",
+      "q4_calls": 0,
+      "load_ms": 747.3313539999999,
+      "ttft_ms": 5903.414477,
+      "projection_ms": 5302.245332,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 2,
+      "engine": "q4-arm64",
+      "q4_calls": 24352768,
+      "load_ms": 744.564792,
+      "ttft_ms": 5543.623018,
+      "projection_ms": 4933.909382,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 3,
+      "engine": "q4-arm64",
+      "q4_calls": 24352768,
+      "load_ms": 747.4453639999999,
+      "ttft_ms": 4449.180884,
+      "projection_ms": 3934.677595,
+      "max_deci_c": 360,
+      "max_status": 0
+    },
+    {
+      "pair": 3,
+      "engine": "rust-arm64",
+      "q4_calls": 0,
+      "load_ms": 749.027604,
+      "ttft_ms": 4489.716404,
+      "projection_ms": 3992.008687,
+      "max_deci_c": 360,
+      "max_status": 0
+    }
+  ]
+}

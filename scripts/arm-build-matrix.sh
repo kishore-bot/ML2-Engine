@@ -29,12 +29,12 @@ mkdir "$out/src"
 # Use one immutable workspace copy. Concurrent edits cannot skew later variants.
 inputs() {
     sha256sum Cargo.lock Cargo.toml
-    find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
+    find apps crates -type f \( -name '*.rs' -o -name '*.c' -o -name '*.cpp' -o -name Cargo.toml \) -print0 |
         sort -z | xargs -0 sha256sum
 }
 inputs > "$out/source.sha256"
 cp --parents Cargo.lock Cargo.toml "$out/src"
-find apps crates -type f \( -name '*.rs' -o -name Cargo.toml \) \
+find apps crates -type f \( -name '*.rs' -o -name '*.c' -o -name '*.cpp' -o -name Cargo.toml \) \
     -exec cp --parents -t "$out/src" -- {} +
 sha256sum scripts/arm-build-matrix.sh > "$out/helper.sha256"
 cd "$out/src"

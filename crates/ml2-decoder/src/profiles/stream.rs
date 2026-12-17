@@ -490,28 +490,25 @@ impl Reader {
     ) -> Result<(), String> {
         let started = self.timer.start();
         let threads = pool.threads();
-        let mut tasks = Vec::with_capacity(3 * threads * 8);
-        for (s, out) in spans.into_iter().zip(outputs) {
+        let mut weights = [&[][..]; 3];
+        for (slot, s) in weights.iter_mut().zip(spans) {
             if s.stride == 0 || s.stride > self.tile || s.rows == 0 {
                 return Err("invalid tile range".into());
             }
-            let weights = self.resident_rows(s)?;
-            let chunk = projection_chunk(s.rows, threads, false, false);
-            for (w, y) in weights
-                .chunks(chunk * s.stride)
-                .zip(out[0].chunks_mut(chunk))
-            {
-                tasks.push((s.kind, s.stride, w, y));
-            }
+            *slot = self.resident_rows(s)?;
         }
+        let chunks = spans.map(|s| projection_chunk(s.rows, threads, false, false));
+        let outputs = outputs.map(|out| out[0].as_mut_slice());
         macro_rules! multiply {
             ($packed:ty) => {{
                 let pack_start = self.timer.start();
                 let activation = <$packed>::new(x)?;
                 let pack = since(pack_start);
-                pool.for_chunks(true, &mut tasks, 1, |_, part| {
-                    let (kind, stride, weights, y) = &mut part[0];
-                    activation.dot_rows(*kind, weights, *stride, |j, value| y[j] = value)?;
+                pool.for_three(outputs, chunks, |m, i, y| {
+                    let s = spans[m];
+                    let start = i * chunks[m] * s.stride;
+                    let rows = &weights[m][start..start + y.len() * s.stride];
+                    activation.dot_rows(s.kind, rows, s.stride, |j, value| y[j] = value)?;
                     Ok(())
                 })?;
                 pack
@@ -646,7 +643,6 @@ impl Reader {
                             out,
                             first..first + count,
                             chunk,
-                            layout,
                             |i, ys| {
                                 let start = i * chunk * s.stride;
                                 let rows = &buf[start..start + ys[0].len() * s.stride];
@@ -844,44 +840,21 @@ fn projection_chunk(count: usize, threads: usize, pair: bool, layout: bool) -> u
     }
 }
 
-// Transpose only the disjoint views, never the projection data. For a
-// single task the bounded stack table avoids both heap allocations.
+// Keep ordinary batches small on the worker stack. Larger batches remain
+// bounded by the request limit. Neither path allocates a task table.
 fn projection_views(
     pool: &mut Pool,
     parallel: bool,
     out: &mut [Vec<f32>],
     rows: std::ops::Range<usize>,
     chunk: usize,
-    layout: bool,
     work: impl Fn(usize, &mut [&mut [f32]]) -> Result<(), String> + Sync,
 ) -> Result<(), String> {
-    let tokens = out.len();
-    let tasks = rows.len().div_ceil(chunk);
-    if layout && tasks == 1 && tokens <= super::MAX_BATCH {
-        let mut views: [&mut [f32]; super::MAX_BATCH] = std::array::from_fn(|_| &mut [][..]);
-        for (view, y) in views.iter_mut().zip(out) {
-            *view = &mut y[rows.clone()];
-        }
-        return pool.for_chunks(parallel, &mut views[..tokens], tokens, work);
-    }
-    let mut views = Vec::with_capacity(tasks * tokens);
-    if layout {
-        views.resize_with(tasks * tokens, || &mut [][..]);
-        for (token, y) in out.iter_mut().enumerate() {
-            for (task, part) in y[rows.clone()].chunks_mut(chunk).enumerate() {
-                views[task * tokens + token] = part;
-            }
-        }
+    if out.len() <= 32 {
+        pool.for_columns::<32>(parallel, out, rows, chunk, work)
     } else {
-        let mut columns: Vec<_> = out
-            .iter_mut()
-            .map(|y| y[rows.clone()].chunks_mut(chunk))
-            .collect();
-        for _ in 0..tasks {
-            views.extend(columns.iter_mut().filter_map(Iterator::next));
-        }
+        pool.for_columns::<{ super::MAX_BATCH }>(parallel, out, rows, chunk, work)
     }
-    pool.for_chunks(parallel, &mut views, tokens, work)
 }
 
 // Even panels keep the paired ARM kernel on its fast path. If a pair
@@ -929,7 +902,7 @@ mod tests {
             threads: 3,
             ..Parallelism::from(CpuSettings::default())
         });
-        for tokens in [3, super::super::MAX_BATCH] {
+        for tokens in [3, 32, 33, super::super::MAX_BATCH] {
             for chunk in [16, 39] {
                 let mut out = vec![vec![0f32; 44]; tokens];
                 projection_views(
@@ -938,7 +911,6 @@ mod tests {
                     &mut out,
                     3..42,
                     chunk,
-                    true,
                     |task, views| {
                         for (token, y) in views.iter_mut().enumerate() {
                             for (i, v) in y.iter_mut().enumerate() {

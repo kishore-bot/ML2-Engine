@@ -14,6 +14,8 @@ from htp_calibration import check
 
 LENGTHS = (127, 128, 129)
 MODES = ("compare", "compare128", "decode", "decode128")
+STATE_FIELDS = ("top1", "top2", "score", "second", "logits_hash", "delta_hash", "kv_hash",
+                "kv_max_error", "kv_plane")
 SMOL = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
 VOCAB = 49152
 
@@ -137,7 +139,8 @@ def parse_step(line, ids, i, n, bulk, replay):
         check(row["mask"] == "internal" and blocked == 0 and row["mask_hash"] == "0"*16,
               f"internal mask metadata {i}")
     else:
-        check(row["mask"] == "external" and math.isfinite(blocked) and blocked < 0
+        check(row["mask"] == "external" and -3.4028234663852886e38 <= blocked < 0
+              and struct.unpack("<f", struct.pack("<f", blocked))[0] < 0
               and row["mask_hash"] == mask_hash(i, blocked), f"causal mask {i}")
     expected = replay and i >= n-1
     keys = {"expected", "expected_score", "match", "gap"}
@@ -157,9 +160,11 @@ def timing(lines, n, bulk, chunked, replay, count):
     check([(int(r["htp_call"]), int(r["ar"])) for r in rows] == expected, "graph call schedule")
     check(all(0 < int(r[k]) <= 512 << 20 for r in rows for k in ("input_bytes", "output_bytes")),
           "invalid transfer sizes")
-    for ar in ("1", "128"):
-        check(len({(r["input_bytes"], r["output_bytes"]) for r in rows if r["ar"] == ar}) <= 1,
-              "tensor sizes changed within graph")
+    graph_bytes = {}
+    for r in rows:
+        ar = str(int(r["ar"]))
+        sizes = dict(input=int(r["input_bytes"]), output=int(r["output_bytes"]))
+        check(graph_bytes.setdefault(ar, sizes) == sizes, "tensor sizes changed within graph")
     sizes = [s for s in lines if s.startswith("htp_prefill128_calls=")]
     check(sizes == ([f"htp_prefill128_calls={n//128} ar1_tail={n%128}"] if chunked else []),
           "prefill chunk or tail count")
@@ -180,7 +185,8 @@ def timing(lines, n, bulk, chunked, replay, count):
           and times["switch_ms"] + math.fsum(calls[:prefill_calls]) <= times["ttft_ms"] + .000002
           and times["ttft_ms"] + math.fsum(calls[prefill_calls:]) <= times["elapsed_ms"] + .000002
           and math.isclose(math.fsum(calls), times["execute_ms"], abs_tol=.000002), "timing mismatch")
-    return dict(**times, calls=len(rows), tensor_bytes=sum(int(r["input_bytes"])+int(r["output_bytes"])
+    return dict(**times, calls=len(rows), graph_bytes=graph_bytes,
+                tensor_bytes=sum(int(r["input_bytes"])+int(r["output_bytes"])
                                                            for r in rows))
 
 
@@ -195,8 +201,8 @@ def analyze(path, mode, n, ids, scores, result, exclusions):
     lines = [line for line in source if line.startswith("htp_step=")]
     check(len(lines) == len(ids)-1, "incomplete trace")
     rows = [parse_step(line, ids, i, n, bulk, replay) for i, line in enumerate(lines)]
-    check(len({r["blocked_mask"] for r in rows if r["ar"] == "1"}) == 1,
-          "external mask encoding changed")
+    masks = {struct.pack("<f", float(r["blocked_mask"])) for r in rows if r["mask"] == "external"}
+    check(len(masks) == 1, "external mask encoding changed")
     mismatches = [i for i, row in enumerate(rows[n-1:]) if int(row["top1"]) != ids[n+i]]
     if replay:
         check(stdout == lines + [f"compared={len(scores)} mismatches={len(mismatches)} "
@@ -216,6 +222,10 @@ def audit(root, digest, result):
     m, calibration = artifacts(root, digest)
     result.update(identity={k: m[k] for k in ("device", "driver", "runtime", "precision")}, cases={})
     exclusions = result["exclusions"]
+    graph_bytes = {}
+    ar1_mask = None
+    prefixes = {}
+    result["shared_prompt_steps_checked"] = 0
     for n in LENGTHS:
         path = root/str(n)
         ids, scores = cpu_reference(path, n, calibration)
@@ -227,14 +237,42 @@ def audit(root, digest, result):
             except (KeyError, ValueError) as exc:
                 exclusions.append(f"{n}/{mode} {exc}")
                 continue
+            # The bundle pins one context per graph across all four modes
+            # and all prompt lengths. A local timing check alone misses a
+            # coherent substitution of every tensor size in one capture.
+            for ar, sizes in case[mode]["graph_bytes"].items():
+                if graph_bytes.setdefault(ar, sizes) != sizes:
+                    exclusions.append(f"{n}/{mode} AR{ar} tensor sizes differ across captures")
+            # AR128 masks are internal. The pinned AR1 graph must use the
+            # same effective float even at positions with unrelated histories.
+            external = next(r for r in rows if r["mask"] == "external")
+            blocked = struct.pack("<f", float(external["blocked_mask"]))
+            if ar1_mask is None:
+                ar1_mask = blocked
+            elif blocked != ar1_mask:
+                exclusions.append(f"{n}/{mode} AR1 mask differs across captures")
             if mode == "compare":
                 reference = rows
+                # Only identical prompt histories are comparable. Use the
+                # AR1 baseline here, then compare each AR128 run to it below.
+                parent = 0
+                for i, row in enumerate(rows[:n]):
+                    key = (parent, ids[i])
+                    state = tuple(row[k] for k in STATE_FIELDS)
+                    if key in prefixes:
+                        parent, expected = prefixes[key]
+                        result["shared_prompt_steps_checked"] += 1
+                        if expected != state:
+                            exclusions.append(f"{n}/{mode} shared prompt state differs at {i}")
+                            break
+                    else:
+                        parent = len(prefixes) + 1
+                        prefixes[key] = (parent, state)
             elif reference:
                 if any(r["mask"] == "external" and r["mask_hash"] != base["mask_hash"]
                        for r, base in zip(rows, reference)):
                     exclusions.append(f"{n}/{mode} external masks differ")
-                for key in ("top1", "top2", "score", "second", "logits_hash", "delta_hash", "kv_hash",
-                            "kv_max_error", "kv_plane"):
+                for key in STATE_FIELDS:
                     bad = next((i for i, (r, s) in enumerate(zip(reference, rows)) if r[key] != s[key]), None)
                     if bad is not None:
                         exclusions.append(f"{n}/{mode} {key} differs at {bad}")

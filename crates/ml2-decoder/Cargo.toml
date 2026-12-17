@@ -12,3 +12,9 @@ ml2-policy = { path = "../ml2-policy" }
 
 [features]
 ablation = []
+native-math = ["dep:cc"]
+native-q6 = ["ml-tensor/native-q6"]
+native-q4 = ["ml-tensor/native-q4"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }

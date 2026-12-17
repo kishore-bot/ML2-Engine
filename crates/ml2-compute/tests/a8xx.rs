@@ -2,7 +2,9 @@
 //! dataflow and every memory access, not real wave scheduling or timing.
 use ml2_compute::kernel::{
     Arithmetic, CompileError, Input, Kernel, Layout, Op, Target,
-    a8xx::{GROUP_SIZE, Image, Layout as Bindings, LayoutError, MAX_ELEMENTS},
+    a8xx::{
+        ElementwiseF32, GROUP_SIZE, Image, Inference, Layout as Bindings, LayoutError, MAX_ELEMENTS,
+    },
 };
 
 const LEFT: u64 = 0x1_ffff_fff0;
@@ -18,13 +20,42 @@ fn run_lane(
     b: i32,
 ) -> Option<i32> {
     let index = group * 64 + local;
-    let mut regs = [0u32; 32];
-    regs[0] = local;
-    regs[4] = group;
-    let mut predicate = false;
-    let mut pc = 0;
     let mut reads = 0;
     let mut output = None;
+    execute(image, constants, group, local, |address, store| {
+        let origin = address.checked_sub(u64::from(index) * 4).unwrap();
+        if let Some(value) = store {
+            assert_eq!(origin, OUT);
+            assert!(output.replace(value as i32).is_none());
+            0
+        } else {
+            reads += 1;
+            match origin {
+                LEFT => a as u32,
+                RIGHT => b as u32,
+                _ => panic!("bad load address"),
+            }
+        }
+    });
+    assert_eq!(reads, if index < constants[6] { 2 } else { 0 });
+    output
+}
+
+fn execute(
+    image: &Image,
+    constants: &[u32],
+    group: u32,
+    local: u32,
+    mut memory: impl FnMut(u64, Option<u32>) -> u32,
+) {
+    let index = group * 64 + local;
+    let mut regs = [0u32; 32];
+    regs[0] = local;
+    // A group ID is shared across lanes. Poison the stale per-lane
+    // location to catch an invalid compiler/driver register agreement.
+    regs[4] = 0xdead_beef;
+    let mut predicate = false;
+    let mut pc = 0;
     for _ in 0..image.instruction_count() {
         let instruction = &image.bytes()[pc * 8..pc * 8 + 8];
         let w = u64::from_le_bytes(instruction.try_into().unwrap());
@@ -38,21 +69,24 @@ fn run_lane(
                     continue;
                 }
                 1 => (),
-                6 => {
-                    assert_eq!(reads, if index < constants[6] { 2 } else { 0 });
-                    return output;
-                }
+                6 => return,
                 _ => panic!("unknown flow instruction"),
             },
             2 => {
-                let x = regs[field(0, 0xffff)];
+                let x = match field(0, 0xffff) {
+                    192 => group,
+                    n => regs[n],
+                };
                 let y = match field(16, 0xffff) {
                     n @ 0..=31 => regs[n],
-                    n @ 0x1000..=0x1007 => constants[n - 0x1000],
-                    n @ 0x2000..=0x201f => (n - 0x2000) as u32,
+                    n @ 0x1000..=0x100b => constants[n - 0x1000],
+                    n @ 0x2000..=0x21ff => (n - 0x2000) as u32,
                     _ => panic!("unknown operand"),
                 };
                 match field(53, 63) {
+                    0 => regs[dst] = (f32::from_bits(x) + f32::from_bits(y)).to_bits(),
+                    2 => regs[dst] = f32::from_bits(x).max(f32::from_bits(y)).to_bits(),
+                    3 => regs[dst] = (f32::from_bits(x) * f32::from_bits(y)).to_bits(),
                     16 => regs[dst] = x.wrapping_add(y),
                     18 => regs[dst] = x.wrapping_sub(y),
                     20 => {
@@ -62,6 +96,16 @@ fn run_lane(
                     54 => regs[dst] = x << y,
                     _ => panic!("unknown ALU operation"),
                 }
+            }
+            4 => {
+                let x = f32::from_bits(regs[field(0, 0xffff)]);
+                regs[dst] = match field(53, 63) {
+                    0 => x.recip(),
+                    1 => x.sqrt().recip(),
+                    3 => x.exp2(),
+                    _ => panic!("unknown SFU operation"),
+                }
+                .to_bits();
             }
             6 => {
                 assert!(index < constants[6], "memory access in a padded lane");
@@ -75,17 +119,10 @@ fn run_lane(
                     + u64::from(constants[base])
                     + u64::from(offset)
                     + immediate as u64;
-                let origin = address.checked_sub(u64::from(index) * 4).unwrap();
                 if store {
-                    assert_eq!(origin, OUT);
-                    assert!(output.replace(regs[field(1, 255)] as i32).is_none());
+                    memory(address, Some(regs[field(1, 255)]));
                 } else {
-                    reads += 1;
-                    regs[dst] = match origin {
-                        LEFT => a as u32,
-                        RIGHT => b as u32,
-                        _ => panic!("bad load address"),
-                    };
+                    regs[dst] = memory(address, None);
                 }
             }
             _ => panic!("unknown category"),
@@ -93,6 +130,98 @@ fn run_lane(
         pc += 1;
     }
     panic!("missing END")
+}
+
+fn rows(op: Inference, width: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
+    let count = a.len() / width;
+    let n = if matches!(op, Inference::MatVec { .. }) {
+        count
+    } else {
+        a.len()
+    };
+    let range = |base, n: usize| base..base + 4 * n as u64;
+    let d = op
+        .emit_a8xx(
+            count as u32,
+            width as u32,
+            range(LEFT, a.len()),
+            (!b.is_empty()).then_some(range(RIGHT, b.len())),
+            range(OUT, n),
+        )
+        .unwrap();
+    let mut out = vec![None; n];
+    for i in 0..d.groups * GROUP_SIZE {
+        execute(&d.image, &d.constants, i / 64, i % 64, |address, store| {
+            assert_eq!(address % 4, 0);
+            if let Some(bits) = store {
+                let k = ((address - OUT) / 4) as usize;
+                assert_eq!(k / (n / count), i as usize);
+                assert!(out[k].replace(f32::from_bits(bits)).is_none());
+                0
+            } else if address >= RIGHT {
+                b[((address - RIGHT) / 4) as usize].to_bits()
+            } else {
+                let k = ((address - LEFT) / 4) as usize;
+                assert_eq!(k / width, i as usize);
+                a[k].to_bits()
+            }
+        });
+    }
+    out.into_iter().map(Option::unwrap).collect()
+}
+
+#[test]
+fn rms_and_matvec_cover_two_workgroups_and_large_offsets() {
+    for d in [1, 16, 64, 128] {
+        let input: Vec<_> = (0..65 * d).map(|i| (i % 17) as f32 / 8. - 1.).collect();
+        let weights: Vec<_> = (0..d).map(|i| (i % 11) as f32 / 4.).collect();
+        let norm = rows(Inference::RmsNorm { epsilon: 1e-5 }, d, &input, &weights);
+        let dot = rows(Inference::MatVec { scale: 0.5 }, d, &input, &weights);
+        for (i, row) in input.chunks_exact(d).enumerate() {
+            let sum = row.iter().map(|&x| x * x).sum::<f32>();
+            let scale = (sum / d as f32 + 1e-5).sqrt().recip();
+            for j in 0..d {
+                assert_eq!(norm[i * d + j], row[j] * scale * weights[j]);
+            }
+            assert_eq!(
+                dot[i],
+                0.5 * row.iter().zip(&weights).map(|(x, y)| x * y).sum::<f32>()
+            );
+        }
+    }
+}
+
+#[test]
+fn causal_attention_over_visible_keys_uses_stable_softmax() {
+    let q = [1000., 0., 1., 0.];
+    let k = [
+        1., 0., 1., 0., 1., 0., 0., 0., 1., 0., -1., 0., 10., 0., 0., 0.,
+    ];
+    let scores = rows(Inference::MatVec { scale: 0.5 }, 4, &k[..12], &q);
+    let p = rows(Inference::Softmax, 3, &scores, &[]);
+    let sum = 1. + (-0.5f32).exp() + (-1f32).exp();
+    for (i, v) in p.iter().enumerate() {
+        assert!((v - (-0.5 * i as f32).exp() / sum).abs() < 1e-6);
+    }
+    let value = rows(Inference::MatVec { scale: 1. }, 3, &[3., 4., 5.], &p);
+    assert!((value[0] - (3. + 4. * (-0.5f32).exp() + 5. * (-1f32).exp()) / sum).abs() < 1e-6);
+}
+
+#[test]
+fn row_programs_reject_bad_shapes_and_aliasing() {
+    let op = Inference::MatVec { scale: 1. };
+    let emit = |n, d, out| op.emit_a8xx(n, d, LEFT..LEFT + 1024, Some(RIGHT..RIGHT + 512), out);
+    for (n, d) in [(0, 1), (2, 3), (1, 129), (MAX_ELEMENTS, 128), (1, 0)] {
+        assert!(emit(n, d, OUT..OUT + 1024).is_err());
+    }
+    assert!(emit(2, 128, LEFT + 1020..LEFT + 1028).is_err());
+    assert!(emit(2, 128, RIGHT - 4..RIGHT + 4).is_err());
+    assert!(emit(2, 128, OUT..OUT + 7).is_err());
+    assert!(
+        Inference::RmsNorm { epsilon: f32::NAN }
+            .emit_a8xx(1, 1, LEFT..LEFT + 4, Some(RIGHT..RIGHT + 4), OUT..OUT + 4)
+            .is_err()
+    );
 }
 
 fn expression(op: Arithmetic) -> Kernel {
@@ -157,6 +286,42 @@ fn emitted_machine_words_match_source_and_skip_all_padded_accesses() {
                         None
                     };
                     assert_eq!(actual, expected, "lane {index} of {n}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fp32_primitives_preserve_lane_guards_and_float_dataflow() {
+    for op in [ElementwiseF32::ResidualAdd, ElementwiseF32::GateProduct] {
+        let image = op.emit_a8xx();
+        assert_eq!((image.instruction_count(), image.bytes().len()), (17, 256));
+        for n in [1, 63, 64, 65, 576, 2048, 8193] {
+            let range = |addr| addr..addr + u64::from(n) * 4;
+            let layout = Bindings::new(n, range(LEFT), range(RIGHT), range(OUT)).unwrap();
+            for g in 0..layout.groups() {
+                for l in 0..GROUP_SIZE {
+                    let i = g * GROUP_SIZE + l;
+                    let (a, b) = match i {
+                        0 => (-0f32, -0f32),
+                        1 => (1., -1.),
+                        2 => (f32::MAX, -0.5),
+                        _ => ((i as f32 - 513.) / 91., (i % 23) as f32 / 11. - 1.),
+                    };
+                    let expected = match op {
+                        ElementwiseF32::ResidualAdd => a + b,
+                        ElementwiseF32::GateProduct => a * b,
+                    };
+                    let got = run_lane(
+                        &image,
+                        layout.constants(),
+                        g,
+                        l,
+                        a.to_bits() as i32,
+                        b.to_bits() as i32,
+                    );
+                    assert_eq!(got.map(|x| x as u32), (i < n).then_some(expected.to_bits()));
                 }
             }
         }

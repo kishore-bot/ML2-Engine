@@ -253,7 +253,11 @@ impl PagedKv {
             packed: reserved(cold)?,
             bits,
             refine: false,
-            keep_pages: keep(batch, bits),
+            keep_pages: if bits == 16 {
+                batch.div_ceil(PAGE)
+            } else {
+                keep(batch, bits)
+            },
             width,
             limit,
             len: 0,
@@ -306,8 +310,16 @@ impl PagedKv {
         if self.compressed() || len > self.len {
             return Err("cannot rewind compressed or incomplete KV state".into());
         }
-        self.pages.truncate(len.div_ceil(PAGE));
-        if let Some(tail) = self.pages.last_mut() {
+        // Exact-prefix replay often grows the same suffix repeatedly. Keep
+        // at most one batch of empty buffers within the admitted page limit.
+        // Cleared pages expose no rows, even on a failed subsequent push.
+        let used = len.div_ceil(PAGE);
+        self.pages.truncate(used + self.keep_pages);
+        let (active, spare) = self.pages.split_at_mut(used);
+        for page in spare {
+            page.clear();
+        }
+        if let Some(tail) = active.last_mut() {
             tail.truncate(((len - 1) % PAGE + 1) * 2 * self.width);
         }
         self.len = len;
@@ -401,7 +413,7 @@ impl PagedKv {
         // Never silently skip recycled pages when a caller requests a stale prefix.
         debug_assert!(self.has_first_page() || self.len == 0);
         let width = self.width;
-        self.pages
+        self.pages[..self.len.div_ceil(PAGE)]
             .iter()
             .flat_map(move |p| p.chunks_exact(2 * width))
             .map(move |row| row.split_at(width))
@@ -411,6 +423,27 @@ impl PagedKv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_replay_reuses_only_one_batch_and_never_exposes_old_values() {
+        let mut kv = PagedKv::with_bits(1, 80, 16, 17).unwrap();
+        for _ in 0..80 {
+            kv.push(&[1.], &[2.]).unwrap();
+        }
+        let recycled = kv.pages[1].as_ptr();
+        kv.rewind(16).unwrap();
+        assert_eq!(kv.pages.len(), 3);
+        assert_eq!(kv.iter().count(), 16);
+        assert!(kv.push(&[-1.], &[f32::NAN]).is_err());
+        assert_eq!(kv.iter().count(), 16);
+        kv.push(&[-1.], &[3.]).unwrap();
+        assert_eq!(kv.pages[1].as_ptr(), recycled);
+        assert_eq!(kv.iter().count(), 17);
+        assert_eq!(unpack(kv.iter().last().unwrap().1[0]), 3.);
+        kv.rewind(0).unwrap();
+        assert!(!kv.has_first_page());
+        assert_eq!(kv.iter().count(), 0);
+    }
 
     #[test]
     fn rewind_removes_partial_suffix_and_never_reuses_compressed_pages() {

@@ -112,9 +112,9 @@ impl Vocabulary {
 }
 
 impl Tokenizer {
-    pub(crate) fn load(bytes: &[u8]) -> Result<Self, String> {
-        let table = ml_tensor::gguf::strings(bytes, "tokenizer.ggml.tokens")?;
-        let merges = ml_tensor::gguf::strings(bytes, "tokenizer.ggml.merges")?;
+    pub(crate) fn load(header: &ml_tensor::gguf::Header<'_>) -> Result<Self, String> {
+        let table = header.strings("tokenizer.ggml.tokens")?;
+        let merges = header.strings("tokenizer.ggml.merges")?;
         #[cfg(feature = "ablation")]
         let vocabulary = if crate::ablation::disabled("tokenizer") {
             Vocabulary::baseline(&table, &merges)?
@@ -124,8 +124,8 @@ impl Tokenizer {
         #[cfg(not(feature = "ablation"))]
         let vocabulary = Vocabulary::build(&table, &merges)?;
         let Vocabulary { pieces, ranks } = vocabulary;
-        use ml_tensor::gguf::{Value, metadata};
-        let meta = metadata(bytes)?;
+        use ml_tensor::gguf::Value;
+        let meta = header.metadata();
         let bos = match meta.get("tokenizer.ggml.add_bos_token") {
             Some(Value::Bool(true)) => match meta.get("tokenizer.ggml.bos_token_id") {
                 Some(Value::Uint(id)) => Some(*id as usize),
@@ -138,7 +138,9 @@ impl Tokenizer {
             Some(Value::Text("qwen2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"),
             Some(Value::Text("lfm2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"), _=>return Err("unsupported tokenizer".into())}.map_err(|e|e.to_string())?;
         // GGUF token types: 2 unknown, 3 control, 4 user-defined.
-        let types = ml_tensor::gguf::int32s(bytes, "tokenizer.ggml.token_type").unwrap_or_default();
+        let types = header
+            .int32s("tokenizer.ggml.token_type")
+            .unwrap_or_default();
         let hidden_pieces = types.iter().map(|kind| matches!(kind, 2 | 3 | 5)).collect();
         let mut special: Vec<_> = table
             .iter()
@@ -427,7 +429,7 @@ mod tests {
         text(&mut out, "tokenizer.ggml.pre");
         out.extend(8u32.to_le_bytes());
         text(&mut out, pre);
-        Tokenizer::load(&out).unwrap()
+        Tokenizer::load(&ml_tensor::gguf::Header::parse(&out).unwrap()).unwrap()
     }
     fn bytes(s: &str) -> Vec<usize> {
         s.bytes().map(usize::from).collect()

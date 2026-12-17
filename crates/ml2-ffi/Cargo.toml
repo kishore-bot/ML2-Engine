@@ -10,3 +10,8 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 ml2-compute = { path = "../ml2-compute" }
 ml2-runtime = { path = "../ml2-runtime" }
+
+[features]
+native-math = ["ml2-runtime/native-math"]
+native-q6 = ["ml2-runtime/native-q6"]
+native-q4 = ["ml2-runtime/native-q4"]

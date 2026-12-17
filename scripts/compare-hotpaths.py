@@ -47,13 +47,14 @@ def main():
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--tokens", type=int, default=8)
-    p.add_argument("--qkv", action="store_true", help="also require an eligible combined QKV run")
+    p.add_argument("--qkv", action="store_true", help="also require combined QKV on both builds")
     args = p.parse_args()
     text = sys.stdin.buffer.read(1_048_577)
     if not 0 < len(text) <= 1_048_576 or args.rounds < 1:
         p.error("provide a nonempty prompt up to 1 MiB and at least one round")
     paths = {"before": args.baseline.resolve(), "after": args.candidate.resolve()}
     if args.qkv:
+        paths["before_combined"] = paths["before"]
         paths["combined"] = paths["after"]
     rows = {k: [] for k in paths}
     expected = None
@@ -61,16 +62,18 @@ def main():
         order = list(paths)
         start = i % len(order)
         for name in order[start:] + order[:start]:
-            signature, metrics = run(paths[name], args, text, name == "combined")
+            signature, metrics = run(paths[name], args, text, name in ("combined", "before_combined"))
             if expected is None:
                 expected = signature
             if signature != expected:
                 raise ValueError(f"output, token, score or batch mismatch for {name} in round {i}")
             rows[name].append(metrics)
         if args.qkv:
-            one, combined = rows["after"][-1], rows["combined"][-1]
-            if not combined["fused"] or one["jobs"] - combined["jobs"] != 2 * combined["fused"]:
-                raise ValueError("combined QKV did not save two dispatches per eligible triple")
+            for default, enabled in (("before", "before_combined"), ("after", "combined")):
+                one, combined = rows[default][-1], rows[enabled][-1]
+                if (one["fused"] or not combined["fused"]
+                        or one["jobs"] - combined["jobs"] != 2 * combined["fused"]):
+                    raise ValueError(f"{enabled} did not save two dispatches per eligible triple")
     medians = {k: {field: statistics.median(r[field] for r in runs) for field in runs[0]}
                for k, runs in rows.items()}
     print(json.dumps(dict(model=expected[0], prompt_sha256=hashlib.sha256(text).hexdigest(),

@@ -70,7 +70,7 @@ struct Mapping {
     len: usize,
 }
 
-pub(in crate::device) fn check() -> Result<Submission> {
+pub(in crate::device) fn check(kernel: Option<ShaderCheck>) -> Result<Submission> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -89,11 +89,14 @@ pub(in crate::device) fn check() -> Result<Submission> {
     if !matches!(page, 4096 | 16384 | 65536) {
         return Err(error(Stage::Map, 0));
     }
-    run(&Kgsl {
-        file,
-        page: page as u64,
-        in_flight: Cell::new(false),
-    })
+    run(
+        &Kgsl {
+            file,
+            page: page as u64,
+            in_flight: Cell::new(false),
+        },
+        kernel,
+    )
 }
 
 // Each call site supplies the exact repr(C) object or fixed u32 array checked
@@ -150,8 +153,9 @@ impl Driver for Kgsl {
         Ok(Mapping { base, len })
     }
 
-    fn write(&self, map: &mut Mapping, words: [u32; 4]) {
-        for (i, word) in words.into_iter().enumerate() {
+    fn write(&self, map: &mut Mapping, words: &[u32]) {
+        assert!(size_of_val(words) <= self.page as usize && self.page as usize <= map.len);
+        for (i, word) in words.iter().copied().enumerate() {
             // SAFETY: owning, page-aligned live mapping before GPU submission.
             unsafe {
                 map.base.as_ptr().add(i).write_volatile(word);
@@ -159,34 +163,39 @@ impl Driver for Kgsl {
         }
     }
 
-    fn read(&self, map: &Mapping) -> [u32; 4] {
+    fn read(&self, map: &Mapping, words: &mut [u32]) {
+        assert!(size_of_val(words) <= self.page as usize && self.page as usize <= map.len);
         // SAFETY: the successful timestamp wait precedes reads of the
         // write-combined result mapping. The GPU performs no more writes.
         unsafe {
             std::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            std::array::from_fn(|i| map.base.as_ptr().add(i).read_volatile())
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = map.base.as_ptr().add(i).read_volatile();
+            }
         }
     }
 
-    fn create(&self) -> Result<u32> {
-        // NO_GMEM_ALLOC | PREAMBLE | PER_CONTEXT_TS, normal priority.
-        let mut args = [0x52u32, 0];
+    fn create(&self) -> Result<(u32, u32)> {
+        let mut args = [CONTEXT_FLAGS, 0];
         request!(self, Stage::Context, 0xc0080913, args)?;
-        Ok(args[1])
+        Ok((args[1], args[0]))
     }
 
-    fn submit(&self, context: u32, ib: Allocation, out: Allocation) -> Result<u32> {
+    fn submit(&self, context: u32, ib: Allocation, out: Allocation, bytes: u64) -> Result<u32> {
+        if bytes == 0 || bytes > ib.size || !bytes.is_multiple_of(4) {
+            return Err(error(Stage::Submit, 0));
+        }
         let commands = Object {
             offset: 0,
             gpu: ib.gpu,
-            bytes: 16,
+            bytes,
             flags: 1,
             id: ib.id,
         };
         let objects = Object {
             offset: 0,
             gpu: out.gpu,
-            bytes: 16,
+            bytes: out.size,
             flags: 8,
             id: out.id,
         };

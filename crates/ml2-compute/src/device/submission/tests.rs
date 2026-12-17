@@ -9,6 +9,9 @@ struct Fake {
     packet: Cell<[u32; 4]>,
     result: Cell<[u32; 4]>,
     corrupt: Option<usize>,
+    duplicate_id: bool,
+    duplicate_address: bool,
+    clear_flags: u32,
 }
 
 impl Fake {
@@ -54,11 +57,16 @@ impl Driver for Fake {
             2
         };
         Ok(Allocation {
-            id,
+            id: if self.duplicate_id { 1 } else { id },
             flags,
             size: self.page(),
             map_size: 2 * self.page(),
-            gpu: 0x12_0000_0000 + u64::from(id) * 0x10000,
+            gpu: 0x12_0000_0000
+                + (if self.duplicate_address {
+                    1
+                } else {
+                    u64::from(id)
+                }) * 0x10000,
             ..Default::default()
         })
     }
@@ -70,24 +78,26 @@ impl Driver for Fake {
         }
         Ok(a.id)
     }
-    fn write(&self, map: &mut u32, words: [u32; 4]) {
+    fn write(&self, map: &mut u32, words: &[u32]) {
+        let words: [u32; 4] = words.try_into().unwrap();
         match map {
             1 => self.result.set(words),
             2 => self.packet.set(words),
             _ => panic!("invalid map"),
         }
     }
-    fn read(&self, map: &u32) -> [u32; 4] {
+    fn read(&self, map: &u32, words: &mut [u32]) {
         self.event("read");
         assert_eq!(*map, 1);
-        self.result.get()
+        words.copy_from_slice(&self.result.get());
     }
-    fn create(&self) -> Result<u32> {
+    fn create(&self) -> Result<(u32, u32)> {
         self.event("create");
         self.verify(Stage::Context)?;
-        Ok(7)
+        Ok((7, CONTEXT_FLAGS & !self.clear_flags))
     }
-    fn submit(&self, context: u32, ib: Allocation, out: Allocation) -> Result<u32> {
+    fn submit(&self, context: u32, ib: Allocation, out: Allocation, bytes: u64) -> Result<u32> {
+        assert_eq!(bytes, 16);
         self.event("submit");
         assert_eq!((context, ib.id, out.id), (7, 2, 1));
         let [head, lo, hi, value] = self.packet.get();
@@ -131,10 +141,40 @@ impl Driver for Fake {
 }
 
 #[test]
+fn overlapping_allocations_never_reach_the_second_map() {
+    for duplicate_id in [false, true] {
+        let fake = Fake {
+            duplicate_id,
+            duplicate_address: !duplicate_id,
+            ..Default::default()
+        };
+        assert_eq!(run(&fake, None), Err(error(Stage::Allocate, 0)));
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.iter().filter(|s| **s == "map").count(), 1);
+        assert_eq!(calls.iter().filter(|s| **s == "free_data").count(), 1);
+        assert_eq!(calls.contains(&"free_ib"), !duplicate_id);
+        assert!(!calls.contains(&"create"));
+    }
+}
+
+#[test]
+fn missing_context_flags_detach_before_submission() {
+    for clear_flags in [2, 16, 64] {
+        let fake = Fake {
+            clear_flags,
+            ..Default::default()
+        };
+        assert_eq!(run(&fake, None), Err(error(Stage::Context, 0)));
+        assert!(!fake.calls.borrow().contains(&"submit"));
+        assert!(fake.calls.borrow().contains(&"destroy"));
+    }
+}
+
+#[test]
 fn submission_orders_visibility_and_release() {
     let d = Fake::default();
     assert_eq!(
-        run(&d),
+        run(&d, None),
         Ok(Submission {
             chip_id: ADRENO_810,
             timestamp: 11
@@ -212,7 +252,7 @@ fn every_result_word_is_checked() {
             corrupt: Some(i),
             ..Default::default()
         };
-        assert_eq!(run(&fake), Err(error(Stage::Readback, 0)));
+        assert_eq!(run(&fake, None), Err(error(Stage::Readback, 0)));
         assert_eq!(fake.calls.borrow().last(), Some(&"free_data"));
     }
 }
@@ -225,7 +265,7 @@ fn failures_never_replay_or_publish_and_release_acquired_resources() {
             fail: Some(stage),
             ..Default::default()
         };
-        let err = run(&d).unwrap_err();
+        let err = run(&d, None).unwrap_err();
         assert_eq!(err.stage, stage);
         let calls = d.calls.borrow();
         if stage == Identity {

@@ -1,0 +1,24 @@
+28312c39daad5f37080eaa7394d4f8beb840c174edc8316c46ef3b9aee06ce3c  kgsl_marker
+1cc4cf037080c85fa255e0069ac89e89c26e2a8d8bca6a9727f56398a525f2bc  kgsl_shader
+probe=Probe { access: Unverified, os_error: None, model_label: Some("Adreno810v1"), identity: Some(Identity { info: Ok(DeviceInfo { device_id: 1, chip_id: 1140916224 }), compatibility: Ok([3, 14, 3, 1]) }) }
+marker_verified=true chip_id=0x44010000 timestamp=1 shader_dispatches=0 model_dispatches=0 fallback=false
+shader=vector verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=vector-tail verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=vector-groups verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=residual verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=tail verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=gate verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=matvec verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=rms verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=softmax verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=attention verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=vector verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=vector-tail verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=vector-groups verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=residual verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=tail verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=gate verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=matvec verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=rms verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=softmax verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0
+shader=attention verified=true chip_id=0x44010000 timestamp=1 fallback=false model_dispatches=0

@@ -1,4 +1,4 @@
-"""Offline A8xx vector-add encoding check. Reads XML data only, never runs a GPU."""
+"""Offline A8xx encoding check. Reads XML data only, never runs a GPU."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -17,9 +17,12 @@ PINS = {
 }
 
 
-def load_isa(folder):
+def load_isa(folder, special=False):
     groups, enums = {}, {}
-    for filename, digest in PINS.items():
+    pins = PINS.copy()
+    if special:
+        pins["ir3-cat4.xml"] = "0da65138acf41f17a7c0c433278b44723f11e222864eca96e4eb73212383a958"
+    for filename, digest in pins.items():
         data = (folder / filename).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"unexpected Mesa XML digest for {filename}")
@@ -66,7 +69,86 @@ def check(isa, name, word, operands):
         raise ValueError(f"unknown operands {sorted(pending)}")
 
 
-def vector_add():
+KERNELS = {"vector-add": "add.u", "residual-f32": "add.f", "gate-f32": "mul.f"}
+ROWS = ("matvec-f32", "rms-f32", "softmax-f32")
+
+
+def row_instructions(kernel):
+    # Four-column diagnostic. Check the register dataflow, address offsets,
+    # exact SFU selection, sync flags and branch destination against XML.
+    ops = instructions("vector-add")[:9]
+    delay = ("nop", dict(REPEAT=5))
+
+    def operand(value):
+        if isinstance(value, int):
+            return "#multisrc-gpr", dict(SRC=value)
+        if value.startswith("c"):
+            return "#multisrc-const", dict(SRC=int(value[1:]))
+        return "#mulitsrc-immed", dict(IMMED=int(value))
+
+    def alu(name, dst, a, b=None):
+        src = dict(SRC=operand(a)) if b is None else dict(SRC1=operand(a), SRC2=operand(b))
+        ops.extend([(name, dict(SY=1, SS=1, FULL=1, DST=dst, **src)), delay])
+
+    def load(i, weight=False):
+        ops.append(("ldg.a", dict(TYPE="u32", SIZE=1, SRC1_CONST=1, SRC1=2 if weight else 0,
+                                  SRC2=12 if weight else 11, OFF=4*i, DST=16 if weight else 15)))
+
+    def store(i, dst, src):
+        ops.append(("stg.a", dict(TYPE="u32", SIZE=1, SRC1_CONST=1, SRC1=4,
+                                  SRC2=dst, OFF=4*i, DST_OFF=1, SRC3=src)))
+        ops.append(("nop", dict(SY=1, SS=1)))
+
+    def exp():
+        alu("add.f", 15, 15, 18)
+        alu("mul.f", 15, 15, "c11")
+        alu("exp2", 15, 15)
+
+    alu("sub.u", 12, 9, 9)
+    alu("shl.b", 11, 9, "4")
+    if kernel == "softmax-f32":
+        for i in range(4):
+            load(i)
+            alu("max.f", 18, 18 if i else 15, 15)
+        alu("mul.f", 18, 18, "c10")
+    alu("add.u", 17, 12, 12)
+    for i in range(4):
+        load(i)
+        if kernel == "softmax-f32":
+            exp()
+        else:
+            if kernel == "matvec-f32":
+                load(i, True)
+            alu("mul.f", 15, 15, 16 if kernel == "matvec-f32" else 15)
+        alu("add.f", 17, 17, 15)
+    if kernel == "matvec-f32":
+        alu("mul.f", 17, 17, "c9")
+        store(0, 10, 17)
+    else:
+        if kernel == "rms-f32":
+            alu("mul.f", 17, 17, "c7")
+            alu("add.f", 17, 17, "c8")
+            alu("rsq", 17, 17)
+        else:
+            alu("rcp", 17, 17)
+        for i in range(4):
+            load(i)
+            if kernel == "rms-f32":
+                load(i, True)
+            else:
+                exp()
+            alu("mul.f", 15, 15, 17)
+            if kernel == "rms-f32":
+                alu("mul.f", 15, 15, 16)
+            store(i, 11, 15)
+    ops[6][1]["IMMED"] = len(ops)-6
+    ops.extend([("nop", dict(JP=1, EOLM=1, EOGM=1)), ("end", {})])
+    return ops + [("nop", {})] * (-len(ops) % 16)
+
+
+def instructions(kernel):
+    if kernel in ROWS:
+        return row_instructions(kernel)
     # Register numbers are scalar slots, e.g. r2.z = 4*2 + 2.
     def gpr(slot):
         return "#multisrc-gpr", dict(SRC=slot)
@@ -79,7 +161,7 @@ def vector_add():
         return dict(TYPE="u32", SIZE=1, SRC1_CONST=1, SRC1=base, SRC2=10)
 
     return [
-        shift(8, 4, 6),
+        shift(8, 192, 6),
         ("nop", dict(REPEAT=2)),
         ("add.u", dict(FULL=1, DST=9, SRC1=gpr(8), SRC2=gpr(0))),
         ("nop", dict(REPEAT=2)),
@@ -90,7 +172,7 @@ def vector_add():
         ("nop", dict(REPEAT=5)),
         ("ldg.a", dict(memory(0), DST=12)),
         ("ldg.a", dict(memory(2), DST=13)),
-        ("add.u", dict(SY=1, SS=1, FULL=1, DST=12, SRC1=gpr(12), SRC2=gpr(13))),
+        (KERNELS[kernel], dict(SY=1, SS=1, FULL=1, DST=12, SRC1=gpr(12), SRC2=gpr(13))),
         ("nop", dict(REPEAT=5)),
         ("stg.a", dict(memory(4), DST_OFF=1, SRC3=12)),
         ("nop", dict(SS=1, SY=1)),
@@ -99,28 +181,34 @@ def vector_add():
     ] + [("nop", {})] * 15
 
 
-def verify(isa, data):
-    if len(data) != 256:
-        raise ValueError("expected 32 little-endian 64-bit words")
-    for pc, (word, (op, fields)) in enumerate(zip(struct.unpack("<32Q", data), vector_add(), strict=True)):
+def verify(isa, data, kernel="vector-add"):
+    program = instructions(kernel)
+    if len(data) != len(program)*8:
+        raise ValueError(f"expected {len(program)} little-endian 64-bit words")
+    for pc, (word, (op, fields)) in enumerate(zip(struct.unpack(f"<{len(program)}Q", data), program, strict=True)):
         try:
             check(isa, op, word, fields)
         except ValueError as error:
             raise ValueError(f"word {pc} ({op}): {error}") from error
 
 
-def check_mutations(isa, data):
+def check_mutations(isa, data, kernel="vector-add"):
     def must_reject(candidate):
         try:
-            verify(isa, candidate)
+            verify(isa, candidate, kernel)
         except ValueError:
             return
         raise ValueError("corrupted image unexpectedly accepted")
 
-    for bit in range(8 * len(data)):
-        candidate = bytearray(data)
-        candidate[bit // 8] ^= 1 << (bit % 8)
-        must_reject(candidate)
+    verify(isa, data, kernel)
+    for pc, (op, fields) in enumerate(instructions(kernel)):
+        word, = struct.unpack_from("<Q", data, 8*pc)
+        for bit in range(64):
+            try:
+                check(isa, op, word ^ (1 << bit), fields)
+            except ValueError:
+                continue
+            raise ValueError(f"accepted changed bit {bit} in word {pc}")
     for n in (1, 8):
         must_reject(data[:-n])
         must_reject(data + bytes(n))
@@ -130,15 +218,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("isa_dir", type=Path)
     parser.add_argument("raw_binary", type=Path)
+    parser.add_argument("--kernel", choices=(*KERNELS, *ROWS), default="vector-add")
     parser.add_argument("--mutations", action="store_true", help="also check every one-bit change and invalid sizes")
     args = parser.parse_args()
     try:
-        isa = load_isa(args.isa_dir)
+        isa = load_isa(args.isa_dir, args.kernel in ROWS)
         data = args.raw_binary.read_bytes()
-        verify(isa, data)
+        verify(isa, data, args.kernel)
         if args.mutations:
-            check_mutations(isa, data)
-            print("Rejected all 2048 one-bit changes and 4 length changes.")
+            check_mutations(isa, data, args.kernel)
+            print(f"Rejected all {8*len(data)} one-bit changes and 4 length changes.")
     except (OSError, ValueError, KeyError, ET.ParseError) as exc:
         parser.error(str(exc))
-    print("A8xx vector-add matches Mesa XML: 17 instructions and 15 padding nops. Offline check only.")
+    print(f"A8xx {args.kernel} matches Mesa XML for {len(data)//8} words including padding. Offline check only.")

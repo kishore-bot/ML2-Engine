@@ -66,35 +66,19 @@ impl<'a> Reader<'a> {
 /// Parse a full file or its header prefix. Validate ranges against the full
 /// file length, without loading any tensor data or allocating tokenizer arrays.
 pub fn index(bytes: &[u8], file_len: usize) -> Result<HashMap<String, Span>> {
-    if bytes.len() > file_len {
-        return Err("invalid GGUF prefix");
-    }
-    let prefix = &bytes[..bytes.len().min(16 << 20)];
-    let mut r = Reader(prefix);
-    if r.take(4)? != b"GGUF" || r.u32()? != 3 {
-        return Err("expected GGUF v3");
-    }
-    let count = r.size()?;
-    let keys = r.size()?;
-    if !(1..=4096).contains(&count) || keys > 4096 {
+    Header::parse(bytes)?.index(file_len)
+}
+
+fn tensor_index(
+    mut r: Reader<'_>,
+    count: usize,
+    prefix_len: usize,
+    file_len: usize,
+) -> Result<HashMap<String, Span>> {
+    if !(1..=4096).contains(&count) {
         return Err("unsupported GGUF table size");
     }
-    for _ in 0..keys {
-        let name = r.string()?;
-        let kind = r.u32()?;
-        if name == b"general.alignment" {
-            if kind != 4 || r.u32()? != 32 {
-                return Err("expected 32-byte tensor alignment");
-            }
-        } else if kind == 9 {
-            let element = r.u32()?;
-            let len = r.size()?;
-            r.skip(element, len)?;
-        } else {
-            r.skip(kind, 1)?;
-        }
-    }
-    let mut index = HashMap::new();
+    let mut index = HashMap::with_capacity(count);
     for _ in 0..count {
         let name = std::str::from_utf8(r.string()?).map_err(|_| "invalid tensor name")?;
         if name.is_empty() || name.len() > 64 || name.contains('\0') {
@@ -156,7 +140,7 @@ pub fn index(bytes: &[u8], file_len: usize) -> Result<HashMap<String, Span>> {
             return Err("duplicate tensor");
         }
     }
-    let base = (prefix.len() - r.0.len()).next_multiple_of(32);
+    let base = (prefix_len - r.0.len()).next_multiple_of(32);
     let mut ordered: Vec<_> = index.values_mut().collect();
     ordered.sort_unstable_by_key(|s| s.start);
     let mut end = base;
@@ -185,104 +169,147 @@ pub enum Value<'a> {
     Float(f32),
     Bool(bool),
 }
-pub fn metadata(bytes: &[u8]) -> Result<HashMap<&str, Value<'_>>> {
-    let mut r = Reader(&bytes[..bytes.len().min(16 << 20)]);
-    if r.take(4)? != b"GGUF" || r.u32()? != 3 {
-        return Err("expected GGUF v3");
-    }
-    r.size()?;
-    let n = r.size()?;
-    if n > 4096 {
-        return Err("excess metadata");
-    }
-    let mut values = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
-    for _ in 0..n {
-        let key = std::str::from_utf8(r.string()?).map_err(|_| "invalid key")?;
-        if !seen.insert(key) {
-            return Err("duplicate key");
-        }
-        let value = match r.u32()? {
-            4 => Value::Uint(r.u32()?),
-            6 => Value::Float(f32::from_bits(r.u32()?)),
-            7 => Value::Bool(match r.take(1)?[0] {
-                0 => false,
-                1 => true,
-                _ => return Err("invalid bool"),
-            }),
-            8 => Value::Text(std::str::from_utf8(r.string()?).map_err(|_| "invalid metadata")?),
-            9 => {
-                let t = r.u32()?;
-                let len = r.size()?;
-                r.skip(t, len)?;
-                continue;
-            }
-            t => {
-                r.skip(t, 1)?;
-                continue;
-            }
-        };
-        values.insert(key, value);
-    }
-    Ok(values)
+
+struct Array<'a> {
+    kind: u32,
+    count: usize,
+    bytes: &'a [u8],
 }
 
-/// Borrow a string array without duplicating the model header.
+/// One bounded scan shared by the tensor index, model settings and tokenizer.
+/// Only descriptors are retained. Array payloads borrow the verified prefix.
+pub struct Header<'a> {
+    values: HashMap<&'a str, Value<'a>>,
+    arrays: HashMap<&'a str, Array<'a>>,
+    tensor_count: usize,
+    tensors: &'a [u8],
+    prefix_len: usize,
+    input_len: usize,
+}
+
+impl<'a> Header<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let prefix_len = bytes.len().min(16 << 20);
+        let mut r = Reader(&bytes[..prefix_len]);
+        if r.take(4)? != b"GGUF" || r.u32()? != 3 {
+            return Err("expected GGUF v3");
+        }
+        let tensor_count = r.size()?;
+        let n = r.size()?;
+        if n > 4096 {
+            return Err("excess metadata");
+        }
+        let mut values = HashMap::new();
+        let mut arrays = HashMap::new();
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        for _ in 0..n {
+            let key = std::str::from_utf8(r.string()?).map_err(|_| "invalid key")?;
+            if !seen.insert(key) {
+                return Err("duplicate key");
+            }
+            let kind = r.u32()?;
+            if key == "general.alignment" && kind != 4 {
+                return Err("expected 32-byte tensor alignment");
+            }
+            let value = match kind {
+                4 => Value::Uint(r.u32()?),
+                6 => Value::Float(f32::from_bits(r.u32()?)),
+                7 => Value::Bool(match r.take(1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid bool"),
+                }),
+                8 => Value::Text(std::str::from_utf8(r.string()?).map_err(|_| "invalid metadata")?),
+                9 => {
+                    let kind = r.u32()?;
+                    let count = r.size()?;
+                    let start = r.0;
+                    r.skip(kind, count)?;
+                    arrays.insert(
+                        key,
+                        Array {
+                            kind,
+                            count,
+                            bytes: &start[..start.len() - r.0.len()],
+                        },
+                    );
+                    continue;
+                }
+                t => {
+                    r.skip(t, 1)?;
+                    continue;
+                }
+            };
+            values.insert(key, value);
+        }
+        Ok(Self {
+            values,
+            arrays,
+            tensor_count,
+            tensors: r.0,
+            prefix_len,
+            input_len: bytes.len(),
+        })
+    }
+
+    pub fn index(&self, file_len: usize) -> Result<HashMap<String, Span>> {
+        if self.input_len > file_len {
+            return Err("invalid GGUF prefix");
+        }
+        if let Some(alignment) = self.values.get("general.alignment")
+            && !matches!(alignment, Value::Uint(32))
+        {
+            return Err("expected 32-byte tensor alignment");
+        }
+        tensor_index(
+            Reader(self.tensors),
+            self.tensor_count,
+            self.prefix_len,
+            file_len,
+        )
+    }
+
+    pub fn metadata(&self) -> &HashMap<&'a str, Value<'a>> {
+        &self.values
+    }
+
+    pub fn strings(&self, key: &str) -> Result<Vec<&'a str>> {
+        let a = self
+            .arrays
+            .get(key)
+            .filter(|a| a.kind == 8)
+            .ok_or("missing GGUF string array")?;
+        let mut r = Reader(a.bytes);
+        (0..a.count)
+            .map(|_| std::str::from_utf8(r.string()?).map_err(|_| "bad UTF-8"))
+            .collect()
+    }
+
+    pub fn int32s(&self, key: &str) -> Result<Vec<i32>> {
+        let a = self
+            .arrays
+            .get(key)
+            .filter(|a| a.kind == 5)
+            .ok_or("missing GGUF integer array")?;
+        Ok(a.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| i32::from_le_bytes(v))
+            .collect())
+    }
+}
+
+pub fn metadata(bytes: &[u8]) -> Result<HashMap<&str, Value<'_>>> {
+    Ok(Header::parse(bytes)?.values)
+}
 pub fn strings<'a>(bytes: &'a [u8], key: &str) -> Result<Vec<&'a str>> {
-    let mut r = Reader(&bytes[..bytes.len().min(16 << 20)]);
-    if r.take(4)? != b"GGUF" || r.u32()? != 3 {
-        return Err("bad header");
-    }
-    r.size()?;
-    let keys = r.size()?;
-    for _ in 0..keys {
-        let name = r.string()?;
-        let kind = r.u32()?;
-        if kind == 9 {
-            let element = r.u32()?;
-            let len = r.size()?;
-            if name == key.as_bytes() && element == 8 && len <= r.0.len() / 8 {
-                return (0..len)
-                    .map(|_| std::str::from_utf8(r.string()?).map_err(|_| "bad UTF-8"))
-                    .collect();
-            }
-            r.skip(element, len)?;
-        } else {
-            r.skip(kind, 1)?;
-        }
-    }
-    Err("missing GGUF string array")
+    Header::parse(bytes)?.strings(key)
 }
-/// Copy an INT32 array, such as the tokenizer's token types.
 pub fn int32s(bytes: &[u8], key: &str) -> Result<Vec<i32>> {
-    let mut r = Reader(&bytes[..bytes.len().min(16 << 20)]);
-    if r.take(4)? != b"GGUF" || r.u32()? != 3 {
-        return Err("bad header");
-    }
-    r.size()?;
-    let keys = r.size()?;
-    for _ in 0..keys {
-        let name = r.string()?;
-        let kind = r.u32()?;
-        if kind == 9 {
-            let element = r.u32()?;
-            let len = r.size()?;
-            if name == key.as_bytes() && element == 5 {
-                let data = r.take(len.checked_mul(4).ok_or("GGUF array overflow")?)?;
-                return Ok(data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&v| i32::from_le_bytes(v))
-                    .collect());
-            }
-            r.skip(element, len)?;
-        } else {
-            r.skip(kind, 1)?;
-        }
-    }
-    Err("missing GGUF integer array")
+    Header::parse(bytes)?.int32s(key)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +327,47 @@ mod tests {
             b.extend(start.to_le_bytes());
         }
         b
+    }
+    #[test]
+    fn shared_header_bounds_arrays_and_preserves_alignment() {
+        let mut b = header(b'b', 32);
+        let tensors = b.split_off(24);
+        b[16..24].copy_from_slice(&3u64.to_le_bytes());
+        for (name, kind, payload) in [
+            (
+                "words",
+                8u32,
+                [1u64.to_le_bytes().as_slice(), b"x"].concat(),
+            ),
+            ("ids", 5, (-42i32).to_le_bytes().to_vec()),
+        ] {
+            b.extend((name.len() as u64).to_le_bytes());
+            b.extend(name.as_bytes());
+            b.extend(9u32.to_le_bytes());
+            b.extend(kind.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend(payload);
+        }
+        b.extend(17u64.to_le_bytes());
+        b.extend(b"general.alignment");
+        b.extend(4u32.to_le_bytes());
+        let alignment = b.len();
+        b.extend(32u32.to_le_bytes());
+        for n in 0..b.len() {
+            assert!(Header::parse(&b[..n]).is_err());
+        }
+        b.extend(tensors);
+        let h = Header::parse(&b).unwrap();
+        assert_eq!(h.strings("words").unwrap(), ["x"]);
+        assert_eq!(h.int32s("ids").unwrap(), [-42]);
+        assert!(h.int32s("words").is_err());
+        assert!(h.strings("ids").is_err());
+        assert_eq!(
+            h.index(512).unwrap()["a"].start,
+            b.len().next_multiple_of(32)
+        );
+        b[alignment] = 64;
+        assert!(index(&b, 512).is_err());
     }
     #[test]
     fn header_only_and_invalid_extents() {

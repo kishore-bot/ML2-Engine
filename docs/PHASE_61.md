@@ -1,6 +1,6 @@
 # Phase 61 — ARM kernels and worker scheduling
 
-**Status** — The CPU release builds for Android ARM64. The scheduling controls passed host tests and the ARM kernels ran under QEMU. No authorized Android device was connected. The default remains dynamic, with the session's existing CPU policy. No device-specific winner has been selected. The [Phase 60 score differences](PHASE_60.md) remain open.
+**Status** — The CPU release builds for Android ARM64. The scheduling controls passed host tests and the ARM kernels ran under QEMU. The [SM7635 comparison](SM7635_CROSSOVER.md) exercises four threads with fast-cluster placement. A sweep of widths and placements remains open. The default remains dynamic, with the session's existing CPU policy. No device-specific winner has been selected. The [Phase 60 score differences](PHASE_60.md) remain open.
 
 ## Reproduce a fixed baseline on SM7635
 

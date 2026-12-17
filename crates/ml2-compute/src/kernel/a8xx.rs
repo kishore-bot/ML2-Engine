@@ -2,6 +2,8 @@
 //! Layout sources and assumed dispatch state are recorded in docs/PHASE_66.md.
 use super::{CompileError, Input, Instruction, Kernel};
 use std::ops::Range;
+mod inference;
+pub use inference::{Inference, RowDispatch};
 
 pub const GROUP_SIZE: u32 = 64;
 // The byte offset is a 32-bit register. Keep it nonnegative even if sign-extended.
@@ -87,10 +89,10 @@ impl Image {
     }
 }
 
-// Registers are numbered by scalar component. r0.xyz and r1.xyz are reserved
-// for the local invocation ID and workgroup ID. r2 holds address calculations.
+// Registers are numbered by scalar component. Local IDs are per-lane
+// (r0.xyz). The workgroup ID is shared and starts at scalar slot 192.
 const LOCAL_X: u64 = 0;
-const GROUP_X: u64 = 4;
+pub(crate) const GROUP_X: u64 = 48 * 4;
 const GROUP_BASE: u64 = 8;
 const INDEX: u64 = 9;
 const OFFSET: u64 = 10;
@@ -109,6 +111,8 @@ const END: u64 = 6 << 55;
 const ALU_DELAY: u64 = 2 << 40;
 const NON_ALU_DELAY: u64 = 5 << 40;
 
+const ADD_F: u64 = 0;
+const MUL_F: u64 = 3;
 const ADD: u64 = 16;
 const SUB: u64 = 18;
 const CMP: u64 = 20;
@@ -138,6 +142,30 @@ fn store(src: usize) -> u64 {
     GLOBAL | (3 << 54) | (1 << 52) | (base << 41) | (1 << 40) | (OFFSET << 32) | (temp(src) << 1)
 }
 
+/// Offline FP32 primitives for separate, contiguous input and output buffers.
+/// GateProduct takes an already activated gate. No activation is fused here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementwiseF32 {
+    ResidualAdd,
+    GateProduct,
+}
+
+impl ElementwiseF32 {
+    pub fn emit_a8xx(self) -> Image {
+        let op = match self {
+            Self::ResidualAdd => ADD_F,
+            Self::GateProduct => MUL_F,
+        };
+        // The two raw 32-bit loads preserve the FP32 bit patterns. Only the
+        // data instruction is floating point. All index math stays integer.
+        assemble(
+            [load(0, Input::Left), load(1, Input::Right)],
+            std::iter::once(alu(op, temp(0), temp(0), temp(1))),
+            0,
+        )
+    }
+}
+
 impl Kernel {
     /// Emit a candidate A8xx binary offline. Restrict memory operations to two
     /// initial loads, followed by integer add/subtract and one guarded store.
@@ -158,51 +186,73 @@ impl Kernel {
             return Err(CompileError::UnsupportedOperation);
         }
 
-        let mut words = vec![
-            alu(
-                SHL,
-                GROUP_BASE,
-                GROUP_X,
-                IMMEDIATE | u64::from(GROUP_SIZE.ilog2()),
-            ),
-            ALU_DELAY,
-            alu(ADD, INDEX, GROUP_BASE, LOCAL_X),
-            ALU_DELAY,
-            alu(CMP, PREDICATE, INDEX, LENGTH) | GE,
-            NON_ALU_DELAY,
-        ];
-        let branch = words.len();
-        words.extend([
-            BRANCH_P0_X,
-            alu(SHL, OFFSET, INDEX, IMMEDIATE | 2),
-            NON_ALU_DELAY,
-            load(*x, *a),
-            load(*y, *b),
-        ]);
-        for (i, &op) in ops.iter().enumerate() {
+        let mut data = Vec::with_capacity(ops.len());
+        for &op in ops {
             let (opcode, dst, lhs, rhs) = match op {
                 Add(dst, lhs, rhs) => (ADD, dst, lhs, rhs),
                 Sub(dst, lhs, rhs) => (SUB, dst, lhs, rhs),
                 _ => return Err(CompileError::UnsupportedOperation),
             };
-            let wait = if i == 0 { SY | SS } else { 0 };
-            words.push(alu(opcode, temp(dst), temp(lhs), temp(rhs)) | wait);
-            words.push(if i + 1 == ops.len() {
-                NON_ALU_DELAY
-            } else {
-                ALU_DELAY
-            });
+            data.push(alu(opcode, temp(dst), temp(lhs), temp(rhs)));
         }
-        words.extend([store(*result), SY | SS]);
-        // The displacement counts instructions from the branch itself.
-        let join = words.len();
-        words[branch] |= (join - branch) as u64;
-        words.extend([JP | EOLM | EOGM, END]);
-        let instruction_count = words.len();
-        words.resize(instruction_count.next_multiple_of(16), 0);
-        Ok(Image {
-            bytes: words.into_iter().flat_map(u64::to_le_bytes).collect(),
-            instruction_count,
-        })
+        Ok(assemble(
+            [load(*x, *a), load(*y, *b)],
+            data.into_iter(),
+            *result,
+        ))
+    }
+}
+
+// Shared guarded two-input ABI. Data instructions cannot supply addresses,
+// modify control flow or change the size of a load or store.
+fn assemble(loads: [u64; 2], data: impl ExactSizeIterator<Item = u64>, result: usize) -> Image {
+    let count = data.len();
+    let mut words = prologue();
+    words.extend([loads[0], loads[1]]);
+    for (i, word) in data.enumerate() {
+        let wait = if i == 0 { SY | SS } else { 0 };
+        words.push(word | wait);
+        words.push(if i + 1 == count {
+            NON_ALU_DELAY
+        } else {
+            ALU_DELAY
+        });
+    }
+    words.extend([store(result), SY | SS]);
+    finish(words)
+}
+
+const BRANCH: usize = 6;
+
+fn prologue() -> Vec<u64> {
+    vec![
+        alu(
+            SHL,
+            GROUP_BASE,
+            GROUP_X,
+            IMMEDIATE | u64::from(GROUP_SIZE.ilog2()),
+        ),
+        ALU_DELAY,
+        alu(ADD, INDEX, GROUP_BASE, LOCAL_X),
+        ALU_DELAY,
+        alu(CMP, PREDICATE, INDEX, LENGTH) | GE,
+        NON_ALU_DELAY,
+        BRANCH_P0_X,
+        alu(SHL, OFFSET, INDEX, IMMEDIATE | 2),
+        NON_ALU_DELAY,
+    ]
+}
+
+fn finish(mut words: Vec<u64>) -> Image {
+    debug_assert_eq!(words[BRANCH], BRANCH_P0_X);
+    // The displacement counts instructions from the branch itself.
+    let join = words.len();
+    words[BRANCH] |= (join - BRANCH) as u64;
+    words.extend([JP | EOLM | EOGM, END]);
+    let instruction_count = words.len();
+    words.resize(instruction_count.next_multiple_of(16), 0);
+    Image {
+        bytes: words.into_iter().flat_map(u64::to_le_bytes).collect(),
+        instruction_count,
     }
 }
