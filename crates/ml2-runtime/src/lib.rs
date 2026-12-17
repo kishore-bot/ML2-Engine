@@ -13,7 +13,7 @@ pub use config::Config;
 use control::Control;
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
-use ml2_decoder::{CpuSelection, Model, RequestVocabulary};
+use ml2_decoder::{CpuSelection, Model, RequestVocabulary, SavedPrefix};
 pub use ml2_decoder::{LoadProfile, Phases, arm_isa, dispatch::KernelProfile};
 use std::{
     fmt,
@@ -122,6 +122,10 @@ pub struct Session {
     tuning: tuning::Cache,
     last_profile: Option<RequestProfile>,
     phase_threads: [usize; 2],
+    /// Opt-in: keep the last successful request's prompt state.
+    prefix_reuse: bool,
+    prefix: Option<SavedPrefix>,
+    reused_tokens: usize,
 }
 impl Session {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
@@ -172,6 +176,9 @@ impl Session {
             tuning: tuning::Cache::default(),
             last_profile: None,
             phase_threads: [config.threads; 2],
+            prefix_reuse: false,
+            prefix: None,
+            reused_tokens: 0,
         })
     }
     pub fn load_profile(&self) -> LoadProfile {
@@ -213,11 +220,28 @@ impl Session {
     pub fn model_hash(&self) -> &str {
         self.model.model_sha256()
     }
+    /// Let a later request skip the leading whole prompt batches it shares
+    /// with the last successful one. Off by default. While on, KV is admitted
+    /// for the full context when the batch and memory allow it, and the state
+    /// stays allocated between requests. A request that fails or is cancelled
+    /// after validating its prompt leaves nothing behind. Only `generate`
+    /// reuses or keeps state; `generate_ids` and calibration release it.
+    pub fn set_prefix_reuse(&mut self, enabled: bool) {
+        self.prefix_reuse = enabled;
+        if !enabled {
+            self.prefix = None;
+        }
+    }
+    /// Prompt tokens the last request took from the one before it.
+    pub fn reused_tokens(&self) -> usize {
+        self.reused_tokens
+    }
     pub fn retained_bytes(&self) -> u64 {
-        self.model.retained_bytes()
+        self.model.retained_bytes() + self.prefix.as_ref().map_or(0, |p| p.bytes() as u64)
     }
     pub fn set_repack_budget(&mut self, bytes: usize) {
         self.reset_tuning();
+        self.prefix = None;
         self.model.set_repack_budget(bytes);
     }
     pub fn repacked_bytes(&self) -> usize {
@@ -225,6 +249,7 @@ impl Session {
     }
     pub fn set_ggml_repack(&mut self, enabled: bool) -> Result<(), Error> {
         self.reset_tuning();
+        self.prefix = None;
         self.model.set_ggml_repack(enabled).map_err(Error::Model)
     }
     pub fn enable_profiling(&mut self) {
@@ -232,6 +257,7 @@ impl Session {
     }
     pub fn trim(&mut self) {
         self.reset_tuning();
+        self.prefix = None;
         self.model.set_cache_budget(0);
         // Re-enable the ceiling for the next request, without allocating now.
         self.model
@@ -293,7 +319,7 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.generate_ids(input, limit, cancel, |_, piece| sink(piece))
+        self.decode::<false>(input, limit, cancel, true, |_, piece| sink(piece))
     }
 
     pub fn generate_ids(
@@ -303,7 +329,7 @@ impl Session {
         cancel: &AtomicBool,
         sink: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<false>(input, limit, cancel, sink)
+        self.decode::<false>(input, limit, cancel, false, sink)
     }
 
     /// Benchmark only. Keep doing actual greedy inference, excluding stop IDs.
@@ -316,7 +342,7 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<true>(input, limit, cancel, |_, piece| sink(piece))
+        self.decode::<true>(input, limit, cancel, false, |_, piece| sink(piece))
     }
 
     fn decode<const FIXED: bool>(
@@ -324,6 +350,7 @@ impl Session {
         input: Input<'_>,
         limit: usize,
         cancel: &AtomicBool,
+        reuse: bool,
         mut sink: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<Metrics, Error> {
         self.last_profile = None;
@@ -342,6 +369,10 @@ impl Session {
         check()?;
         let cfg = self.config;
         let ids = self.prompt_ids(input, limit)?;
+        // From here every early return releases the saved state.
+        let saved = self.prefix.take();
+        let reuse = reuse && self.prefix_reuse;
+        self.reused_tokens = 0;
         let admission_start = profile.as_mut().map(|p| {
             p.tokenization = start.elapsed();
             p.resident_at_start = self.model.weights_resident();
@@ -356,7 +387,21 @@ impl Session {
         if self.control.progress {
             self.control.report(start.elapsed(), 0, 0, budget);
         }
-        let workspace_bytes = admitted.workspace;
+        let mut workspace_bytes = admitted.workspace;
+        // A later request may need more positions than this one. Reserve them
+        // only if that leaves the prompt batching unchanged.
+        let mut context = positions;
+        if reuse {
+            let full = self.admission(cfg.context, ids.len(), budget.batch)?;
+            let needed = full.workspace.saturating_add(cfg.reserve_bytes);
+            if full.batch == batch && full.available.is_none_or(|n| n >= needed) {
+                context = cfg.context;
+                workspace_bytes = full.workspace;
+            }
+        }
+        let record = reuse && context == cfg.context;
+        // Release a state that cannot be used before allocating this request.
+        let saved = saved.filter(|s| record && s.reusable(&ids, context, batch) != 0);
         if self.tuning.has_imported_profile()
             && (!self.control.unrestricted() || self.phase_threads != [cfg.threads; 2])
         {
@@ -380,7 +425,7 @@ impl Session {
         let setup = profile.as_ref().map(|_| Instant::now());
         let mut ctx = self
             .model
-            .open_request_cancellable(positions, batch, budget.threads, cfg.reserve_bytes, cancel)
+            .open_request_cancellable(context, batch, budget.threads, cfg.reserve_bytes, cancel)
             .map_err(load_error)?;
         if let (Some(p), Some(begin)) = (&mut profile, setup) {
             p.context_setup = begin.elapsed();
@@ -395,7 +440,11 @@ impl Session {
         let mut hint = None;
         let mut tried_hint = false;
         let mut pending = None;
-        let mut offset = 0;
+        if record {
+            ctx.record_prefix();
+        }
+        let mut offset = saved.map_or(0, |s| ctx.resume(s, &ids));
+        self.reused_tokens = offset;
         let mut generated = 0;
         let mut first_token = None;
         let mut ended = false;
@@ -510,7 +559,7 @@ impl Session {
         if let Some(p) = &mut profile {
             p.decode_kernels.merge(&ctx.take_dispatch());
         }
-        drop(ctx);
+        self.prefix = ctx.into_prefix();
         if let Some(p) = &mut profile {
             p.resident_at_end = self.model.weights_resident();
         }
@@ -524,7 +573,7 @@ impl Session {
             first_token,
             elapsed: start.elapsed(),
             workspace_bytes,
-            retained_bytes: self.model.retained_bytes(),
+            retained_bytes: self.retained_bytes(),
             weight_bytes_read,
             final_threads: budget.threads,
         })
@@ -533,3 +582,152 @@ impl Session {
 
 #[cfg(feature = "async-stream")]
 pub mod streaming;
+
+#[cfg(test)]
+mod prefix_reuse_tests {
+    use super::*;
+
+    const DOCUMENT: &str = "The board reviewed the financial report and the mayor requested \
+        another meeting. Several members raised concerns about the schedule, the budget and \
+        the proposed changes to the downtown parking rules before any decision was taken.";
+
+    struct Run {
+        output: Vec<u8>,
+        hashes: (u64, u64),
+        prompt: usize,
+        reused: usize,
+    }
+
+    fn run(session: &mut Session, prompt: &str, limit: usize) -> Run {
+        let mut output = Vec::new();
+        let m = session
+            .generate(
+                Input::Completion(prompt),
+                limit,
+                &AtomicBool::new(false),
+                |piece| {
+                    output.extend_from_slice(piece);
+                    true
+                },
+            )
+            .unwrap();
+        Run {
+            output,
+            hashes: (
+                m.prefill.unwrap().logits_hash,
+                m.decode.unwrap().logits_hash,
+            ),
+            prompt: m.prompt_tokens,
+            reused: session.reused_tokens(),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs ML2_SMOL and ML2_LFM, default FP16 KV"]
+    fn reused_requests_match_cold_requests() {
+        for name in ["ML2_SMOL", "ML2_LFM"] {
+            let config = Config {
+                threads: 2,
+                context: 128,
+                batch: 8,
+                ..Config::default()
+            };
+            let mut session = Session::open(std::env::var_os(name).unwrap(), config).unwrap();
+            session.enable_profiling();
+            let base = DOCUMENT.to_string();
+            let extended = format!("{base} What was discussed? The members");
+            let partial = base.replace("downtown parking", "harbour fishing");
+            let other = "A recipe for bread needs flour, water, salt and patient kneading by hand.";
+            let tokens = |s: &Session, text: &str| {
+                let ids = s.prompt_ids(Input::Completion(text), 1);
+                ids.map_or(usize::MAX, |ids| ids.len())
+            };
+            // The largest prompt that still leaves four output tokens.
+            let mut full = base.clone();
+            while tokens(&session, &format!("{full} and")) <= 124 {
+                full.push_str(" and");
+            }
+            while tokens(&session, &full) < 124 {
+                full.push('!');
+            }
+            assert_eq!(tokens(&session, &full), 124, "{name}");
+
+            let cold: Vec<Run> = [&base, &extended, &partial, other, &full]
+                .iter()
+                .map(|p| run(&mut session, p, 4))
+                .collect();
+            assert!(cold.iter().all(|r| r.reused == 0));
+            session.set_prefix_reuse(true);
+            for (i, prompt) in [&base, &extended, &partial, other, &full]
+                .into_iter()
+                .enumerate()
+            {
+                let first = run(&mut session, &base, 4);
+                assert_eq!(
+                    (&first.output, first.hashes),
+                    (&cold[0].output, cold[0].hashes)
+                );
+                let warm = run(&mut session, prompt, 4);
+                assert_eq!(warm.output, cold[i].output, "{name} case {i}");
+                assert_eq!(warm.hashes, cold[i].hashes, "{name} case {i}");
+                let whole = (warm.prompt - 1) / 8 * 8;
+                match i {
+                    0 => assert_eq!(warm.reused, whole),
+                    1 | 4 => assert!(warm.reused >= (first.prompt - 1) / 8 * 8),
+                    2 => assert!(warm.reused > 0 && warm.reused < (first.prompt - 1) / 8 * 8),
+                    _ => assert_eq!(warm.reused, 0),
+                }
+            }
+
+            // Over budget: rejected before the saved state is touched.
+            run(&mut session, &base, 4);
+            let live = AtomicBool::new(false);
+            assert!(
+                session
+                    .generate(Input::Completion(&full), 5, &live, |_| panic!())
+                    .is_err()
+            );
+            assert!(run(&mut session, &base, 4).reused > 0);
+
+            // Stopped by the consumer, or cancelled between tokens.
+            for stop_with_flag in [false, true] {
+                let cancel = AtomicBool::new(false);
+                run(&mut session, &base, 4);
+                let result = session.generate(Input::Completion(&extended), 4, &cancel, |_| {
+                    cancel.store(stop_with_flag, Ordering::Relaxed);
+                    stop_with_flag
+                });
+                assert!(matches!(result, Err(Error::Cancelled)), "{name}");
+                assert!(session.prefix.is_none() && session.reused_tokens() > 0);
+                let after = run(&mut session, &extended, 4);
+                assert_eq!(after.reused, 0);
+                assert_eq!(
+                    (after.output, after.hashes),
+                    (cold[1].output.clone(), cold[1].hashes)
+                );
+            }
+
+            // A throttled follow-up runs on fewer threads than the save.
+            run(&mut session, &base, 4);
+            session.set_phase_threads(1, 1).unwrap();
+            let warm = run(&mut session, &extended, 4);
+            assert!(warm.reused > 0, "{name}");
+            assert_eq!(
+                (warm.output, warm.hashes),
+                (cold[1].output.clone(), cold[1].hashes)
+            );
+            session.set_phase_threads(2, 2).unwrap();
+
+            run(&mut session, &base, 4);
+            let held = session.retained_bytes();
+            session.set_prefix_reuse(false);
+            assert!(session.retained_bytes() < held);
+            assert_eq!(run(&mut session, &base, 4).reused, 0);
+            session.set_prefix_reuse(true);
+            run(&mut session, &base, 4);
+            session.trim();
+            assert_eq!(session.retained_bytes(), 0);
+            assert_eq!(run(&mut session, &base, 4).reused, 0);
+        }
+    }
+}

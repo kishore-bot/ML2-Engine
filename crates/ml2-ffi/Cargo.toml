@@ -9,6 +9,8 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 ml2-compute = { path = "../ml2-compute" }
+ml2-hardware = { path = "../ml2-hardware" }
+ml2-policy = { path = "../ml2-policy" }
 ml2-runtime = { path = "../ml2-runtime" }
 
 [features]

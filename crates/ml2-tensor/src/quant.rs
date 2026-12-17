@@ -4,10 +4,12 @@ use crate::{cpu::decode_half, gguf::Kind};
 mod arm;
 mod narrow;
 mod packed;
+mod q4_repack;
 pub mod repacked;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 pub use packed::{PackedK, arm_reference};
+pub use q4_repack::{Q4kMatrix, Q4kTokens, q4_repack_enabled};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
 /// and compatible input shape are still required at each dispatch.
@@ -283,7 +285,10 @@ impl PackedK {
         }
         let chunks = checked_rows(rows, stride)?;
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        let first = if ArmTiles::current().gemm
+        let first = if kind == Kind::Q4K && tokens.len() == 4 && q4_repack_enabled() {
+            // Rows left over after groups of four take the per-row path below.
+            q4_repack::transient(tokens, rows, stride, &mut consume)?
+        } else if ArmTiles::current().gemm
             || (kind == Kind::Q6K && tokens.len() == 4 && four_token_enabled(kind))
         {
             Self::arm_tile(tokens, kind, rows, stride, &mut consume)?

@@ -155,3 +155,129 @@ fn cancel_prefill_trim_and_retry() {
     }
     assert_eq!(ml2_close_v1(h), OK);
 }
+
+fn condition(thermal_status: i32, power_saver: u32) -> Condition {
+    Condition {
+        size: size_of::<Condition>() as u32,
+        version: 1,
+        thermal_status,
+        power_saver,
+    }
+}
+fn calibrate(h: u64, id: u64, limit: u32) -> i32 {
+    let request = Request {
+        size: size_of::<Request>() as u32,
+        version: 1,
+        mode: 0,
+        limit,
+        request_id: id,
+    };
+    unsafe { ml2_calibrate_v1(h, &request, b"The sun".as_ptr(), 7) }
+}
+
+#[test]
+fn condition_validation_and_refusal_at_open() {
+    assert_eq!(size_of::<Condition>(), 16);
+    let path = "missing-ml2-ffi-fixture.gguf";
+    let mut h = 123;
+    let mut start = |c: &Condition| unsafe {
+        ml2_open_v2(&options(), c, path.as_ptr(), path.len() as u32, &mut h)
+    };
+    for bad in [condition(7, 0), condition(-2, 0), condition(0, 2)] {
+        assert_eq!(start(&bad), INVALID);
+    }
+    assert_eq!(start(&condition(3, 0)), OK);
+    let error = next(h);
+    assert_eq!((error.kind, error.request_id), (ERROR, 0));
+    assert!(error.bytes[..error.length as usize].starts_with(b"thermal status"));
+    assert_eq!(unsafe { ml2_set_condition_v1(h, &condition(0, 0)) }, CLOSED);
+    assert_eq!(ml2_close_v1(h), OK);
+    assert_eq!(
+        unsafe { ml2_set_condition_v1(h, std::ptr::null()) },
+        INVALID
+    );
+    assert_eq!(calibrate(h, 1, 4), CLOSED);
+}
+
+#[test]
+fn calibration_limits() {
+    let h = open("missing-ml2-ffi-fixture.gguf");
+    for limit in [0, 1, 33] {
+        assert_eq!(calibrate(h, 1, limit), INVALID);
+    }
+    assert_eq!(next(h).kind, ERROR);
+    assert_eq!(calibrate(h, 1, 2), CLOSED);
+    assert_eq!(ml2_close_v1(h), OK);
+}
+
+#[test]
+#[ignore = "requires ML2_SMOL"]
+fn calibrate_caches_and_respects_condition() {
+    let h = open(&std::env::var("ML2_SMOL").unwrap());
+    assert_eq!(next(h).kind, READY);
+    assert_eq!(calibrate(h, 1, 4), OK);
+    let first = next(h);
+    assert_eq!((first.kind, first.length), (CALIBRATED, 2));
+    assert!(first.generated > 0 && first.prompt_tokens > 0 && first.elapsed_us > 0);
+    assert_eq!(calibrate(h, 2, 4), OK);
+    let cached = next(h);
+    assert_eq!(cached.kind, CALIBRATED);
+    assert_eq!(cached.bytes[..2], first.bytes[..2]);
+    assert_eq!(unsafe { ml2_set_condition_v1(h, &condition(0, 1)) }, OK);
+    assert_eq!(calibrate(h, 3, 4), OK);
+    assert_eq!(next(h).kind, ERROR);
+    assert_eq!(unsafe { ml2_set_condition_v1(h, &condition(4, 0)) }, OK);
+    assert_eq!(submit(h, 4, b"The sun", 1), OK);
+    assert_eq!(next(h).kind, ERROR);
+    assert_eq!(unsafe { ml2_set_condition_v1(h, &condition(0, 0)) }, OK);
+    assert_eq!(submit(h, 5, b"The sun", 1), OK);
+    assert_eq!(next(h).kind, PIECE);
+    assert_eq!(next(h).kind, FINISHED);
+    assert_eq!(ml2_close_v1(h), OK);
+}
+
+#[test]
+fn prefix_reuse_validation() {
+    let h = open("missing-ml2-ffi-fixture.gguf");
+    for bad in [2, u32::MAX] {
+        assert_eq!(ml2_set_prefix_reuse_v1(h, bad), INVALID);
+    }
+    assert_eq!(next(h).kind, ERROR);
+    assert_eq!(ml2_set_prefix_reuse_v1(h, 1), CLOSED);
+    assert_eq!(ml2_close_v1(h), OK);
+    assert_eq!(ml2_set_prefix_reuse_v1(h, 0), CLOSED);
+    assert_eq!(ml2_set_prefix_reuse_v1(h, 2), INVALID);
+}
+
+#[test]
+#[ignore = "requires ML2_SMOL"]
+fn prefix_reuse_matches_cold_requests() {
+    let h = open(&std::env::var("ML2_SMOL").unwrap());
+    assert_eq!(next(h).kind, READY);
+    // Several batches long, so a later request has a prefix to skip.
+    let prompt = "The sun is bright and the sky is blue. ".repeat(8);
+    let run = |id| {
+        assert_eq!(submit(h, id, prompt.as_bytes(), 12), OK);
+        let mut pieces = Vec::new();
+        loop {
+            let event = next(h);
+            assert_eq!(event.request_id, id);
+            if event.kind != PIECE {
+                assert_eq!(event.kind, FINISHED);
+                return (pieces, event.generated, event.prompt_tokens, event.ended);
+            }
+            pieces.push(event.bytes[..event.length as usize].to_vec());
+        }
+    };
+    let cold = run(1);
+    assert!(cold.2 > 32);
+    assert_eq!(ml2_set_prefix_reuse_v1(h, 1), OK);
+    // The first request with reuse on records the state, the second uses it.
+    assert_eq!(run(2), cold);
+    assert_eq!(run(3), cold);
+    assert_eq!(ml2_trim_v1(h), OK);
+    assert_eq!(run(4), cold);
+    assert_eq!(ml2_set_prefix_reuse_v1(h, 0), OK);
+    assert_eq!(run(5), cold);
+    assert_eq!(ml2_close_v1(h), OK);
+}

@@ -82,7 +82,11 @@ impl PackedK {
         size_of_val(&*self.lines)
     }
 
-    fn blocks(&self) -> &[Block] {
+    pub(super) fn is_gemm(&self) -> bool {
+        self.gemm
+    }
+
+    pub(super) fn blocks(&self) -> &[Block] {
         // SAFETY: the constructor allocates enough aligned, initialized
         // lines for count blocks. Block has only numeric fields, no padding
         // or invalid bit patterns. No mutable access escapes construction.
@@ -354,7 +358,12 @@ impl PackedK {
             }
         }
     }
-    fn dot_inner(&self, kind: Kind, row: &[u8], _accelerate: bool) -> Result<f32, &'static str> {
+    pub(super) fn dot_inner(
+        &self,
+        kind: Kind,
+        row: &[u8],
+        _accelerate: bool,
+    ) -> Result<f32, &'static str> {
         let stride = match kind {
             Kind::Q4K => 144,
             Kind::Q5K => 176,

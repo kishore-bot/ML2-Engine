@@ -1,13 +1,18 @@
 //! Persistent workers with an active subset. Dynamic claims are the
 //! default. Static ranges are available only for independent math chunks.
-//! The calling thread works too and is never pinned.
+//! The calling thread works too. It is pinned only with `ML2_PIN_EACH=1`, and
+//! only while a job or graph guard is live.
+//!
+//! `ML2_SPIN_MS=<n>` (at most 50) keeps idle workers and the joining caller
+//! spinning for that long before they park, only inside a graph guard and only
+//! when every thread can have a core. Unset, they park as before.
 
 use ml_tensor::{affinity, cpu_settings::CpuSettings, dispatch, topology};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -168,6 +173,12 @@ struct Shared {
     join_spin: usize,
     graph_spin: usize,
     graphs: Counter,
+    // ML2_SPIN_MS. Zero leaves every wait as it is without it.
+    spin_window: Duration,
+    // Sampled at construction. More threads than this park instead.
+    cores: usize,
+    // Set while a guard holds the calling thread on its own core.
+    caller_held: AtomicBool,
     wake: Condvar,
     standby: Condvar,
     idle: Condvar,
@@ -181,16 +192,60 @@ impl Shared {
             self.join_spin
         }
     }
+
+    // Read `enabled` under the lock. A spinner must never take a core which
+    // another thread of this pool needs.
+    fn may_spin(&self, state: &State) -> bool {
+        !self.spin_window.is_zero()
+            && self.graphs.0.load(Ordering::Relaxed) != 0
+            && state.enabled < self.cores
+    }
+
+    // Poll a hint, without the lock, until it fires, the last graph ends or the
+    // deadline passes. Yield between batches so other runnable threads get in.
+    fn spin_until(&self, deadline: Instant, ready: impl Fn() -> bool) {
+        loop {
+            for _ in 0..64 {
+                if ready() || self.graphs.0.load(Ordering::Relaxed) == 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
 }
 
-/// This guard only controls a scheduling hint. It owns no borrowed job data.
-/// Every job still retires before its caller can reuse the output buffers.
+/// This guard only controls scheduling: the spin hints and the caller's core.
+/// It owns no borrowed job data. Every job still retires before its caller can
+/// reuse the output buffers.
 #[must_use]
-pub(super) struct Graph(Arc<Shared>);
+pub(super) struct Graph {
+    spin: Option<Arc<Shared>>,
+    _caller: Option<CallerPin>,
+}
 
 impl Drop for Graph {
     fn drop(&mut self) {
-        self.0.graphs.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(shared) = &self.spin {
+            shared.graphs.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// The outermost guard owns the caller's mask. Nested scopes leave it alone,
+// also after a refused pin, so one graph does not retry it on every job.
+struct CallerPin {
+    shared: Arc<Shared>,
+    _restore: Option<affinity::Restore>,
+}
+
+impl Drop for CallerPin {
+    fn drop(&mut self) {
+        self.shared.caller_held.store(false, Ordering::Relaxed);
     }
 }
 
@@ -206,8 +261,16 @@ fn spin_budget(value: Option<&str>) -> usize {
         .min(4096)
 }
 
+// ML2_SPIN_MS, in milliseconds.
+fn spin_window(value: Option<&str>) -> Duration {
+    let ms = value.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    Duration::from_millis(ms.min(50))
+}
+
 fn worker(shared: &Shared, slot: usize) {
     let mut seen = 0;
+    // The publication this worker is idle behind, and since when.
+    let mut idle: Option<(usize, Instant)> = None;
     let mut state = lock(&shared.state);
     while !state.shutdown {
         if slot >= state.enabled {
@@ -220,6 +283,7 @@ fn worker(shared: &Shared, slot: usize) {
         match state.job {
             Some(job) if state.epoch != seen && slot < state.participants => {
                 seen = state.epoch;
+                idle = None;
                 state.active += 1;
                 if state.pending != 0 {
                     state.pending -= 1;
@@ -256,6 +320,24 @@ fn worker(shared: &Shared, slot: usize) {
                 }
             }
             _ => {
+                if shared.may_spin(&state) {
+                    // Not `seen`: a worker left out of this job is behind it.
+                    let epoch = state.epoch;
+                    let since = match idle {
+                        Some((at, since)) if at == epoch => since,
+                        _ => Instant::now(),
+                    };
+                    idle = Some((epoch, since));
+                    if since.elapsed() < shared.spin_window {
+                        drop(state);
+                        shared.spin_until(since + shared.spin_window, || {
+                            shared.published.0.load(Ordering::Relaxed) != epoch
+                        });
+                        // Match again: only the locked state decides to park.
+                        state = lock(&shared.state);
+                        continue;
+                    }
+                }
                 // Count sleepers under the same lock used to publish jobs.
                 // A worker outside this count must check the epoch again
                 // before parking, even if it exhausted its spin budget.
@@ -302,6 +384,14 @@ impl Drop for Retire<'_> {
                 }
                 std::hint::spin_loop();
             }
+            state = lock(&self.0.state);
+        }
+        if state.active != 0 && self.0.may_spin(&state) {
+            let epoch = state.epoch;
+            drop(state);
+            self.0.spin_until(Instant::now() + self.0.spin_window, || {
+                self.0.drained.0.load(Ordering::Relaxed) == epoch
+            });
             state = lock(&self.0.state);
         }
         while state.active != 0 {
@@ -365,6 +455,8 @@ pub(super) struct Pool {
     placement: &'static str,
     fallback: Option<&'static str>,
     peers: Vec<(i32, bool)>,
+    // The caller's own core, with ML2_PIN_EACH and enough fast cores.
+    caller: Option<u32>,
     pub(super) timing: Option<super::phases::WorkerTimes>,
     samples: Vec<Mutex<WorkerSample>>,
     prior_dispatch: dispatch::KernelProfile,
@@ -405,34 +497,64 @@ fn software_budget_never_impersonates_hardware() {
 impl Pool {
     /// A worker that cannot be started or pinned only costs speed.
     pub(super) fn new(config: Parallelism) -> Self {
-        Self::with_budgets(
+        Self::with_options(
             config,
             spin_budget(std::env::var("ML2_SPIN").ok().as_deref()),
             spin_budget(std::env::var("ML2_GRAPH_SPIN").ok().as_deref()),
+            std::env::var("ML2_PIN_EACH").as_deref() == Ok("1"),
+            spin_window(std::env::var("ML2_SPIN_MS").ok().as_deref()),
+            None,
         )
     }
 
     /// Keep workers ready across adjacent projections in this forward pass.
     /// No extra spin or allocation by default. A worker that has seen no new
     /// work after one bounded window always returns to the condition variable.
+    /// Dropping the last guard ends every `ML2_SPIN_MS` window.
     pub(super) fn graph(&self) -> Option<Graph> {
-        if self.shared.graph_spin == 0 || self.threads() == 1 {
+        if self.threads() == 1 {
             return None;
         }
-        self.shared.graphs.0.fetch_add(1, Ordering::Relaxed);
-        Some(Graph(self.shared.clone()))
+        let caller = self.pin_caller();
+        let spins = self.shared.graph_spin != 0 || !self.shared.spin_window.is_zero();
+        let spin = spins.then(|| {
+            self.shared.graphs.0.fetch_add(1, Ordering::Relaxed);
+            self.shared.clone()
+        });
+        (spin.is_some() || caller.is_some()).then_some(Graph {
+            spin,
+            _caller: caller,
+        })
     }
 
+    // Skipped silently if the caller's current mask no longer allows its core.
+    fn pin_caller(&self) -> Option<CallerPin> {
+        let core = self.caller?;
+        if self.shared.caller_held.load(Ordering::Relaxed) {
+            return None;
+        }
+        let restore = affinity::pin_scoped(core).ok();
+        self.shared.caller_held.store(true, Ordering::Relaxed);
+        Some(CallerPin {
+            shared: self.shared.clone(),
+            _restore: restore,
+        })
+    }
+
+    #[cfg(test)]
     fn with_budgets(config: Parallelism, spin: usize, graph_spin: usize) -> Self {
-        let shared = Arc::new(Shared {
-            join_spin: spin,
-            graph_spin,
-            state: Mutex::new(State {
-                enabled: config.threads.clamp(1, 64) - 1,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+        Self::with_options(config, spin, graph_spin, false, Duration::ZERO, None)
+    }
+
+    fn with_options(
+        config: Parallelism,
+        spin: usize,
+        graph_spin: usize,
+        pin_each: bool,
+        spin_window: Duration,
+        // Tests replace the sampled count.
+        cores: Option<usize>,
+    ) -> Self {
         let requested = match std::env::var("ML2_PLACEMENT").as_deref() {
             Ok("fast") => "fast",
             Ok("pinned") => "pinned",
@@ -464,14 +586,46 @@ impl Pool {
         } else {
             Vec::new()
         };
+        // Takes the place of the requested placement only when every thread
+        // can have a fast core to itself.
+        let each = (pin_each && requested != "os")
+            .then(|| topology::distinct_fast_cpus(&eligible, &clocks, config.threads.clamp(1, 64)))
+            .flatten();
+        let (caller, order, requested) = match each {
+            Some((caller, workers)) => (Some(caller), workers, "each"),
+            None => (None, order, requested),
+        };
         let fallback = match requested {
-            "os" => None,
+            "os" | "each" => None,
             _ if config.threads <= 1 => Some("no_peers"),
             _ if fast.is_empty() => Some("unknown_or_uniform_topology"),
             "pinned" if order.len() < config.threads - 1 => Some("insufficient_fast_cpus"),
             _ => None,
         };
         let placement = if fallback.is_some() { "os" } else { requested };
+        let cores = cores.unwrap_or_else(|| {
+            if spin_window.is_zero() {
+                return 0;
+            }
+            let allowed = std::thread::available_parallelism().map_or(1, |n| n.get());
+            // Workers held to the fast cluster have only that many cores.
+            if placement == "fast" {
+                allowed.min(fast.len())
+            } else {
+                allowed
+            }
+        });
+        let shared = Arc::new(Shared {
+            join_spin: spin,
+            graph_spin,
+            spin_window,
+            cores,
+            state: Mutex::new(State {
+                enabled: config.threads.clamp(1, 64) - 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
         // Only successful spawns get slots. Static partitions and Android
         // hints both need a dense, stable slot-to-thread mapping.
         let (ready, started) = std::sync::mpsc::channel();
@@ -485,7 +639,7 @@ impl Pool {
                 .spawn(move || {
                     let mask = match placement {
                         "fast" => fast.as_slice(),
-                        "pinned" => core.as_slice(),
+                        "pinned" | "each" => core.as_slice(),
                         _ => &[],
                     };
                     let pinned = !mask.is_empty() && affinity::restrict_current(mask).is_ok();
@@ -529,6 +683,7 @@ impl Pool {
             placement,
             fallback,
             peers,
+            caller,
             shared,
             workers,
             cache_sizing,
@@ -802,6 +957,9 @@ impl Pool {
             self.samples
                 .resize_with(self.workers.len(), Default::default);
         }
+        // Covers jobs outside a graph guard, such as the output head. Dropped
+        // after `Retire`, so the caller stays put through the join.
+        let _caller = self.pin_caller();
         let participants = self.threads().min(count);
         let job = Job {
             task,
@@ -853,7 +1011,16 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        lock(&self.shared.state).shutdown = true;
+        {
+            let mut state = lock(&self.shared.state);
+            state.shutdown = true;
+            // No job: this only ends spin windows, so the join does not wait.
+            state.epoch = state.epoch.wrapping_add(1);
+            self.shared
+                .published
+                .0
+                .store(state.epoch, Ordering::Relaxed);
+        }
         self.shared.wake.notify_all();
         self.shared.standby.notify_all();
         for handle in self.workers.drain(..) {
@@ -1169,6 +1336,129 @@ mod tests {
         assert_eq!(lock(&pool.shared.state).active, 0);
     }
 
+    // Four threads with a chosen window. The host's core count is replaced so
+    // that the policy under test does not depend on it.
+    fn timed(window: Duration, cores: usize) -> Pool {
+        let config = Parallelism {
+            threads: 4,
+            ..Default::default()
+        };
+        Pool::with_options(config, 0, 0, false, window, Some(cores))
+    }
+
+    fn wait_for_parked(pool: &Pool, count: usize) {
+        let start = Instant::now();
+        while lock(&pool.shared.state).parked != count {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "parked != {count}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    // Every thread holds one item, so all workers take part.
+    fn job_on_all_threads(pool: &mut Pool) {
+        let all = std::sync::Barrier::new(4);
+        let mut items = [0; 4];
+        pool.for_each(true, &mut items, |_, v| {
+            all.wait();
+            *v += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(items, [1; 4]);
+    }
+
+    #[test]
+    fn spin_window_is_opt_in_and_capped() {
+        for off in [None, Some("0"), Some("-1"), Some("2ms")] {
+            assert_eq!(spin_window(off), Duration::ZERO);
+        }
+        assert_eq!(spin_window(Some("5")), Duration::from_millis(5));
+        assert_eq!(spin_window(Some("9000")), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn workers_spin_only_inside_a_graph() {
+        let mut pool = timed(Duration::from_secs(600), 4);
+        job_on_all_threads(&mut pool);
+        wait_for_parked(&pool, 3);
+        let graph = pool.graph().unwrap();
+        job_on_all_threads(&mut pool);
+        wait_for_parked(&pool, 0);
+        lock(&pool.shared.state).wakeups = 0;
+        for _ in 0..32 {
+            job_on_all_threads(&mut pool);
+        }
+        assert_eq!(lock(&pool.shared.state).wakeups, 0);
+        assert_eq!(lock(&pool.shared.state).parked, 0);
+        drop(graph);
+        wait_for_parked(&pool, 3);
+    }
+
+    #[test]
+    fn idle_and_oversubscribed_workers_park_inside_a_graph() {
+        for (window, cores) in [(Duration::from_millis(1), 4), (Duration::from_secs(600), 3)] {
+            let mut pool = timed(window, cores);
+            let _graph = pool.graph().unwrap();
+            job_on_all_threads(&mut pool);
+            wait_for_parked(&pool, 3);
+            job_on_all_threads(&mut pool);
+        }
+    }
+
+    #[test]
+    fn spinning_keeps_jobs_exact_through_errors_and_width_changes() {
+        for window in [Duration::from_micros(20), Duration::from_millis(50)] {
+            let mut pool = timed(window, 4);
+            let graph = pool.graph().unwrap();
+            let mut items = [0; 79];
+            for turn in 0..200 {
+                pool.fixed = turn % 2 == 0;
+                pool.activate(Parallelism {
+                    threads: [1, 4, 2, 3, 4][turn % 5],
+                    ..pool.config
+                });
+                // Alternate a returned error with a panic. A serial step would
+                // let the panic through to the caller.
+                let panics = turn % 3 == 0 && pool.threads() > 1;
+                let failed = pool.for_chunks(true, &mut [(); 49], 1, |i, _| {
+                    assert!(!(panics && i == 17));
+                    if i == 31 {
+                        Err("cancel".into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(failed.is_err());
+                pool.for_chunks(true, &mut items, 3, |_, part| {
+                    for item in part {
+                        *item += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert!(items.iter().all(|&x| x == turn + 1));
+                assert_eq!(lock(&pool.shared.state).active, 0);
+            }
+            drop(graph);
+        }
+    }
+
+    #[test]
+    fn dropping_the_pool_ends_a_spin_window() {
+        let mut pool = timed(Duration::from_secs(600), 4);
+        let _graph = pool.graph().unwrap();
+        job_on_all_threads(&mut pool);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(pool);
+            let _ = send.send(());
+        });
+        assert_eq!(receive.recv_timeout(Duration::from_secs(30)), Ok(()));
+    }
+
     #[test]
     fn batched_claims_cover_ragged_tails_and_recover_from_errors() {
         assert_eq!(claim_width(3, 4, 4), 1);
@@ -1207,6 +1497,40 @@ mod tests {
                 assert_eq!(item, (i / 3 + 1) * 100);
             }
         }
+    }
+
+    #[test]
+    fn pinned_caller_gets_its_mask_back_after_errors_and_unwinds() {
+        std::thread::spawn(|| {
+            let before = affinity::eligible_cpus();
+            let Some(&core) = before.first() else { return };
+            let mut pool = pool(4, false);
+            // The host need not have enough fast cores, so assign one directly.
+            pool.caller = Some(core);
+            let pinned = || affinity::eligible_cpus() == [core];
+            let mut items = [0; 64];
+            let error = pool.for_each(true, &mut items, |_, _| Err("stop".into()));
+            assert_eq!(error, Err("stop".into()));
+            assert_eq!(affinity::eligible_cpus(), before);
+            let unwound = catch_unwind(AssertUnwindSafe(|| {
+                let _graph = pool.graph().unwrap();
+                assert!(pinned());
+                // A job inside the graph must not release the caller.
+                pool.for_each(true, &mut items, |_, _| Ok(())).unwrap();
+                assert!(pinned());
+                panic!("end graph");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(affinity::eligible_cpus(), before);
+            assert!(!pool.shared.caller_held.load(Ordering::Relaxed));
+            pool.activate(Parallelism {
+                threads: 1,
+                ..pool.config
+            });
+            assert!(pool.graph().is_none());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

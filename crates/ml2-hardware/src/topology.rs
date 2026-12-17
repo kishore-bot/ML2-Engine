@@ -65,6 +65,25 @@ pub fn pinnable_fast_cpus(eligible: &[u32], max_khz: &BTreeMap<u32, u64>) -> Vec
     fast
 }
 
+/// A distinct fast core for the caller and for each of `threads - 1` workers.
+/// The caller gets the fastest, lowest id first, which `worker_order` leaves
+/// free. `None` for a single thread, an unknown clock or too few fast cores.
+pub fn distinct_fast_cpus(
+    eligible: &[u32],
+    max_khz: &BTreeMap<u32, u64>,
+    threads: usize,
+) -> Option<(u32, Vec<u32>)> {
+    let workers = super::snapdragon::worker_order(eligible, max_khz, threads.checked_sub(1)?);
+    if workers.is_empty() {
+        return None;
+    }
+    let caller = eligible
+        .iter()
+        .copied()
+        .min_by_key(|id| (std::cmp::Reverse(max_khz[id]), *id))?;
+    Some((caller, workers))
+}
+
 // Some kernels omit the cache size attribute. Only derive a capacity if
 // every geometry field is present. A partial description stays unknown.
 fn cache_bytes(read: impl Fn(&str) -> Option<String>) -> Option<usize> {
@@ -156,5 +175,25 @@ mod tests {
         // One cluster, and an allowed core with an unknown clock.
         assert!(pinnable_fast_cpus(&[5, 7], &cores).is_empty());
         assert!(pinnable_fast_cpus(&[0, 2, 7], &cores).is_empty());
+    }
+
+    #[test]
+    fn every_thread_gets_its_own_fast_core() {
+        let mut clocks: BTreeMap<u32, u64> = (0..4).map(|id| (id, 1800)).collect();
+        clocks.extend([(4, 2400), (5, 2400), (6, 2400), (7, 2500)]);
+        let all: Vec<u32> = (0..8).collect();
+        let each = |ids: &[u32], threads| distinct_fast_cpus(ids, &clocks, threads);
+        assert_eq!(each(&all, 4), Some((7, vec![4, 5, 6])));
+        assert_eq!(each(&all, 2), Some((7, vec![4])));
+        assert_eq!(each(&all, 5), None);
+        assert_eq!(each(&all, 1), None);
+        assert_eq!(each(&all, 0), None);
+        // A narrowed cpuset, with only fast cores or without the fastest.
+        assert_eq!(each(&[4, 5, 6, 7], 4), Some((7, vec![4, 5, 6])));
+        assert_eq!(each(&[0, 4, 6], 2), Some((4, vec![6])));
+        assert_eq!(each(&[0, 1, 7], 2), None);
+        assert_eq!(each(&[], 2), None);
+        // An allowed core with an unknown clock.
+        assert_eq!(each(&[4, 5, 9], 2), None);
     }
 }

@@ -9,6 +9,21 @@ private fun Ml2Model.next(): Event {
     }
 }
 
+private fun Ml2Model.complete(prompt: String): String {
+    val id = submit(prompt)
+    val text = StringBuilder()
+    while (true) {
+        when (val event = next()) {
+            is Event.Text -> text.append(event.text)
+            is Event.Finished -> {
+                check(event.id == id)
+                return text.toString()
+            }
+            else -> error("Unexpected ${event.javaClass.simpleName}")
+        }
+    }
+}
+
 fun main(args: Array<String>) {
     val prompt = "Café repairs start on 4 June."
     val sample = "Hello 🌿 中文 café".encodeToByteArray()
@@ -20,6 +35,7 @@ fun main(args: Array<String>) {
     check(Utf8Stream().push(byteArrayOf(0xf0.toByte()), 1, true) == "�")
     check(runCatching { ModelSettings(outputLimit = 0) }.isFailure)
     check(runCatching { ModelSettings(batch = -1) }.isFailure)
+    check(runCatching { DeviceCondition(thermalStatus = 7) }.isFailure)
     val fields = intArrayOf(5, 0, 3, 0, 0, 1, 0x81000001u.toInt(), 3, 14, 3, 1)
     val label = "GPU".encodeToByteArray()
     check(decodeProbe(fields, label) == AdrenoProbe(AdrenoAccess.UNVERIFIED, null, "GPU",
@@ -89,4 +105,28 @@ fun main(args: Array<String>) {
     }
     model.close()
     check(runCatching { model.submit(prompt) }.isFailure)
+    check(runCatching { model.setPrefixReuse(true) }.isFailure)
+    Ml2Model.open(path, settings).use {
+        check(it.next() is Event.Ready)
+        // Longer than one batch, so the second request has a prefix to skip.
+        val long = "$prompt ".repeat(8)
+        val cold = it.complete(long)
+        it.setPrefixReuse(true)
+        check(it.complete(long) == cold)
+        check(it.complete(long) == cold)
+        it.setPrefixReuse(false)
+        check(it.complete(long) == cold)
+    }
+    Ml2Model.open(path, settings, DeviceCondition(thermalStatus = 3)).use {
+        check(it.next() is Event.Failed)
+    }
+    Ml2Model.open(path, settings, DeviceCondition(thermalStatus = 0)).use {
+        check(it.next() is Event.Ready)
+        val id = it.calibrate(prompt, limit = 4)
+        val report = it.next() as Event.Calibrated
+        check(report.id == id && report.compared > 0 && report.promptTokens > 0)
+        it.setCondition(DeviceCondition(thermalStatus = 4))
+        it.submit(prompt)
+        check(it.next() is Event.Failed)
+    }
 }

@@ -13,7 +13,9 @@ use std::{
 /// Hard bound for the dynamic request API. Normal app opens still cap at 32.
 pub const MAX_BATCH: usize = 128;
 mod prefix;
+mod resume;
 pub use prefix::{ExactPrefix, PrefixIdentity, StateMemory};
+pub use resume::SavedPrefix;
 
 /// The shared runtime can keep reading this vocabulary while a request runs.
 pub struct RequestVocabulary {
@@ -96,6 +98,8 @@ pub struct RequestContext<'a> {
     hidden: Option<Vec<f32>>,
     scores: Vec<f32>,
     failed: bool,
+    record: Option<resume::Record>,
+    recording: bool,
 }
 
 impl Model {
@@ -320,6 +324,8 @@ impl Model {
             hidden: None,
             scores: Vec::new(),
             failed: false,
+            record: None,
+            recording: false,
         };
         request.set_threads(threads);
         Ok(request)
@@ -407,6 +413,7 @@ impl RequestContext<'_> {
                     self.workspace.recycle(hidden);
                 }
                 self.position += ids.len();
+                self.record_batch(predict);
                 Ok(())
             }
             Err(error) => {

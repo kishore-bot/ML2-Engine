@@ -1,4 +1,11 @@
-use super::{AGAIN, BUSY, BYTES, CANCELLED, CLOSED, ERROR, Event, FINISHED, INVALID, PIECE, READY};
+use super::{
+    AGAIN, BUSY, BYTES, CALIBRATED, CANCELLED, CLOSED, ERROR, Event, FINISHED, INVALID, PIECE,
+    READY,
+};
+use ml2_hardware::{
+    condition::{Conditions, decide},
+    thermal::Monitor,
+};
 use ml2_runtime::{Config, Error, Input, Kernels, Session};
 use std::{
     collections::VecDeque,
@@ -66,6 +73,58 @@ pub(super) struct Job {
     pub mode: u32,
     pub limit: usize,
     pub text: String,
+    pub calibrate: bool,
+}
+
+/// What the host reports. Memory is always sampled by the library.
+#[derive(Clone, Copy)]
+pub(super) struct HostCondition {
+    /// None reads AThermal.
+    pub thermal_status: Option<i32>,
+    pub power_saver: bool,
+}
+
+// The last successful calibration. The timings stay in the session's cache.
+struct Calibrated {
+    mode: u32,
+    limit: usize,
+    text: String,
+    settings: [u8; 2],
+    trials: u32,
+    prompt_tokens: u32,
+}
+
+fn input(mode: u32, text: &str) -> Result<Input<'_>, Error> {
+    match mode {
+        0 => Ok(Input::Completion(text)),
+        1 => Ok(Input::Chat(text)),
+        _ => Err(Error::Invalid("invalid request mode")),
+    }
+}
+
+impl Calibrated {
+    fn event(&self, id: u64) -> Event {
+        let mut event = Event::new(id, CALIBRATED, &self.settings);
+        event.generated = self.trials;
+        event.prompt_tokens = self.prompt_tokens;
+        event
+    }
+}
+
+/// Thread ceiling for the next load or request.
+fn ceiling(
+    host: HostCondition,
+    cfg: &Config,
+    monitor: &mut Option<Monitor>,
+) -> Result<usize, Error> {
+    let conditions = Conditions {
+        thermal_status: host
+            .thermal_status
+            .or_else(|| monitor.get_or_insert_with(Monitor::default).status()),
+        available_bytes: ml2_policy::available_memory(),
+        power_saver: host.power_saver,
+    };
+    decide(cfg.threads, cfg.reserve_bytes, conditions).map_err(Error::Stopped)
 }
 
 // Hold at most one pending/active input. Reserve a separate terminal slot so
@@ -78,6 +137,8 @@ struct State {
     pieces: VecDeque<Event>,
     terminal: Option<Event>,
     trim: bool,
+    condition: Option<HostCondition>,
+    prefix_reuse: bool,
     failed: bool,
     closed: bool,
 }
@@ -169,6 +230,24 @@ impl Shared {
         Ok(())
     }
 
+    pub fn set_condition(&self, condition: HostCondition) -> Result<(), i32> {
+        let mut s = self.lock();
+        if s.closed || s.failed {
+            return Err(CLOSED);
+        }
+        s.condition = Some(condition);
+        Ok(())
+    }
+
+    pub fn set_prefix_reuse(&self, enabled: bool) -> Result<(), i32> {
+        let mut s = self.lock();
+        if s.closed || s.failed {
+            return Err(CLOSED);
+        }
+        s.prefix_reuse = enabled;
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let mut s = self.lock();
         s.closed = true;
@@ -213,7 +292,7 @@ impl Shared {
                     }
                 }
             };
-        if event.kind != FINISHED {
+        if event.kind != FINISHED && event.kind != CALIBRATED {
             event.elapsed_us = started.elapsed().as_micros() as u64;
         }
         s.failed |= fatal || (s.id == 0 && event.kind != READY);
@@ -228,6 +307,15 @@ impl Shared {
     }
 
     fn serve(&self, path: String, cfg: Config, start: Instant) {
+        // Acquired only if a condition leaves the thermal reading to us.
+        let mut monitor = None;
+        let condition = self.lock().condition;
+        if let Some(host) = condition
+            && let Err(e) = ceiling(host, &cfg, &mut monitor)
+        {
+            return self.finish(Err(e), start, true);
+        }
+        let mut calibrated = None;
         let mut session = match Session::open_cancellable(
             path,
             cfg,
@@ -255,22 +343,69 @@ impl Shared {
             if std::mem::take(&mut s.trim) {
                 drop(s);
                 session.trim();
+                calibrated = None;
                 continue;
             }
             let job = s.job.take().expect("ready job");
+            let condition = s.condition;
+            let prefix_reuse = s.prefix_reuse;
             drop(s);
+            session.set_prefix_reuse(prefix_reuse);
             let begin = Instant::now();
-            let result = self.generate(&mut session, job);
+            // Without a host condition the session keeps its own limits.
+            let threads = condition.map_or(Ok(cfg.threads), |host| {
+                let n = ceiling(host, &cfg, &mut monitor)?;
+                session.set_phase_threads(n, n)?;
+                Ok(n)
+            });
+            let result = threads.and_then(|threads| {
+                if !job.calibrate {
+                    self.generate(&mut session, job)
+                } else if threads < cfg.threads {
+                    Err(Error::Stopped("device condition prevents calibration"))
+                } else {
+                    self.calibrate(&mut session, job, &mut calibrated)
+                }
+            });
             self.finish(result, begin, false);
         }
     }
 
-    fn generate(&self, session: &mut Session, job: Job) -> Result<Event, Error> {
-        let input = match job.mode {
-            0 => Input::Completion(&job.text),
-            1 => Input::Chat(&job.text),
-            _ => return Err(Error::Invalid("invalid request mode")),
+    fn calibrate(
+        &self,
+        session: &mut Session,
+        job: Job,
+        cache: &mut Option<Calibrated>,
+    ) -> Result<Event, Error> {
+        if let Some(c) = cache
+            && (c.mode, c.limit) == (job.mode, job.limit)
+            && c.text == job.text
+        {
+            return Ok(c.event(job.id));
+        }
+        let start = Instant::now();
+        let input = input(job.mode, &job.text)?;
+        let prompt_tokens = session.prompt_ids(input, job.limit)?.len() as u32;
+        let report = session.calibrate(input, job.limit, &self.cancel)?;
+        let done = Calibrated {
+            mode: job.mode,
+            limit: job.limit,
+            text: job.text,
+            settings: [
+                u8::from(report.selected.decode_split),
+                u8::from(report.selected.multi_token_kernel),
+            ],
+            trials: report.trials.len() as u32,
+            prompt_tokens,
         };
+        let mut event = done.event(job.id);
+        event.elapsed_us = start.elapsed().as_micros() as u64;
+        *cache = Some(done);
+        Ok(event)
+    }
+
+    fn generate(&self, session: &mut Session, job: Job) -> Result<Event, Error> {
+        let input = input(job.mode, &job.text)?;
         let metrics = session.generate(input, job.limit, &self.cancel, |bytes| {
             self.emit(job.id, bytes)
         })?;

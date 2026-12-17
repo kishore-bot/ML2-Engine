@@ -48,7 +48,8 @@ enum {
 enum { ML2_COMPLETE = 0, ML2_CHAT = 1 };
 enum {
     ML2_READY = 1, ML2_PIECE = 2, ML2_FINISHED = 3,
-    ML2_CANCELLED = 4, ML2_ERROR = 5
+    ML2_CANCELLED = 4, ML2_ERROR = 5,
+    ML2_CALIBRATED = 6 /* only after ml2_calibrate_v1 */
 };
 
 typedef struct {
@@ -61,6 +62,13 @@ typedef struct {
     uint32_t mode, limit;
     uint64_t request_id; /* strictly increasing, nonzero */
 } ml2_request;
+
+/* Host view of the device, used only by ml2_open_v2 and ml2_set_condition_v1. */
+typedef struct {
+    uint32_t size, version;
+    int32_t thermal_status; /* Android 0..6, or -1 to read AThermal */
+    uint32_t power_saver;   /* 0 or 1 */
+} ml2_condition;
 
 typedef struct {
     uint32_t size, version; /* initialize both before poll */
@@ -91,6 +99,32 @@ int32_t ml2_open_v1(const ml2_options *options, const uint8_t *path,
                     uint32_t length, ml2_handle *out);
 int32_t ml2_submit_v1(ml2_handle handle, const ml2_request *request,
                       const uint8_t *text, uint32_t length);
+/* Device conditions are opt-in. They can only lower the thread count below
+ * the value chosen at open, or refuse work: thermal status 3 or higher, or
+ * MemAvailable below the memory reserve. Moderate heat removes a quarter of
+ * the threads. Power saver or under 128 MiB of slack halves them. The values
+ * apply when a load or request starts, not during one. A refused load or
+ * request reports ERROR. Set a new condition as the device changes. The
+ * runtime governor stays active either way. */
+int32_t ml2_open_v2(const ml2_options *options, const ml2_condition *condition,
+                    const uint8_t *path, uint32_t length, ml2_handle *out);
+int32_t ml2_set_condition_v1(ml2_handle handle, const ml2_condition *condition);
+/* Prompt-prefix reuse, off by default. enabled is 0 or 1, else ML2_INVALID.
+ * It takes effect from the next request. While on, a request may skip the
+ * leading whole prompt batches it shares with the last successful one. This
+ * holds memory between requests, admitted for the full context when possible.
+ * ml2_trim_v1 releases it and leaves the setting on. Turning it off releases
+ * it when the next request starts. */
+int32_t ml2_set_prefix_reuse_v1(ml2_handle handle, uint32_t enabled);
+/* Opt-in, asynchronous kernel calibration on a representative prompt. The
+ * arguments match ml2_submit_v1 with limit in 2..32 and share its request ids.
+ * It reruns the prompt many times, so avoid the request hot path. Terminal
+ * event: CALIBRATED (bytes[0] split decode, bytes[1] multi-token kernel,
+ * generated = settings compared, prompt_tokens), CANCELLED or ERROR. The
+ * session keeps the result for prompts of similar length until trim. Repeating
+ * the last calibration returns at once. It is not persisted across sessions. */
+int32_t ml2_calibrate_v1(ml2_handle handle, const ml2_request *request,
+                         const uint8_t *text, uint32_t length);
 int32_t ml2_poll_v1(ml2_handle handle, ml2_event *event);
 int32_t ml2_cancel_v1(ml2_handle handle, uint64_t request_id);
 int32_t ml2_trim_v1(ml2_handle handle);

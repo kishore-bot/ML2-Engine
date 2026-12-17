@@ -8,7 +8,7 @@ use std::{
     thread::JoinHandle,
 };
 mod worker;
-use worker::{Job, Shared};
+use worker::{HostCondition, Job, Shared};
 
 const OK: i32 = 0;
 const AGAIN: i32 = 1;
@@ -23,6 +23,7 @@ const PIECE: u32 = 2;
 const FINISHED: u32 = 3;
 const CANCELLED: u32 = 4;
 const ERROR: u32 = 5;
+const CALIBRATED: u32 = 6;
 
 #[repr(C)]
 pub struct Options {
@@ -39,6 +40,15 @@ pub struct Request {
     pub mode: u32,
     pub limit: u32,
     pub request_id: u64,
+}
+#[repr(C)]
+pub struct Condition {
+    pub size: u32,
+    pub version: u32,
+    /// Android levels 0..=6, or -1 to let the library read AThermal.
+    pub thermal_status: i32,
+    /// 0 or 1, from the host's power manager.
+    pub power_saver: u32,
 }
 #[repr(C)]
 pub struct Event {
@@ -227,6 +237,21 @@ pub unsafe extern "C" fn ml2_gpu_check_submission_v1(out: *mut GpuSubmission) ->
     })
 }
 
+// Copy a host condition after validating its header and ranges.
+unsafe fn read_condition(p: *const Condition) -> Result<HostCondition, i32> {
+    unsafe {
+        check(p)?;
+    }
+    let c = unsafe { &*p };
+    if !(-1..=6).contains(&c.thermal_status) || c.power_saver > 1 {
+        return Err(INVALID);
+    }
+    Ok(HostCondition {
+        thermal_status: (c.thermal_status >= 0).then_some(c.thermal_status),
+        power_saver: c.power_saver == 1,
+    })
+}
+
 /// Start verification on a dedicated session owner.
 /// # Safety
 /// Supply valid non-overlapping typed objects and length readable path bytes.
@@ -237,48 +262,104 @@ pub unsafe extern "C" fn ml2_open_v1(
     length: u32,
     out: *mut u64,
 ) -> i32 {
-    boundary(|| {
-        if out.is_null() || !out.is_aligned() {
-            return Err(INVALID);
-        }
-        unsafe {
+    boundary(|| unsafe { open(options, None, path, length, out) })
+}
+
+/// Open under a device condition. The load fails with an ERROR event if the
+/// condition refuses the model. The condition also applies to later requests.
+/// # Safety
+/// As ml2_open_v1, with an initialized condition.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_open_v2(
+    options: *const Options,
+    condition: *const Condition,
+    path: *const u8,
+    length: u32,
+    out: *mut u64,
+) -> i32 {
+    boundary(|| unsafe {
+        if !out.is_null() && out.is_aligned() {
             out.write(0);
-            check(options)?;
         }
-        let opt = unsafe { &*options };
-        let path = unsafe { copy_text(path, length, 4096)? };
-        if path.contains('\0') || opt.context == 1 || opt.context > 8192 || opt.threads > 64 {
+        let condition = read_condition(condition)?;
+        open(options, Some(condition), path, length, out)
+    })
+}
+
+/// Replace the device condition. It takes effect when the next queued request
+/// starts and never raises the width above the value given at open.
+/// # Safety
+/// Provide an initialized condition.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_set_condition_v1(handle: u64, condition: *const Condition) -> i32 {
+    boundary(|| {
+        let condition = unsafe { read_condition(condition)? };
+        find(handle)?.set_condition(condition)
+    })
+}
+
+/// Turn prompt-prefix reuse on (1) or off (0, the default). It takes effect
+/// when the next queued request starts.
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2_set_prefix_reuse_v1(handle: u64, enabled: u32) -> i32 {
+    boundary(|| {
+        if enabled > 1 {
             return Err(INVALID);
         }
-        let mut config = ml2_runtime::Config::default();
-        if opt.context != 0 {
-            config.context = opt.context as usize;
-            config.batch = config.batch.min(config.context);
-        }
-        if opt.threads != 0 {
-            config.threads = opt.threads as usize;
-        }
-        if opt.batch != 0 {
-            config.batch = opt.batch as usize;
-            if config.batch > config.context.min(128) {
-                return Err(INVALID);
-            }
-        }
-        let shared = Arc::new(Shared::new(config.context));
-        let worker = shared.clone();
-        let mut registry = REGISTRY.lock().map_err(|_| INTERNAL)?;
-        let id = registry.last.checked_add(1).ok_or(INTERNAL)?;
-        let join = std::thread::Builder::new()
-            .name("ml2-session".into())
-            .spawn(move || worker.run(path, config))
-            .map_err(|_| INTERNAL)?;
-        registry.last = id;
-        registry.owners.insert(id, Owner { shared, join });
-        unsafe {
-            out.write(id);
-        }
-        Ok(())
+        find(handle)?.set_prefix_reuse(enabled == 1)
     })
+}
+
+unsafe fn open(
+    options: *const Options,
+    condition: Option<HostCondition>,
+    path: *const u8,
+    length: u32,
+    out: *mut u64,
+) -> Result<(), i32> {
+    if out.is_null() || !out.is_aligned() {
+        return Err(INVALID);
+    }
+    unsafe {
+        out.write(0);
+        check(options)?;
+    }
+    let opt = unsafe { &*options };
+    let path = unsafe { copy_text(path, length, 4096)? };
+    if path.contains('\0') || opt.context == 1 || opt.context > 8192 || opt.threads > 64 {
+        return Err(INVALID);
+    }
+    let mut config = ml2_runtime::Config::default();
+    if opt.context != 0 {
+        config.context = opt.context as usize;
+        config.batch = config.batch.min(config.context);
+    }
+    if opt.threads != 0 {
+        config.threads = opt.threads as usize;
+    }
+    if opt.batch != 0 {
+        config.batch = opt.batch as usize;
+        if config.batch > config.context.min(128) {
+            return Err(INVALID);
+        }
+    }
+    let shared = Arc::new(Shared::new(config.context));
+    if let Some(condition) = condition {
+        shared.set_condition(condition)?;
+    }
+    let worker = shared.clone();
+    let mut registry = REGISTRY.lock().map_err(|_| INTERNAL)?;
+    let id = registry.last.checked_add(1).ok_or(INTERNAL)?;
+    let join = std::thread::Builder::new()
+        .name("ml2-session".into())
+        .spawn(move || worker.run(path, config))
+        .map_err(|_| INTERNAL)?;
+    registry.last = id;
+    registry.owners.insert(id, Owner { shared, join });
+    unsafe {
+        out.write(id);
+    }
+    Ok(())
 }
 
 /// Submit a completion or chat turn.
@@ -291,25 +372,52 @@ pub unsafe extern "C" fn ml2_submit_v1(
     text: *const u8,
     length: u32,
 ) -> i32 {
-    boundary(|| {
-        let shared = find(handle)?;
-        unsafe {
-            check(request)?;
-        }
-        let r = unsafe { &*request };
-        if r.mode > 1 || r.limit == 0 || r.limit as usize >= shared.context || r.request_id == 0 {
-            return Err(INVALID);
-        }
-        let text = unsafe { copy_text(text, length, 1 << 20)? };
-        if r.mode != 0 && text.trim().is_empty() {
-            return Err(INVALID);
-        }
-        shared.submit(Job {
-            id: r.request_id,
-            mode: r.mode,
-            limit: r.limit as usize,
-            text,
-        })
+    boundary(|| unsafe { submit(handle, request, text, length, false) })
+}
+
+/// Opt in to kernel calibration on a representative prompt. It runs on the
+/// session worker, occupies the session like a request and ends with one
+/// CALIBRATED, CANCELLED or ERROR event. request.limit must be in 2..=32.
+/// # Safety
+/// As ml2_submit_v1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_calibrate_v1(
+    handle: u64,
+    request: *const Request,
+    text: *const u8,
+    length: u32,
+) -> i32 {
+    boundary(|| unsafe { submit(handle, request, text, length, true) })
+}
+
+unsafe fn submit(
+    handle: u64,
+    request: *const Request,
+    text: *const u8,
+    length: u32,
+    calibrate: bool,
+) -> Result<(), i32> {
+    let shared = find(handle)?;
+    unsafe {
+        check(request)?;
+    }
+    let r = unsafe { &*request };
+    if r.mode > 1 || r.limit == 0 || r.limit as usize >= shared.context || r.request_id == 0 {
+        return Err(INVALID);
+    }
+    if calibrate && !(2..=32).contains(&r.limit) {
+        return Err(INVALID);
+    }
+    let text = unsafe { copy_text(text, length, 1 << 20)? };
+    if r.mode != 0 && text.trim().is_empty() {
+        return Err(INVALID);
+    }
+    shared.submit(Job {
+        id: r.request_id,
+        mode: r.mode,
+        limit: r.limit as usize,
+        text,
+        calibrate,
     })
 }
 
