@@ -1,6 +1,7 @@
 //! ARM NEON, DOTPROD and I8MM for GGUF projections, keeping the reference's
 //! float operations and their order.
 pub(super) mod q5;
+pub(super) mod repack;
 use super::packed::{Block, arm_reference, reference_affine};
 use crate::cpu::decode_half;
 use std::arch::{aarch64::*, asm};

@@ -16,7 +16,7 @@ unsafe fn pair(a: int8x16_t, b: int8x16_t) -> [int8x16_t; 2] {
 }
 
 #[inline(always)]
-unsafe fn mmla(mut z: int32x4_t, w: int8x16_t, a: int8x16_t) -> int32x4_t {
+pub(super) unsafe fn mmla(mut z: int32x4_t, w: int8x16_t, a: int8x16_t) -> int32x4_t {
     // SAFETY: caller checks I8MM. Both nibbles and signed Q8 values fit i8.
     unsafe {
         asm!("smmla {z:v}.4s, {w:v}.16b, {a:v}.16b",

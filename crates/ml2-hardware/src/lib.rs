@@ -1,5 +1,6 @@
 //! Process-visible CPU topology, execution settings and thermal status.
 pub mod affinity;
+pub mod condition;
 pub mod cpu_settings;
 pub mod hints;
 pub mod thermal;

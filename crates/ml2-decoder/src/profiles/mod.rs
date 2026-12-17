@@ -21,12 +21,13 @@ pub use phases::Phases;
 pub use pool::Parallelism;
 mod repack;
 mod request;
-pub use request::{ExactPrefix, PrefixIdentity, StateMemory};
+pub use request::{ExactPrefix, PrefixIdentity, SavedPrefix, StateMemory};
 mod residency;
 use pool::Pool;
 pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
 mod smollm2;
 mod stream;
+mod unlisted;
 mod verify;
 use crate::Tokenizer;
 pub use ml_tensor::cpu_settings::{CoreSet, CpuSelection, CpuSettings};
@@ -254,11 +255,16 @@ impl Model {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         profile.file_hash += finalize.elapsed();
-        let Some(arch) = loading::identify(&digest, size as u64)? else {
+        let listed = loading::identify(&digest, size as u64)?;
+        let parse = Instant::now();
+        let header = match Header::parse(&prefix) {
+            Ok(header) => header,
+            Err(_) if listed.is_none() => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(arch) = listed.or_else(|| unlisted::arch(header.metadata())) else {
             return Ok(None);
         };
-        let parse = Instant::now();
-        let header = Header::parse(&prefix)?;
         let spans = header.index(size)?;
         let m = header.metadata();
         let uint = |key: &str| match m.get(key) {
@@ -276,11 +282,28 @@ impl Model {
         let head = if arch == "qwen3" {
             uint("qwen3.attention.key_length")?
         } else {
-            width / uint(&format!("{arch}.attention.head_count"))?
+            width
+                .checked_div(uint(&format!("{arch}.attention.head_count"))?)
+                .ok_or("zero attention head count")?
         };
         check_cancel(cancel)?;
         let tokenizer = Tokenizer::load(&header)?;
-        let plan = Plan::compile(spans, arch, uint(&format!("{arch}.block_count"))?, head)?;
+        let blocks = uint(&format!("{arch}.block_count"))?;
+        let tensors = spans.len();
+        if listed.is_none() {
+            unlisted::metadata(m, arch, head, blocks, tensors)?;
+        }
+        let plan = Plan::compile(spans, arch, blocks, head)?;
+        let instruct = if listed.is_none() {
+            unlisted::shapes(&plan, tensors, width, head, tokenizer.size())?;
+            // The request template is ChatML. Require the file to say so.
+            matches!(m.get("tokenizer.chat_template"),
+                Some(Value::Text(template)) if template.contains("<|im_start|>"))
+                && tokenizer.control_id("<|im_end|>").ok()
+                    == Some(uint("tokenizer.ggml.eos_token_id")?)
+        } else {
+            digest != "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff"
+        };
         profile.parse = parse.elapsed();
         check_cancel(cancel)?;
         let setup = Instant::now();
@@ -302,7 +325,7 @@ impl Model {
             plan,
             tokenizer: Arc::new(tokenizer),
             arch: arch.into(),
-            instruct: digest != "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff",
+            instruct,
             digest,
             context: uint(&format!("{arch}.context_length"))?.min(8192),
             width,
@@ -328,7 +351,7 @@ impl Model {
     pub fn load_profile(&self) -> LoadProfile {
         self.load_profile
     }
-    /// SHA-256 of the digest-verified checkpoint.
+    /// SHA-256 of the loaded file. Only listed digests are pinned in advance.
     pub fn model_sha256(&self) -> &str {
         &self.digest
     }

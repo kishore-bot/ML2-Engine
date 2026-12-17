@@ -77,6 +77,8 @@ pub(super) struct Reader {
     pub(super) resident: Vec<u8>,
     pub(super) partial: super::residency::Residency,
     pub(super) panels: super::repack::Panels,
+    /// `ML2_ARM_REPACK=1` with a kernel that can run it.
+    q4_repack: bool,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
@@ -152,6 +154,7 @@ impl Reader {
             resident: Vec::new(),
             partial: Default::default(),
             panels: Default::default(),
+            q4_repack: quant::q4_repack_enabled(),
             jobs,
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
@@ -588,8 +591,63 @@ impl Reader {
                     0
                 };
                 let mut pack = since(started);
+                // Built on first use and shared by every repacked span.
+                let mut interleaved = None;
                 for (s, out) in spans.into_iter().zip(outputs) {
                     let started = self.timer.start();
+                    let q4 =
+                        self.q4_repack && batched && s.kind == Kind::Q4K && packed.len() >= TOKENS;
+                    if q4
+                        && !self.ggml_repack
+                        && let Some(tokens) = KTokens::k_tokens(packed)
+                        && let Some(matrix) = self.panels.get_q4k(s, &self.resident)
+                    {
+                        let repack = since(started);
+                        let mut interleave = std::time::Duration::ZERO;
+                        if interleaved.is_none() {
+                            let start = self.timer.start();
+                            interleaved = Some(
+                                tokens
+                                    .chunks(TOKENS)
+                                    .map(quant::Q4kTokens::new)
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            );
+                            interleave = since(start);
+                        }
+                        let groups = interleaved.as_deref().unwrap_or_default();
+                        let parallel = allow_split
+                            && pool.threads() > 1
+                            && (s.rows * s.stride).saturating_mul(packed.len()) >= PARALLEL_BYTES;
+                        let threads = if parallel { pool.threads() } else { 1 };
+                        let chunk = if parallel {
+                            projection_chunk(s.rows, threads, false, layout)
+                                .next_multiple_of(quant::Q4kMatrix::ROWS)
+                                .min(s.rows)
+                        } else {
+                            s.rows
+                        };
+                        projection_views(pool, parallel, out, 0..s.rows, chunk, |i, ys| {
+                            let rows = ys[0].len();
+                            matrix.dot_rows(groups, i * chunk, rows, |r, group, scores| {
+                                let dest = ys[group * TOKENS..].iter_mut();
+                                for (&value, y) in scores.iter().zip(dest) {
+                                    y[r] = update(y[r], value);
+                                }
+                            })?;
+                            Ok(())
+                        })?;
+                        if started.is_some() {
+                            self.timer.phases.repack += repack;
+                            self.timer.phases.panel_calls += 1;
+                            let total = since(started) + pack;
+                            let waited = self.timer.phases.read_wait;
+                            let packing = pack + interleave + repack;
+                            self.record(s, total, packing, waited, threads);
+                            self.timer.phases.pack -= repack;
+                            pack = std::time::Duration::ZERO;
+                        }
+                        continue;
+                    }
                     // Choose once per matrix, outside the per-worker hot loop.
                     let q5_pair = batched
                         && packed.len() >= TOKENS
@@ -602,7 +660,14 @@ impl Reader {
                             && quant::ArmTiles::current().gemm);
                     let panel_rows = if batched {
                         let rows = weight_panel_rows(panel_budget, s.stride, activations);
-                        if q5_pair { rows.max(2) & !1 } else { rows }
+                        if q4 {
+                            // The stack repack takes whole groups of four rows.
+                            rows.next_multiple_of(4)
+                        } else if q5_pair {
+                            rows.max(2) & !1
+                        } else {
+                            rows
+                        }
                     } else {
                         1
                     };
@@ -616,7 +681,12 @@ impl Reader {
                         let chunk = if parallel {
                             threads = threads.max(pool.threads());
                             // Several chunks per thread let fast cores take more.
-                            projection_chunk(count, pool.threads(), pair_rows, layout)
+                            let rows = projection_chunk(count, pool.threads(), pair_rows, layout);
+                            if q4 {
+                                rows.next_multiple_of(4).min(count)
+                            } else {
+                                rows
+                            }
                         } else {
                             count
                         };
@@ -800,6 +870,21 @@ impl Reader {
     }
 }
 
+// Only K activations have a repacked Q4_K kernel.
+trait KTokens: Sized {
+    fn k_tokens(packed: &[Self]) -> Option<&[quant::PackedK]>;
+}
+impl KTokens for quant::PackedK {
+    fn k_tokens(packed: &[Self]) -> Option<&[Self]> {
+        Some(packed)
+    }
+}
+impl KTokens for quant::Packed32 {
+    fn k_tokens(_: &[Self]) -> Option<&[quant::PackedK]> {
+        None
+    }
+}
+
 // Opt in separately from the CPU kernel selection for A/B runs.
 fn arm_layout() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -927,6 +1012,87 @@ mod tests {
                     for (i, v) in y[3..42].iter().enumerate() {
                         assert_eq!(*v, (100 * token + i + 1) as f32);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resident_q4_repack_matches_the_current_path_and_respects_the_budget() {
+        // Odd row counts past PARALLEL_BYTES and below it, then a Q6_K span.
+        for (rows, blocks) in [(13, 1), (21, 3), (521, 7)] {
+            let cols = 256 * blocks;
+            let mut spans = [Kind::Q4K, Kind::Q4K, Kind::Q6K].map(|kind| Span {
+                start: 0,
+                rows,
+                cols,
+                stride: blocks * if kind == Kind::Q4K { 144 } else { 210 },
+                kind,
+            });
+            let mut data = Vec::new();
+            for span in &mut spans {
+                span.start = data.len();
+                let width = span.stride / blocks;
+                for i in 0..rows * blocks {
+                    let mut block: Vec<u8> = (0..width)
+                        .map(|j| (((i * width + j) as u32).wrapping_mul(2654435761) >> 24) as u8)
+                        .collect();
+                    if span.kind == Kind::Q4K {
+                        block[..4].copy_from_slice(&[(i % 251) as u8, 0x2c, i as u8, 0x21]);
+                    } else {
+                        block[208..].copy_from_slice(&[0, 0x21]);
+                    }
+                    data.extend(block);
+                }
+            }
+            let q4 = quant::Q4kMatrix::required(rows, spans[0].stride).unwrap();
+            for tokens in [3, 4, 5, 9, 33] {
+                let inputs: Vec<Vec<f32>> = (0..tokens)
+                    .map(|t| {
+                        (0..cols)
+                            .map(|i| ((i * 31 + t * 17) % 97) as f32 / 13. - 3.)
+                            .collect()
+                    })
+                    .collect();
+                let mut want = None;
+                // Off, both Q4_K matrices cached, room for one, room for none.
+                for (repack, budget, cached) in [
+                    (false, 0, 0),
+                    (true, 2 * q4, 2 * q4),
+                    (true, 2 * q4 - 1, q4),
+                    (true, 1, 0),
+                ] {
+                    let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+                    assert!(
+                        r.retain_cancellable(data.len(), &AtomicBool::new(false))
+                            .unwrap()
+                    );
+                    r.panels.configure(budget);
+                    r.panels.begin(Some(u64::MAX), 0);
+                    r.q4_repack = repack;
+                    let mut pool = Pool::new(Parallelism {
+                        threads: 3,
+                        multi_token_kernel: true,
+                        split_decode: true,
+                        ..Parallelism::from(CpuSettings::default())
+                    });
+                    let mut out: [Vec<Vec<f32>>; 3] =
+                        std::array::from_fn(|_| vec![Vec::new(); tokens]);
+                    let [a, b, c] = &mut out;
+                    r.project_qkv(&mut pool, spans, &inputs, [a, b, c]).unwrap();
+                    let mut up = vec![vec![0.5; rows]; tokens];
+                    r.project_batch(&mut pool, spans[1], &inputs, &mut up, |x, y| x * 3. + y)
+                        .unwrap();
+                    let bits: Vec<u32> = out
+                        .iter()
+                        .flatten()
+                        .chain(&up)
+                        .flatten()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(*want.get_or_insert_with(|| bits.clone()), bits);
+                    let cached = if tokens >= 4 { cached } else { 0 };
+                    assert_eq!(r.panels.bytes(), cached);
                 }
             }
         }

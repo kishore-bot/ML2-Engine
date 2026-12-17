@@ -17,6 +17,13 @@ data class ModelSettings(
     }
 }
 
+/** Host view of the device. A null thermal status lets the library read AThermal. */
+data class DeviceCondition(val thermalStatus: Int? = null, val powerSaver: Boolean = false) {
+    init { require(thermalStatus == null || thermalStatus in 0..6) }
+    internal val thermal get() = thermalStatus ?: -1
+    internal val saver get() = if (powerSaver) 1 else 0
+}
+
 enum class Mode(internal val code: Int) { COMPLETE(0), CHAT(1) }
 
 enum class AdrenoAccess { UNSUPPORTED_PLATFORM, MISSING, DENIED, OPEN_FAILED, UNVERIFIED }
@@ -78,6 +85,8 @@ sealed class Event(val id: Long) {
     class Finished(id: Long, val generated: Int, val promptTokens: Int, val ended: Boolean,
                    val elapsedUs: Long, val firstTokenUs: Long?) : Event(id)
     class Cancelled(id: Long, val elapsedUs: Long) : Event(id)
+    class Calibrated(id: Long, val splitDecode: Boolean, val multiToken: Boolean,
+                     val compared: Int, val promptTokens: Int, val elapsedUs: Long) : Event(id)
     class Failed(id: Long, val message: String, val elapsedUs: Long) : Event(id)
 }
 
@@ -85,7 +94,11 @@ private object Native {
     init { System.loadLibrary("ml2_jni") }
     external fun probeAdreno(info: IntArray, label: ByteArray): Int
     external fun checkAdrenoSubmission(info: IntArray): Int
-    external fun open(path: ByteArray, context: Int, threads: Int, batch: Int): Long
+    external fun open(path: ByteArray, context: Int, threads: Int, batch: Int,
+                      thermal: Int, saver: Int): Long
+    external fun calibrate(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
+    external fun setCondition(handle: Long, thermal: Int, saver: Int): Int
+    external fun setPrefixReuse(handle: Long, enabled: Boolean): Int
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
     external fun cancel(handle: Long, id: Long): Int
@@ -145,8 +158,10 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         }
 
         /** Start a load. Poll for Ready, Failed or Cancelled with ID 0. */
-        @JvmStatic fun open(path: String, settings: ModelSettings = ModelSettings()): Ml2Model {
-            val h = Native.open(path.encodeToByteArray(), settings.context, settings.threads, settings.batch)
+        @JvmStatic @JvmOverloads fun open(path: String, settings: ModelSettings = ModelSettings(),
+                                          condition: DeviceCondition? = null): Ml2Model {
+            val h = Native.open(path.encodeToByteArray(), settings.context, settings.threads,
+                                settings.batch, condition?.thermal ?: -1, condition?.saver ?: -1)
             if (h < 0) checkStatus((-h).toInt())
             check(h > 0)
             try {
@@ -169,6 +184,24 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         ready = false
         return id
     }
+
+    /** Opt-in and slow: reruns the prompt many times. Ends with Event.Calibrated. */
+    @Synchronized fun calibrate(prompt: String, mode: Mode = Mode.COMPLETE, limit: Int = 8): Long {
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        checkStatus(Native.calibrate(handle, id, mode.code, limit, prompt.encodeToByteArray()))
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /** Applies from the next request. It can only lower the width chosen at open. */
+    @Synchronized fun setCondition(condition: DeviceCondition) =
+        checkStatus(Native.setCondition(handle, condition.thermal, condition.saver))
+
+    /** Off by default. Applies from the next request. Holds memory until trim or close. */
+    @Synchronized fun setPrefixReuse(enabled: Boolean) =
+        checkStatus(Native.setPrefixReuse(handle, enabled))
 
     /** Nonblocking. Null means no complete text or lifecycle event is available yet. */
     @Synchronized fun poll(): Event? {
@@ -202,6 +235,8 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
             }
             4 -> Event.Cancelled(id, elapsed).also { ready = id != 0L }
             5 -> Event.Failed(id, bytes.decodeToString(0, length), elapsed).also { ready = id != 0L }
+            6 -> Event.Calibrated(id, bytes[0] != 0.toByte(), bytes[1] != 0.toByte(),
+                                  info[3].toInt(), info[4].toInt(), elapsed).also { ready = true }
             else -> error("Unknown ML2 event")
         }
     }

@@ -62,14 +62,20 @@ JNI_METHOD(jint, checkAdrenoSubmission)(JNIEnv* env, jobject, jintArray info) no
 
 // Positive values are handles. Negative values encode synchronous ABI errors.
 JNI_METHOD(jlong, open)(JNIEnv* env, jobject, jbyteArray path,
-                        jint context, jint threads, jint batch) noexcept {
+                        jint context, jint threads, jint batch,
+                        jint thermal, jint saver) noexcept {
     Bytes file(env, path);
     if (!file.data() || context < 0 || threads < 0 || batch < 0) return -ML2_INVALID;
     const ml2_options options{sizeof(ml2_options), ML2_ABI_VERSION,
                               static_cast<uint32_t>(context), static_cast<uint32_t>(threads),
                               static_cast<uint32_t>(batch)};
     ml2_handle out = 0;
-    const auto rc = ml2_open_v1(&options, file.data(), file.size(), &out);
+    // A negative saver flag means the host supplied no device condition.
+    const ml2_condition condition{sizeof(ml2_condition), ML2_ABI_VERSION, thermal,
+                                  static_cast<uint32_t>(saver)};
+    const auto rc = saver < 0
+        ? ml2_open_v1(&options, file.data(), file.size(), &out)
+        : ml2_open_v2(&options, &condition, file.data(), file.size(), &out);
     return rc == ML2_OK ? static_cast<jlong>(out) : -rc;
 }
 
@@ -81,6 +87,28 @@ JNI_METHOD(jint, submit)(JNIEnv* env, jobject, jlong handle, jlong id, jint mode
                               static_cast<uint32_t>(mode), static_cast<uint32_t>(limit),
                               static_cast<uint64_t>(id)};
     return ml2_submit_v1(handle, &request, input.data(), input.size());
+}
+
+JNI_METHOD(jint, calibrate)(JNIEnv* env, jobject, jlong handle, jlong id, jint mode,
+                            jint limit, jbyteArray text) noexcept {
+    Bytes input(env, text);
+    if (!input.data() || id <= 0 || limit <= 0) return ML2_INVALID;
+    const ml2_request request{sizeof(ml2_request), ML2_ABI_VERSION,
+                              static_cast<uint32_t>(mode), static_cast<uint32_t>(limit),
+                              static_cast<uint64_t>(id)};
+    return ml2_calibrate_v1(handle, &request, input.data(), input.size());
+}
+
+JNI_METHOD(jint, setCondition)(JNIEnv*, jobject, jlong handle, jint thermal,
+                               jint saver) noexcept {
+    if (saver < 0) return ML2_INVALID;
+    const ml2_condition condition{sizeof(ml2_condition), ML2_ABI_VERSION, thermal,
+                                  static_cast<uint32_t>(saver)};
+    return ml2_set_condition_v1(handle, &condition);
+}
+
+JNI_METHOD(jint, setPrefixReuse)(JNIEnv*, jobject, jlong handle, jboolean enabled) noexcept {
+    return ml2_set_prefix_reuse_v1(handle, enabled ? 1 : 0);
 }
 
 JNI_METHOD(jint, poll)(JNIEnv* env, jobject, jlong handle, jlongArray info,
