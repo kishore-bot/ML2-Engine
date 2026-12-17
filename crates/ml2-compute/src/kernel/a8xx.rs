@@ -2,7 +2,7 @@
 //! Layout sources and assumed dispatch state are recorded in docs/PHASE_66.md.
 use super::{CompileError, Input, Instruction, Kernel};
 use std::ops::Range;
-mod inference;
+pub(crate) mod inference;
 pub use inference::{Inference, RowDispatch};
 
 pub const GROUP_SIZE: u32 = 64;

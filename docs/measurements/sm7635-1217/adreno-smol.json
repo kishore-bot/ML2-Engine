@@ -1,0 +1,166 @@
+{
+  "prompt": "The capital of France is",
+  "hashes": {
+    "adreno_smol": "385976f0b4f1d6799121c461878c3afd64a2c340eabbf9ae1cb66e003506db1b",
+    "rust-arm64": "726cb39e3a16a97880c214a2bc12781993da641271819a3a2ea37cf70b39d2e6",
+    "ref-i8mm": "423c6f57117b5109adddd02c2a94889d1687c335325a45c0e348c9eccf80459a",
+    "smol.gguf": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d"
+  },
+  "checked": {
+    "engine": "adreno_smol",
+    "output": " Paris. Paris is a city known for its historical landmarks,",
+    "peak_status": 0,
+    "max_deci_c": 320,
+    "load_ms": 781.43,
+    "device_ms": 2863.5,
+    "first_forward_ms": 697.47,
+    "forward_ms": 2281.57,
+    "dispatches": 17604,
+    "arena_bytes": 540139780,
+    "tokens": [
+      7042,
+      30,
+      7042,
+      314,
+      253,
+      2240,
+      1343,
+      327,
+      624,
+      2844,
+      22387,
+      28
+    ],
+    "verification": "verified=true layer_vectors=480 logit_vectors=12 worst_relative_l2=3.2733033e-6"
+  },
+  "gpu_only": {
+    "engine": "adreno_smol",
+    "output": " Paris. Paris is a city known for its historical landmarks,",
+    "peak_status": 0,
+    "max_deci_c": 310,
+    "load_ms": 789.71,
+    "device_ms": 3072.14,
+    "first_forward_ms": 827.24,
+    "forward_ms": 2454.47,
+    "dispatches": 17604,
+    "arena_bytes": 540139780,
+    "tokens": [
+      7042,
+      30,
+      7042,
+      314,
+      253,
+      2240,
+      1343,
+      327,
+      624,
+      2844,
+      22387,
+      28
+    ]
+  },
+  "trials": [
+    {
+      "engine": "adreno_smol",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 310,
+      "load_ms": 776.75,
+      "device_ms": 1445.64,
+      "first_forward_ms": 724.56,
+      "forward_ms": 872.34,
+      "dispatches": 6534,
+      "arena_bytes": 540139780,
+      "tokens": [
+        7042,
+        30
+      ]
+    },
+    {
+      "engine": "rust-arm64",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 310,
+      "load_ms": 107.66895799999999,
+      "first_forward_ms": 47.178907,
+      "forward_ms": 64.85375
+    },
+    {
+      "engine": "ref-i8mm",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 310,
+      "load_ms": 156,
+      "first_forward_ms": 68.46323,
+      "forward_ms": 87.398698
+    },
+    {
+      "engine": "rust-arm64",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 310,
+      "load_ms": 104.375208,
+      "first_forward_ms": 57.753229000000005,
+      "forward_ms": 77.45213600000001
+    },
+    {
+      "engine": "ref-i8mm",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 320,
+      "load_ms": 159,
+      "first_forward_ms": 61.085521,
+      "forward_ms": 76.955677
+    },
+    {
+      "engine": "adreno_smol",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 320,
+      "load_ms": 776.41,
+      "device_ms": 1601.72,
+      "first_forward_ms": 802.9,
+      "forward_ms": 967.19,
+      "dispatches": 6534,
+      "arena_bytes": 540139780,
+      "tokens": [
+        7042,
+        30
+      ]
+    },
+    {
+      "engine": "ref-i8mm",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 320,
+      "load_ms": 192,
+      "first_forward_ms": 66.77724,
+      "forward_ms": 89.336823
+    },
+    {
+      "engine": "adreno_smol",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 320,
+      "load_ms": 968.46,
+      "device_ms": 2111.5,
+      "first_forward_ms": 714.34,
+      "forward_ms": 871.71,
+      "dispatches": 6534,
+      "arena_bytes": 540139780,
+      "tokens": [
+        7042,
+        30
+      ]
+    },
+    {
+      "engine": "rust-arm64",
+      "output": " Paris.",
+      "peak_status": 0,
+      "max_deci_c": 320,
+      "load_ms": 109.56265599999999,
+      "first_forward_ms": 63.696458,
+      "forward_ms": 86.955
+    }
+  ]
+}

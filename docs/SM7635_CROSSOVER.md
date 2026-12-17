@@ -31,6 +31,12 @@ The guarded window covered 1,202.6 seconds, including shutdown at the deadline. 
 - **LFM2.5** stopped after 10 tokens on ML2 and 13 on the reference with different output. Compare only the ML2 variants. Investigate the first score divergence before ranking engines.
 - **Defaults** remain unchanged. All ML2 variants agreed on output and prefill/decode hashes. C23 and C++ Q6_K alone showed little consistent decode benefit. Keep Q4_K available separately for prompt-heavy Qwen3 trials. Next compare fixed CPU placements, batch sizes and sustained long prompts before promoting a device policy.
 
+## Where Qwen3 loses time
+
+Across the eight complete Qwen3 groups, median all-native prefill compute was 5,058 ms. ML2 recorded 4,513 ms in projections, including 3,371 ms in the feed-forward network. Attention was 329 ms and normalization 24 ms. The reference reported 3,396 ms for prefill. The timers can overlap. They locate the cost inside ML2 without establishing which internal reference kernel explains the difference.
+
+The main target is batched feed-forward projection. Test larger tiles, shared activation packing and core placement with the same scores. The median TTFT gap was 1,562 ms. The load advantage was 729 ms. Decode was only about 1.8% behind on median tokens per second. The [separate GPU experiment](ADRENO_SMOL.md) currently covers SmolLM2 only.
+
 ## How to read the comparison
 
 Each group runs five fresh processes on the same GGUF and the same [Phase 57 counting prompt](measurements/arm57/run/meta.json). Starting order rotates between groups and models. File caches can stay warm. The runner hashes the device files before the clock starts. SmolLM2 and Qwen3 used 189 prompt tokens and LFM2.5 used 151. The output limit was 64, with natural stopping. The runner used four threads, batch 32 and context 1,024. ML2 used dynamic scheduling, fast-cluster worker placement, separate Q/K/V jobs, profiling, progress records and an adaptive resource budget. The pinned llama.cpp I8MM reference used its fixed CPU mode. Scheduling, instrumentation and load accounting differ between implementations.

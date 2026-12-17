@@ -1,6 +1,11 @@
 //! Experimental FP32 row programs. One invocation owns one complete row.
 //! All memory references are generated from checked shapes and fixed bases.
 use super::*;
+#[cfg(all(
+    feature = "smol",
+    any(test, all(target_os = "android", target_arch = "aarch64"))
+))]
+pub(crate) mod smol;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Inference {
@@ -106,7 +111,20 @@ const RSQ: u64 = 1;
 const EXP2: u64 = 3;
 
 struct Code(Vec<u64>);
+const TMP: u64 = 20;
 impl Code {
+    fn stride(&mut self, reg: u64, src: u64, step: usize) {
+        // Shift and add fixed strides. Caller reserves TMP for this sequence.
+        let mut bits = step;
+        self.op(SHL, reg, src, IMMEDIATE | u64::from(bits.trailing_zeros()));
+        bits &= bits - 1;
+        while bits != 0 {
+            self.op(SHL, TMP, src, IMMEDIATE | u64::from(bits.trailing_zeros()));
+            self.op(ADD, reg, reg, TMP);
+            bits &= bits - 1;
+        }
+    }
+
     fn op(&mut self, op: u64, dst: u64, a: u64, b: u64) {
         self.0.extend([alu(op, dst, a, b) | SY | SS, NON_ALU_DELAY]);
     }
@@ -148,7 +166,7 @@ impl Code {
 fn program(kernel: Inference, width: u32) -> Image {
     let mut code = Code(prologue());
     code.op(SUB, ZERO, INDEX, INDEX);
-    code.op(SHL, ROW, INDEX, IMMEDIATE | u64::from(width.ilog2() + 2));
+    code.stride(ROW, INDEX, width as usize * 4);
     if width > 64 {
         code.op(ADD, ROW + 2, ROW, IMMEDIATE | 256);
         code.op(ADD, ZERO + 2, ZERO, IMMEDIATE | 256);

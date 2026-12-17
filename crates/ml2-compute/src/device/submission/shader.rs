@@ -84,8 +84,7 @@ fn packet(code: &mut Vec<u32>, opcode: u32, payload: &[u32]) {
 
 // One or two 64-lane workgroups, no GMEM, private memory, textures or descriptors.
 // A8xx shader register definitions and PM4 references in docs/PHASE_66.md.
-fn commands(shader: u64, units: u32, constants: [u32; 12]) -> Vec<u32> {
-    let groups = constants[6].div_ceil(64);
+pub(super) fn commands(shader: u64, units: u32, constants: [u32; 12], groups: u32) -> Vec<u32> {
     let (lo, hi) = (shader as u32, (shader >> 32) as u32);
     let mut c = Vec::new();
     packet(&mut c, 0x17, &[1 | (1 << 27)]); // BR only, concurrent binning off
@@ -267,6 +266,7 @@ fn pack(
             ib.gpu + base as u64,
             (bytes.len() / 128) as u32,
             *constants,
+            constants[6].div_ceil(64),
         ));
         code.extend(
             bytes

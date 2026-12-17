@@ -9,12 +9,18 @@ ml-tensor = { package="ml2-tensor", path="../ml2-tensor" }
 sha2 = "0.11"
 regex = "1"
 ml2-policy = { path = "../ml2-policy" }
+ml2-compute = { path = "../ml2-compute", optional = true, features = ["smol"] }
 
 [features]
 ablation = []
 native-math = ["dep:cc"]
 native-q6 = ["ml-tensor/native-q6"]
 native-q4 = ["ml-tensor/native-q4"]
+adreno-smol = ["dep:ml2-compute"]
+
+[[example]]
+name = "adreno_smol"
+required-features = ["adreno-smol"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }

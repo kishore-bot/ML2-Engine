@@ -71,6 +71,11 @@ struct Mapping {
 }
 
 pub(in crate::device) fn check(kernel: Option<ShaderCheck>) -> Result<Submission> {
+    run(&open()?, kernel)
+}
+#[cfg(feature = "smol")]
+pub(super) mod resident;
+fn open() -> Result<Kgsl> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -89,14 +94,11 @@ pub(in crate::device) fn check(kernel: Option<ShaderCheck>) -> Result<Submission
     if !matches!(page, 4096 | 16384 | 65536) {
         return Err(error(Stage::Map, 0));
     }
-    run(
-        &Kgsl {
-            file,
-            page: page as u64,
-            in_flight: Cell::new(false),
-        },
-        kernel,
-    )
+    Ok(Kgsl {
+        file,
+        page: page as u64,
+        in_flight: Cell::new(false),
+    })
 }
 
 // Each call site supplies the exact repr(C) object or fixed u32 array checked
@@ -125,10 +127,10 @@ impl Driver for Kgsl {
         self.page
     }
 
-    fn allocate(&self, flags: u32) -> Result<Allocation> {
+    fn allocate(&self, flags: u32, size: u64) -> Result<Allocation> {
         let mut a = Allocation {
             flags,
-            size: self.page,
+            size,
             ..Allocation::default()
         };
         request!(self, Stage::Allocate, 0xc0300934, a)?;

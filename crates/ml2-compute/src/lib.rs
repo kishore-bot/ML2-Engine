@@ -4,3 +4,5 @@
 pub mod device;
 pub mod kernel;
 pub mod simulator;
+#[cfg(feature = "smol")]
+pub mod smol;

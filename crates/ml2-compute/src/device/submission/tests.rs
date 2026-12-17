@@ -46,7 +46,7 @@ impl Driver for Fake {
     fn page(&self) -> u64 {
         16384
     }
-    fn allocate(&self, flags: u32) -> Result<Allocation> {
+    fn allocate(&self, flags: u32, _size: u64) -> Result<Allocation> {
         let id = if flags == 0 {
             self.event("data");
             1
@@ -203,7 +203,7 @@ fn submission_orders_visibility_and_release() {
 
 #[test]
 fn rejects_malformed_allocations_and_cached_mappings() {
-    let base = Fake::default().allocate(0).unwrap();
+    let base = Fake::default().allocate(0, 16384).unwrap();
     for a in [
         Allocation { id: 0, ..base },
         Allocation { gpu: 0, ..base },
@@ -230,7 +230,7 @@ fn rejects_malformed_allocations_and_cached_mappings() {
             ..base
         },
     ] {
-        assert_eq!(a.offset(16384, 0), Err(error(Stage::Allocate, 0)));
+        assert_eq!(a.offset(16384, 0, 16384), Err(error(Stage::Allocate, 0)));
     }
     for p in [4096, 16384, 65536] {
         assert_eq!(
@@ -239,9 +239,31 @@ fn rejects_malformed_allocations_and_cached_mappings() {
                 map_size: p,
                 ..base
             }
-            .offset(p, 0),
+            .offset(p, 0, p),
             Ok(p as i64)
         );
+    }
+}
+
+#[test]
+fn larger_allocations_still_require_exact_size_and_guard_footprint() {
+    let page = 16384;
+    let size = 256 * 1024;
+    let valid = Allocation {
+        size,
+        map_size: size + page,
+        ..Fake::default().allocate(0, page).unwrap()
+    };
+    assert_eq!(valid.offset(page, 0, size), Ok(page as i64));
+    assert!(valid.offset(page, 0, page).is_err());
+    assert!(valid.offset(page, READ_ONLY, size).is_err());
+    for size in [page + 1, 561 * 1024 * 1024] {
+        let invalid = Allocation {
+            size,
+            map_size: size,
+            ..valid
+        };
+        assert!(invalid.offset(page, 0, size).is_err());
     }
 }
 

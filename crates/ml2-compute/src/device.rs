@@ -6,6 +6,8 @@ use std::io;
 mod kgsl;
 #[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
 mod submission;
+#[cfg(all(feature = "smol", target_os = "android", target_arch = "aarch64"))]
+pub(crate) use submission::run_smol;
 
 /// Failure stage for the fixed command-processor diagnostic. Stable C ABI values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

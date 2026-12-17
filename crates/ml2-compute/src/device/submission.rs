@@ -6,6 +6,8 @@ mod android;
 mod shader;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 pub(super) use android::check;
+#[cfg(all(feature = "smol", target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android::resident::run_smol;
 
 type Result<T> = std::result::Result<T, SubmissionError>;
 const ADRENO_810: u32 = 0x4401_0000;
@@ -34,16 +36,19 @@ struct Allocation {
 }
 
 impl Allocation {
-    fn offset(&self, page: u64, flags: u32) -> Result<i64> {
-        // One write-combined page per buffer. Never map a CPU-selected GPU VA,
+    fn offset(&self, page: u64, flags: u32, size: u64) -> Result<i64> {
+        // One write-combined allocation per buffer. Never map a CPU-selected GPU VA,
         // a cached allocation requiring explicit sync, or a driver guard as data.
         if !matches!(page, 4096 | 16384 | 65536)
             || self.id == 0
-            || self.size != page
+            || !size.is_multiple_of(page)
+            || size == 0
+            || size > 560 * 1024 * 1024
+            || self.size != size
             || !self.gpu.is_multiple_of(page)
             || self.gpu == 0
-            || self.gpu.checked_add(page).is_none()
-            || !matches!(self.map_size, n if n == page || n == 2 * page)
+            || self.gpu.checked_add(size).is_none()
+            || !matches!(self.map_size, n if n == size || n == size + page)
             || self.flags & (READ_ONLY | (3 << 26) | (1 << 28) | (1 << 3)) != flags
         {
             return Err(error(Stage::Allocate, 0));
@@ -64,7 +69,7 @@ trait Driver {
     type Map;
     fn identity(&self) -> Identity;
     fn page(&self) -> u64;
-    fn allocate(&self, flags: u32) -> Result<Allocation>;
+    fn allocate(&self, flags: u32, size: u64) -> Result<Allocation>;
     fn map(&self, a: Allocation, offset: i64) -> Result<Self::Map>;
     fn write(&self, map: &mut Self::Map, words: &[u32]);
     fn read(&self, map: &Self::Map, words: &mut [u32]);
@@ -85,17 +90,17 @@ fn finish<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
 fn mapped<D: Driver, T>(
     d: &D,
     flags: u32,
+    size: u64,
     live: Option<Allocation>,
     f: impl FnOnce(Allocation, &mut D::Map) -> Result<T>,
 ) -> Result<T> {
-    let a = d.allocate(flags)?;
+    let a = d.allocate(flags, size)?;
     // A repeated ID belongs to the outer scope. Never map or free it twice.
     if live.is_some_and(|other| other.id == a.id) {
         return Err(error(Stage::Allocate, 0));
     }
-    let result = a.offset(d.page(), flags).and_then(|offset| {
-        // Both live ranges are aligned, single-page payloads.
-        if live.is_some_and(|other| other.gpu == a.gpu) {
+    let result = a.offset(d.page(), flags, size).and_then(|offset| {
+        if live.is_some_and(|other| other.gpu < a.gpu + a.size && a.gpu < other.gpu + other.size) {
             return Err(error(Stage::Allocate, 0));
         }
         let mut map = d.map(a, offset)?;
@@ -116,8 +121,8 @@ fn run(d: &impl Driver, kernel: Option<ShaderCheck>) -> Result<Submission> {
     if info.chip_id != ADRENO_810 || version[..2] != [3, 14] {
         return Err(error(Stage::Identity, 0));
     }
-    mapped(d, 0, None, |out, data| {
-        mapped(d, READ_ONLY, Some(out), |ib, code| {
+    mapped(d, 0, d.page(), None, |out, data| {
+        mapped(d, READ_ONLY, d.page(), Some(out), |ib, code| {
             let test = kernel.map(|k| shader::prepare(k, ib, out)).transpose()?;
             let bytes = if let Some(t) = &test {
                 d.write(data, &t.input);

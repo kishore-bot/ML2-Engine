@@ -68,7 +68,7 @@
 
 Build a CUDA-like programming model for ML2's own kernels. The new path excludes OpenCL, Vulkan, CUDA libraries and third-party GPU inference frameworks. CUDA source and binary compatibility are outside the goal. The phone's kernel driver and firmware remain prerequisites.
 
-**In progress** — Direct KGSL memory allocation, mapping, command submission, completion and marker readback passed under the Android shell on SM7635. [Device evidence](docs/PHASE_66.md) distinguishes the marker, fixed A8xx shader checks and model execution. Ten guarded shader diagnostics passed twice, including 127 elements across two workgroups and a three-stage attention calculation. The encoder supports integer vector addition, FP32 residual and gate operations, scaled matrix-vector multiplication, RMSNorm and softmax. Application permissions, quantized layers and full GPU inference remain open.
+**In progress** — Direct KGSL memory allocation, mapping, command submission, completion and marker readback passed under the Android shell on SM7635. [Device evidence](docs/PHASE_66.md) distinguishes the marker, fixed A8xx shader checks and model execution. Ten guarded shader diagnostics passed twice, including 127 elements across two workgroups and a three-stage attention calculation. The encoder supports integer vector addition, FP32 residual and gate operations, scaled matrix-vector multiplication, RMSNorm and softmax. The [SmolLM2 experiment](docs/ADRENO_SMOL.md) now runs the complete 30-layer FP32 graph through KGSL for up to 16 positions. Quantized device weights, long context, other models, application permissions and production routing remain open.
 
 | Step | Work | Evidence required to advance |
 |---|---|---|

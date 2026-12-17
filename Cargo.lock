@@ -122,6 +122,7 @@ name = "ml2-decoder"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "ml2-compute",
  "ml2-policy",
  "ml2-tensor",
  "regex",

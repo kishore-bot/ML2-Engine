@@ -1,4 +1,6 @@
 //! Single-sequence CPU decoder for verified GGUF checkpoints.
+#[cfg(feature = "adreno-smol")]
+pub mod adreno;
 mod profiles;
 mod resources;
 mod tokenizer;

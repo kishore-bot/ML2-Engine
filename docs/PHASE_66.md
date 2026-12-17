@@ -1,6 +1,6 @@
 # Phase 66 — Custom Adreno compute runtime
 
-**Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. Model execution remains on CPU.
+**Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. The [SmolLM2 GPU experiment](ADRENO_SMOL.md) ran all 30 layers on the phone. Automatic routing remains on CPU.
 
 ## Check device access from the connector
 
@@ -50,7 +50,7 @@ cc="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 
 ## Closed A810 shader diagnostic
 
-The [final phone transcript](measurements/sm7635-1217/kgsl.txt) records two complete passes of ten fixed shader checks. All output and guard checks passed, including 127 elements across two workgroups. Each operation created a new KGSL context, so timestamp 1 is local to each check. No model dispatches ran.
+The [final phone transcript](measurements/sm7635-1217/kgsl.txt) records two complete passes of ten fixed shader checks. All output and guard checks passed, including 127 elements across two workgroups. Each operation created a new KGSL context, so timestamp 1 is local to each check. These diagnostic runs are separate from the subsequent full-model test.
 
 The first hardware test failed at readback. An instrumented build found 3 correct results, 61 untouched outputs and no changes outside the output. The encoder and simulator had both put the group ID in per-lane register `r1.x`. We changed the device configuration and instruction input to shared slot 192, following the [workgroup ID lowering](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_compiler_nir.c) and [register layout](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3.h). The simulator now poisons the old location, and the packet and XML checks independently require slot 192.
 
@@ -140,6 +140,6 @@ The last command deliberately exits with failure while the device target is unsu
 
 ## Remaining device work
 
-Verify application permissions using the connector under its normal identity. Keep the shell diagnostic separate. The [row compiler](../crates/ml2-compute/src/kernel/a8xx/inference.rs) supports up to 128 columns with a single scalar reduction per row. Multirow inputs require power-of-two widths. These are bounded arithmetic checks. Full layers require wider reductions, quantized projections, RoPE, KV handling and matching intermediate scores.
+Verify application permissions using the connector under its normal identity. Keep the shell diagnostic separate. The [row compiler](../crates/ml2-compute/src/kernel/a8xx/inference.rs) supports up to 128 columns with a single scalar reduction per row. Multirow inputs require power-of-two widths. These are bounded arithmetic checks. The separate SmolLM2 compiler uses wider two-stage reductions, rotary embeddings and a resident KV cache. Native GPU quantized projections still need implementation.
 
 Keep the GPU disabled for model routing until layer parity, safe memory budgets and end-to-end speed including transfers are measured. The [phase checklist](../PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.
