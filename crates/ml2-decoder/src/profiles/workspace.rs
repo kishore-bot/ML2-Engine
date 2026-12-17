@@ -145,6 +145,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_norm_matches_copy_then_norm_on_reused_rows() {
+        use super::super::{norm, norm_rows};
+        for width in [1, 17, 576, 2048] {
+            let weights: Vec<_> = (0..width).map(|i| (i as f32 * 0.01).cos()).collect();
+            let src = vec![
+                vec![-0.; width],
+                (0..width).map(|i| (i as f32 * 7.31).sin()).collect(),
+            ];
+            let mut expected = src.clone();
+            let mut dst = vec![vec![f32::NAN; width]; 2];
+            for row in &mut expected {
+                norm(row, &weights, 1e-5);
+            }
+            norm_rows(&src, &mut dst, &weights, 1e-5).unwrap();
+            for (a, b) in dst.iter().flatten().zip(expected.iter().flatten()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            assert!(norm_rows(&src, &mut dst[..1], &weights, 1e-5).is_err());
+            dst[0].pop();
+            assert!(norm_rows(&src, &mut dst, &weights, 1e-5).is_err());
+        }
+    }
+
+    #[test]
     fn switching_to_decode_releases_extra_rows_and_recycles_output() {
         let mut work = BatchWorkspace::default();
         work.prepare(32, 16, 48, 8, 8);

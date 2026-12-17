@@ -59,6 +59,7 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
         "read_wait_ms": ms(p.read_wait), "pack_ms": ms(p.pack), "repack_ms": ms(p.repack),
         "head_ms": ms(p.head), "attention_ms": ms(p.attention), "kv_ms": ms(p.kv),
         "qkv_ms": ms(math.qkv), "ffn_ms": ms(math.feed_forward),
+        "fused_qkv_calls": p.fused_qkv_calls, "mixed_qkv_kernel_ms": ms(p.mixed_qkv_kernel),
         "normalization_ms": ms(math.normalization), "convolution_ms": ms(math.convolution),
         "projection_macs": math.projection_macs, "attention_macs": math.attention_macs,
         "accelerator_calls": p.accelerator_calls, "accelerator_failures": p.accelerator_failures,

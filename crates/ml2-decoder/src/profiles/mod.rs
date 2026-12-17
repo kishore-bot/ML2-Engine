@@ -120,10 +120,33 @@ fn gate_exp(x: f32) -> f32 {
         .mul_add(square, r * f32::from_bits(0x3f7ffff6));
     power.mul_add(poly, power)
 }
-fn norm(x: &mut [f32], w: &[f32], eps: f32) {
-    let scale = ((x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32 + eps)
+#[inline]
+fn norm_scale(x: &[f32], eps: f32) -> f32 {
+    ((x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32 + eps)
         .sqrt()
-        .recip();
+        .recip()
+}
+
+// Keep the residual intact. Write the normalized activation directly to its
+// destination, preserving the ordered f64 reduction and both f32 multiplies.
+fn norm_rows(src: &[Vec<f32>], dst: &mut [Vec<f32>], w: &[f32], eps: f32) -> Result<()> {
+    if src.len() != dst.len() || w.is_empty() {
+        return Err("invalid normalization shape".into());
+    }
+    for (x, z) in src.iter().zip(dst) {
+        if x.len() != w.len() || z.len() != w.len() {
+            return Err("normalization width mismatch".into());
+        }
+        let scale = norm_scale(x, eps);
+        for ((y, v), a) in z.iter_mut().zip(x).zip(w) {
+            *y = *v * scale * a;
+        }
+    }
+    Ok(())
+}
+
+fn norm(x: &mut [f32], w: &[f32], eps: f32) {
+    let scale = norm_scale(x, eps);
     for (y, a) in x.iter_mut().zip(w) {
         *y = *y * scale * a;
     }
@@ -623,14 +646,7 @@ impl Model {
             };
             let start = self.reader.timer.start();
             let weights = self.tensor(layer.norm)?;
-            if start.is_some() {
-                self.reader.timer.phases.activation_copy_bytes +=
-                    (z.len() * self.width * size_of::<f32>()) as u64;
-            }
-            for (dst, src) in z.iter_mut().zip(x.iter()) {
-                dst.copy_from_slice(src);
-                norm(dst, &weights, self.eps);
-            }
+            norm_rows(x, z, &weights, self.eps)?;
             self.reader.timer.phases.math.normalization += since(start);
             if self.audit {
                 audit::row(i, "mixer_norm", &z[ids.len() - 1])?;
@@ -703,14 +719,7 @@ impl Model {
             let z = &mut z[first..];
             let start = self.reader.timer.start();
             let weights = self.tensor(layer.ffn_norm)?;
-            if start.is_some() {
-                self.reader.timer.phases.activation_copy_bytes +=
-                    (z.len() * self.width * size_of::<f32>()) as u64;
-            }
-            for (dst, src) in z.iter_mut().zip(x.iter()) {
-                dst.copy_from_slice(src);
-                norm(dst, &weights, self.eps);
-            }
+            norm_rows(x, z, &weights, self.eps)?;
             self.reader.timer.phases.math.normalization += since(start);
             let started = self.reader.timer.start();
             let gate = &mut scratch.projection[first..];

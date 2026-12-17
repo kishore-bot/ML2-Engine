@@ -12,6 +12,8 @@ ML2 loads verified GGUF models and runs completion and chat on ARM64 CPUs. Use t
 
 [Phase 61 ARM kernels and scheduling](docs/PHASE_61.md) covers per-phase worker counts, placement, scheduling, instruction ceilings, emulated checks and the Android measurement harness.
 
+The [decoder optimization review](docs/OPTIMIZATION_REVIEW.md) compares vocabulary storage, RMSNorm copies and optional combined Q/K/V scheduling against the Phase 68 build.
+
 [Phase 63 sustained execution](docs/PHASE_63.md) adds a thermal watchdog and separate natural generation and forced capacity checks. Physical SM7635 qualification remains open.
 
 [Phase 64 runtime and ABI](docs/PHASE_64.md) exposes model loading, settings, completion and chat through the C interface and a thin [Kotlin/JNI connector](docs/ANDROID_CONNECTOR.md).

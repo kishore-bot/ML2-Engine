@@ -72,6 +72,7 @@ enum Job {
 // Weight bytes times tokens from which waking the workers pays.
 const PARALLEL_BYTES: usize = 1 << 19;
 pub(super) struct Reader {
+    qkv_jobs: bool,
     pub(super) ggml_repack: bool,
     pub(super) resident: Vec<u8>,
     pub(super) partial: super::residency::Residency,
@@ -138,6 +139,7 @@ impl Reader {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            qkv_jobs: std::env::var_os("ML2_QKV_JOBS").is_some_and(|v| v == "1"),
             ggml_repack: false,
             resident: Vec::new(),
             partial: Default::default(),
@@ -507,9 +509,94 @@ impl Reader {
             }
             return Ok(());
         }
-        self.project_cpu(pool, spans, inputs, outputs, |_, value| value)?;
+        if self.qkv_jobs
+            && let [x] = inputs
+            && pool.config.split_decode
+            && pool.threads() > 1
+            && !self.resident.is_empty()
+            && self.accelerator.is_none()
+            && !self.ggml_repack
+            && !self.panels.enabled()
+            && spans
+                .iter()
+                .all(|s| s.rows.saturating_mul(s.stride) >= PARALLEL_BYTES)
+        {
+            self.project_qkv_job(
+                pool,
+                spans,
+                x,
+                outputs,
+                uses_k_blocks(spans[0]) == Some(true),
+            )?;
+        } else {
+            self.project_cpu(pool, spans, inputs, outputs, |_, value| value)?;
+        }
         if self.timer.enabled {
             self.timer.phases.shared_qkv_calls += 1;
+        }
+        Ok(())
+    }
+
+    // Publish all three sets of disjoint output stripes in one job. Keep
+    // the exact per-matrix chunk boundaries used by split decode below.
+    fn project_qkv_job(
+        &mut self,
+        pool: &mut Pool,
+        spans: [Span; 3],
+        x: &[f32],
+        outputs: [&mut [Vec<f32>]; 3],
+        k_blocks: bool,
+    ) -> Result<(), String> {
+        let started = self.timer.start();
+        let threads = pool.threads();
+        let mut tasks = Vec::with_capacity(3 * threads * 8);
+        for (s, out) in spans.into_iter().zip(outputs) {
+            if s.stride == 0 || s.stride > self.tile || s.rows == 0 {
+                return Err("invalid tile range".into());
+            }
+            let weights = super::accelerator::rows(&self.resident, s)?;
+            let chunk = projection_chunk(s.rows, threads, false, false);
+            for (w, y) in weights
+                .chunks(chunk * s.stride)
+                .zip(out[0].chunks_mut(chunk))
+            {
+                tasks.push((s.kind, s.stride, w, y));
+            }
+        }
+        macro_rules! multiply {
+            ($packed:ty) => {{
+                let pack_start = self.timer.start();
+                let activation = <$packed>::new(x)?;
+                let pack = since(pack_start);
+                pool.for_chunks(true, &mut tasks, 1, |_, part| {
+                    let (kind, stride, weights, y) = &mut part[0];
+                    activation.dot_rows(*kind, weights, *stride, |j, value| y[j] = value)?;
+                    Ok(())
+                })?;
+                pack
+            }};
+        }
+        let pack = if k_blocks {
+            multiply!(quant::PackedK)
+        } else {
+            multiply!(quant::Packed32)
+        };
+        if started.is_some() {
+            let total = since(started);
+            let p = &mut self.timer.phases;
+            p.fused_qkv_calls += 1;
+            p.pack += pack;
+            p.projection += total;
+            for s in spans {
+                p.projection_bytes += (s.rows * s.stride) as u64;
+                Timer::threads(&mut p.projection_calls, threads);
+            }
+            // Shared wall time cannot be attributed to individual formats.
+            if spans.iter().all(|s| s.kind == spans[0].kind) {
+                p.kernel[kind_index(spans[0].kind)] += total.saturating_sub(pack);
+            } else {
+                p.mixed_qkv_kernel += total.saturating_sub(pack);
+            }
         }
         Ok(())
     }
@@ -1231,6 +1318,75 @@ mod tests {
         (s, data)
     }
     #[test]
+    fn resident_qkv_preserves_split_rows_and_saves_two_jobs() {
+        use Kind::{Q4K, Q5_0, Q6K, Q8_0};
+        let inputs = [(0..256).map(|i| (i % 17) as f32 / 8. - 1.).collect()];
+        for kinds in [[Q4K; 3], [Q4K, Q4K, Q6K], [Q5_0, Q5_0, Q8_0]] {
+            let mut data = Vec::new();
+            let spans = kinds.map(|kind| {
+                let (mut s, source) = split_span(kind);
+                s.start = data.len();
+                s.rows = if data.is_empty() { 4103 } else { 3671 };
+                data.extend_from_slice(&source[..s.rows * s.stride]);
+                s
+            });
+            let mut reader = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+            reader.resident = data;
+            reader.timer.enabled = true;
+            let mut pool = Pool::new(Parallelism {
+                threads: 4,
+                split_decode: true,
+                ..Default::default()
+            });
+            pool.timing = Some(Default::default());
+            let [separate, fused] = [false, true].map(|enabled| {
+                reader.qkv_jobs = enabled;
+                reader.timer.phases = Default::default();
+                let mut output = spans.map(|_| [Vec::new()]);
+                let [q, k, v] = &mut output;
+                let (result, mut dispatch) = ml_tensor::dispatch::profile(|| {
+                    reader.project_qkv(&mut pool, spans, &inputs, [q, k, v])
+                });
+                result.unwrap();
+                dispatch.merge(&pool.take_dispatch());
+                let workers = pool.take_worker_times();
+                assert_eq!(workers.jobs, if enabled { 1 } else { 3 });
+                let p = reader.timer.phases;
+                assert_eq!(p.shared_qkv_calls, 1);
+                assert_eq!(p.fused_qkv_calls, usize::from(enabled));
+                assert_eq!(p.projection_calls[pool.threads().min(4)], 3);
+                assert_eq!(p.projection_bytes, reader.resident.len() as u64);
+                let kernels = p.kernel.iter().sum::<std::time::Duration>();
+                assert_eq!(p.projection, p.pack + kernels + p.mixed_qkv_kernel);
+                if enabled && kinds[0] != kinds[2] {
+                    assert!(kernels.is_zero());
+                } else {
+                    assert!(p.mixed_qkv_kernel.is_zero());
+                }
+                let mut entries = dispatch.entries().copied().collect::<Vec<_>>();
+                entries.sort_by_key(|e| (e.format, e.rows, e.path));
+                assert_eq!(
+                    entries.iter().map(|e| e.weight_bytes).sum::<u64>(),
+                    p.projection_bytes
+                );
+                let bits =
+                    output.map(|[row]| row.into_iter().map(f32::to_bits).collect::<Vec<_>>());
+                (bits, workers.chunks, entries)
+            });
+            assert_eq!(separate, fused);
+            // Even large resident projections must respect serial decode.
+            pool.config.split_decode = false;
+            reader.timer.phases = Default::default();
+            let [mut q, mut k, mut v] = spans.map(|_| [Vec::new()]);
+            reader
+                .project_qkv(&mut pool, spans, &inputs, [&mut q, &mut k, &mut v])
+                .unwrap();
+            assert_eq!(reader.timer.phases.fused_qkv_calls, 0);
+            assert_eq!(pool.take_worker_times().jobs, 0);
+        }
+    }
+
+    #[test]
     fn shared_qkv_matches_independent_projections_and_counts_work_once() {
         use Kind::{Q4K, Q5_0, Q6K, Q8_0};
         let x: Vec<Vec<f32>> = (0..8)
@@ -1272,6 +1428,7 @@ mod tests {
             });
             let mut reader = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
             reader.ggml_repack = repack;
+            reader.qkv_jobs = true;
             reader.timer.enabled = true;
             for (split_decode, multi_token_kernel) in [(false, false), (true, true)] {
                 let mut pool = Pool::new(Parallelism {
@@ -1300,6 +1457,7 @@ mod tests {
                         let p = reader.timer.phases;
                         assert_eq!(p.projection_calls.iter().sum::<usize>(), 3);
                         assert_eq!(p.shared_qkv_calls, usize::from(shared));
+                        assert_eq!(p.fused_qkv_calls, 0);
                         assert_eq!(p.projection_bytes, data.len() as u64);
                         assert_eq!(reader.bytes, if resident { 0 } else { data.len() });
                         if tokens == 1 && resident {

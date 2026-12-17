@@ -1,14 +1,16 @@
 //! Plain text byte-level BPE for verified checkpoint profiles.
+mod pieces;
+use pieces::{MISSING, Pieces};
 use regex::Regex;
+type Ranks = HashMap<(u32, u32), (u32, u32)>;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
 };
 pub struct Tokenizer {
-    ids: HashMap<Vec<u8>, usize>,
-    pieces: Vec<Vec<u8>>,
+    pieces: Pieces,
     hidden_pieces: Vec<bool>,
-    ranks: HashMap<(usize, usize), (usize, usize)>,
+    ranks: Ranks,
     pattern: Regex,
     bos: Option<usize>,
     /// Token spellings cut out of text before splitting, longest first as in
@@ -51,27 +53,14 @@ fn append_piece(out: &mut Vec<u8>, s: &str) {
     }
 }
 struct Vocabulary {
-    pieces: Vec<Vec<u8>>,
-    ids: HashMap<Vec<u8>, usize>,
-    ranks: HashMap<(usize, usize), (usize, usize)>,
+    pieces: Pieces,
+    ranks: Ranks,
 }
 
 impl Vocabulary {
     fn build(table: &[&str], merges: &[&str]) -> Result<Self, String> {
-        let pieces: Vec<_> = table
-            .iter()
-            .map(|s| {
-                let mut piece = Vec::with_capacity(s.len());
-                append_piece(&mut piece, s);
-                piece
-            })
-            .collect();
-        let ids: HashMap<Vec<u8>, usize> = pieces
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, p)| (p, i))
-            .collect();
+        let pieces = Pieces::build(table)?;
+        u32::try_from(merges.len()).map_err(|_| "merge count overflow")?;
         let mut ranks = HashMap::with_capacity(merges.len());
         let mut pair = Vec::new();
         for (i, s) in merges.iter().enumerate() {
@@ -80,19 +69,19 @@ impl Vocabulary {
             append_piece(&mut pair, l);
             let split = pair.len();
             append_piece(&mut pair, r);
-            if let (Some(&x), Some(&y), Some(&z)) = (
-                ids.get(&pair[..split]),
-                ids.get(&pair[split..]),
-                ids.get(pair.as_slice()),
+            if let (Some(x), Some(y), Some(z)) = (
+                pieces.id(&pair[..split]),
+                pieces.id(&pair[split..]),
+                pieces.id(pair.as_slice()),
             ) {
-                ranks.entry((x, y)).or_insert((i, z));
+                ranks.entry((x, y)).or_insert((i as u32, z));
             }
         }
-        Ok(Self { pieces, ids, ranks })
+        Ok(Self { pieces, ranks })
     }
 
     // Reproduce the original character hash lookup and per-merge allocations.
-    // Derive both paths from the same byte alphabet.
+    // Keep the byte alphabet and index identical across the two paths.
     #[cfg(feature = "ablation")]
     fn baseline(table: &[&str], merges: &[&str]) -> Result<Self, String> {
         let map: HashMap<char, u8> = byte_map()
@@ -106,24 +95,19 @@ impl Vocabulary {
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_else(|| s.as_bytes().to_vec())
         };
-        let pieces: Vec<_> = table.iter().map(|s| decode(s)).collect();
-        let ids: HashMap<_, _> = pieces
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, p)| (p, i))
-            .collect();
+        let pieces = Pieces::build_with(table, |out, s| out.extend_from_slice(&decode(s)))?;
+        u32::try_from(merges.len()).map_err(|_| "merge count overflow")?;
         let mut ranks = HashMap::new();
         for (i, s) in merges.iter().enumerate() {
             let (l, r) = s.split_once(' ').ok_or("invalid merge")?;
             let (a, b) = (decode(l), decode(r));
-            if let (Some(&x), Some(&y), Some(&z)) =
-                (ids.get(&a), ids.get(&b), ids.get(&[a, b].concat()))
+            if let (Some(x), Some(y), Some(z)) =
+                (pieces.id(&a), pieces.id(&b), pieces.id(&[a, b].concat()))
             {
-                ranks.entry((x, y)).or_insert((i, z));
+                ranks.entry((x, y)).or_insert((i as u32, z));
             }
         }
-        Ok(Self { pieces, ids, ranks })
+        Ok(Self { pieces, ranks })
     }
 }
 
@@ -139,7 +123,7 @@ impl Tokenizer {
         };
         #[cfg(not(feature = "ablation"))]
         let vocabulary = Vocabulary::build(&table, &merges)?;
-        let Vocabulary { pieces, ids, ranks } = vocabulary;
+        let Vocabulary { pieces, ranks } = vocabulary;
         use ml_tensor::gguf::{Value, metadata};
         let meta = metadata(bytes)?;
         let bos = match meta.get("tokenizer.ggml.add_bos_token") {
@@ -168,7 +152,6 @@ impl Tokenizer {
         Ok(Self {
             special,
             newline_runs,
-            ids,
             pieces,
             hidden_pieces,
             ranks,
@@ -177,9 +160,9 @@ impl Tokenizer {
         })
     }
     pub(crate) fn control_id(&self, marker: &str) -> Result<usize, String> {
-        self.ids
-            .get(marker.as_bytes())
-            .copied()
+        self.pieces
+            .id(marker.as_bytes())
+            .map(|id| id as usize)
             .ok_or_else(|| "missing template marker".into())
     }
     pub(crate) fn bos(&self) -> Option<usize> {
@@ -233,7 +216,7 @@ impl Tokenizer {
         self.pieces.len()
     }
     pub fn piece(&self, id: usize) -> Option<&[u8]> {
-        self.pieces.get(id).map(Vec::as_slice)
+        self.pieces.get(id)
     }
     #[cfg(test)]
     pub fn encode(&self, text: &str) -> Result<Vec<usize>, String> {
@@ -286,7 +269,6 @@ impl Tokenizer {
     ) -> Result<(), String> {
         // Keep unrepresentable bytes in place until merges finish so their
         // neighbors never form pairs that did not occur in the input.
-        const MISSING: usize = usize::MAX;
         let mut rest = text;
         while !rest.is_empty() {
             let m = self.pattern.find(rest).ok_or("unrecognized token")?;
@@ -307,15 +289,15 @@ impl Tokenizer {
             }
             let word = &rest.as_bytes()[..size];
             rest = &rest[size..];
-            if let Some(&id) = self.ids.get(word).filter(|id| **id >= 32) {
-                result.push(id);
+            if let Some(id) = self.pieces.id(word).filter(|id| *id >= 32) {
+                result.push(id as usize);
                 continue;
             }
             let n = word.len();
             let mut tokens = word
                 .iter()
-                .map(|x| match self.ids.get(std::slice::from_ref(x)) {
-                    Some(&id) => Ok(id),
+                .map(|x| match self.pieces.id(std::slice::from_ref(x)) {
+                    Some(id) => Ok(id),
                     None if drop_missing => Ok(MISSING),
                     None => Err("missing byte"),
                 })
@@ -323,7 +305,7 @@ impl Tokenizer {
             let mut next: Vec<_> = (1..=n).collect();
             let mut prev: Vec<_> = (0..n).map(|i| i.wrapping_sub(1)).collect();
             let mut heap = BinaryHeap::new();
-            let enqueue = |i: usize, t: &[usize], next: &[usize], heap: &mut BinaryHeap<_>| {
+            let enqueue = |i: usize, t: &[u32], next: &[usize], heap: &mut BinaryHeap<_>| {
                 if i < n
                     && next[i] < n
                     && let Some(&(rank, out)) = self.ranks.get(&(t[i], t[next[i]]))
@@ -350,7 +332,7 @@ impl Tokenizer {
             let mut i = 0;
             while i < n {
                 if tokens[i] != MISSING {
-                    result.push(tokens[i]);
+                    result.push(tokens[i] as usize);
                 }
                 i = next[i];
             }
@@ -390,8 +372,11 @@ mod tests {
         let merges = ["a b", "a b", "\u{120} a", "b \u{1f642}", "absent b"];
         let fast = Vocabulary::build(&table, &merges).unwrap();
         let baseline = Vocabulary::baseline(&table, &merges).unwrap();
-        assert_eq!(fast.pieces, baseline.pieces);
-        assert_eq!(fast.ids, baseline.ids);
+        for i in 0..table.len() {
+            let word = fast.pieces.get(i).unwrap();
+            assert_eq!(Some(word), baseline.pieces.get(i));
+            assert_eq!(fast.pieces.id(word), baseline.pieces.id(word));
+        }
         assert_eq!(fast.ranks, baseline.ranks);
         assert_eq!(fast.ranks.len(), 3);
         assert_eq!(fast.ranks[&(3, 1)], (0, 2));
@@ -473,7 +458,12 @@ mod tests {
     #[test]
     fn runtime_only_drops_missing_bytes_and_hides_control_pieces() {
         let mut t = tokenizer("smollm", &[("<control>", 3), ("<user>", 4)]);
-        t.ids.remove(&vec![4]);
+        // Use a real absent byte while keeping all subsequent IDs stable.
+        let mut words: Vec<_> = (0..t.size())
+            .map(|i| t.piece(i).unwrap().to_vec())
+            .collect();
+        words[4] = b"xy".to_vec();
+        t.pieces = Pieces::decoded(&words).unwrap();
         assert_eq!(t.encode("\u{4}y").unwrap_err(), "missing byte");
         assert_eq!(
             t.encode_part_with_fallback("\u{4}y", true, true).unwrap(),
@@ -482,6 +472,14 @@ mod tests {
         assert_eq!(t.piece(256), Some(&b"<control>"[..]));
         assert_eq!(t.visible_piece(256), Some(&b""[..]));
         assert_eq!(t.visible_piece(257), Some(&b"<user>"[..]));
+        // A skipped byte must still prevent its neighbors from merging.
+        words[b'x' as usize] = b"ab".to_vec();
+        t.pieces = Pieces::decoded(&words).unwrap();
+        t.ranks.insert((97, 98), (0, 120));
+        assert_eq!(
+            t.encode_part_with_fallback("axb", true, true).unwrap(),
+            bytes("ab")
+        );
     }
 
     #[test]

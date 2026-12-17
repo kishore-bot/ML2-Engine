@@ -66,6 +66,8 @@ pub struct Phases {
     pub q6k_gpu_calls: usize,
     pub cooperative_calls: usize,
     pub shared_qkv_calls: usize,
+    /// Shared QKV calls published as a single CPU worker job.
+    pub fused_qkv_calls: usize,
     pub fused_cpu_calls: usize,
     pub fused_gpu_calls: usize,
     pub accelerator_calls: usize,
@@ -80,7 +82,9 @@ pub struct Phases {
     pub read_wait: Duration,
     /// Quantizing activations before the kernels run.
     pub pack: Duration,
-    /// Projection time without wait and packing, by weight format. Includes
+    /// Mixed-format QKV jobs excluding packing, counted outside `kernel`.
+    pub mixed_qkv_kernel: Duration,
+    /// Single-format projection time without wait and packing. Includes
     /// worker wake and join, and the SwiGLU gate applied with ffn_up.
     pub kernel: [Duration; 11],
     /// The part of `projection` spent on the final output head.
@@ -94,7 +98,7 @@ pub struct Phases {
     pub packed_page_visits: u64,
     /// Sum over workers. Only tiled page expansion is timed separately.
     pub tiled_unpack: Duration,
-    /// Source bytes copied by embedding and normalization staging.
+    /// Source bytes explicitly copied into activation staging (embedding rows).
     pub activation_copy_bytes: u64,
     /// Pre-existing and new residual row slots in BatchWorkspace::prepare.
     pub scratch_reused_rows: u64,
