@@ -8,7 +8,9 @@
 //! `ML2_REPACK_ONCE=1` the decoder releases the original bytes, so the net
 //! cost is the 6% of padding and scales. `Q4kMatrix::dot_one` is the
 //! single-token GEMV over the same layout, with the bits of `PackedK::dot`.
-//! Its activations are interleaved once per group of four tokens.
+//! Its activations are interleaved once per group of four tokens. A single
+//! token takes `Q4kTokens::single` and an SDOT 8x1 kernel instead, which wastes
+//! no column of the SMMLA tile.
 //!
 //! Integer sums are exact. The float operations per row, token and block are
 //! those of `PackedK::dot`, so scores match it to the bit.
@@ -136,8 +138,21 @@ pub(super) struct TokenBlock {
 /// Up to four activations interleaved for `Q4kMatrix`. Build once and share
 /// between all rows and threads.
 pub struct Q4kTokens {
-    blocks: Vec<TokenBlock>,
+    form: Form,
     count: usize,
+}
+
+/// One activation block of a single token, as made by `PackedK`.
+#[repr(C)]
+pub(super) struct OneBlock {
+    pub(super) values: [i8; 256],
+    pub(super) sums: [i32; 8],
+    pub(super) scale: f32,
+}
+
+enum Form {
+    Batch(Vec<TokenBlock>),
+    One(Vec<OneBlock>),
 }
 
 impl Q4kTokens {
@@ -171,8 +186,84 @@ impl Q4kTokens {
                 }
             })
             .collect();
-        Ok(Self { blocks, count })
+        Ok(Self {
+            form: Form::Batch(blocks),
+            count,
+        })
     }
+
+    /// One token made with `PackedK::new`, for `Q4kMatrix::dot_one`. Keeps
+    /// 292 bytes per block instead of the 1168 of the four-token layout.
+    pub fn single(token: &PackedK) -> Result<Self, &'static str> {
+        if token.is_gemm() {
+            return Err("invalid repacked activation");
+        }
+        let blocks = token
+            .blocks()
+            .iter()
+            .map(|a| OneBlock {
+                values: a.values,
+                sums: a.sums,
+                scale: a.scale,
+            })
+            .collect();
+        Ok(Self {
+            form: Form::One(blocks),
+            count: 1,
+        })
+    }
+
+    fn batch(&self) -> &[TokenBlock] {
+        match &self.form {
+            Form::Batch(b) => b,
+            Form::One(_) => &[],
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.form {
+            Form::Batch(b) => b.len(),
+            Form::One(b) => b.len(),
+        }
+    }
+}
+
+/// Portable form of the 8x1 kernel over the same weight layout.
+fn reference_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
+    let mut acc = [0f32; WIDE];
+    let mut offset = acc;
+    for (group, a) in groups.iter().zip(x) {
+        for r in 0..WIDE {
+            let (mut total, mut min) = (0i32, 0i32);
+            for g in 0..8 {
+                let mut sum = 0i32;
+                for j in 0..32 {
+                    let q = (group.w[g / 2][j / 8][r][j % 8] >> (4 * (g % 2))) & 15;
+                    sum += i32::from(q) * i32::from(a.values[32 * g + j]);
+                }
+                total += i32::from(group.scales[g][r]) * sum;
+                min += i32::from(group.mins[g][r]) * a.sums[g];
+            }
+            offset[r] = (group.dmin[r] * a.scale).mul_add(min as f32, offset[r]);
+            acc[r] = (group.d[r] * a.scale).mul_add(total as f32, acc[r]);
+        }
+    }
+    std::array::from_fn(|r| acc[r] - offset[r])
+}
+
+fn kernel_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::repack::q4_8x1(groups, x) };
+    }
+    reference_one(groups, x)
+}
+
+fn dotprod() -> bool {
+    cfg!(all(target_arch = "aarch64", target_endian = "little"))
+        && crate::arm_isa::capabilities().neon
+        && crate::arm_isa::capabilities().dotprod
 }
 
 /// Portable form of the 8x4 kernel over the same two layouts.
@@ -431,9 +522,40 @@ impl Q4kMatrix {
         if x.count != 1 {
             return Err("single-token repacked projection needs one token");
         }
-        self.dot_rows(std::slice::from_ref(x), first, count, |r, _, scores| {
-            consume(r, scores[0]);
-        })
+        let Form::One(blocks) = &x.form else {
+            return self.dot_rows(std::slice::from_ref(x), first, count, |r, _, scores| {
+                consume(r, scores[0]);
+            });
+        };
+        if blocks.len() != self.blocks
+            || first > self.rows
+            || count > self.rows - first
+            || arm_reference()
+        {
+            return Err("invalid repacked projection");
+        }
+        let end = first + count;
+        let path = if dotprod() {
+            "dotprod_sdot_repack"
+        } else {
+            "scalar_repack"
+        };
+        for index in first / WIDE..end.div_ceil(WIDE) {
+            let base = index * WIDE;
+            let groups = &self.groups[index * self.blocks..][..self.blocks];
+            crate::dispatch::record(crate::gguf::Kind::Q4K, path, WIDE, 1, self.stride());
+            let scores = kernel_one(groups, blocks);
+            for (r, score) in scores.into_iter().enumerate() {
+                if base + r < first || base + r >= end {
+                    continue;
+                }
+                if !score.is_finite() {
+                    return Err("nonfinite K dot");
+                }
+                consume(base + r - first, score);
+            }
+        }
+        Ok(())
     }
 
     /// Score rows `first..first + count` for every token group. `consume` gets
@@ -447,7 +569,9 @@ impl Q4kMatrix {
         mut consume: impl FnMut(usize, usize, &[f32]),
     ) -> Result<(), &'static str> {
         if tokens.is_empty()
-            || tokens.iter().any(|t| t.blocks.len() != self.blocks)
+            || tokens
+                .iter()
+                .any(|t| !matches!(t.form, Form::Batch(_)) || t.len() != self.blocks)
             || first > self.rows
             || count > self.rows - first
             || arm_reference()
@@ -475,7 +599,7 @@ impl Q4kMatrix {
                     x.count,
                     self.blocks * BLOCK,
                 );
-                for (r, row) in kernel_wide(groups, &x.blocks).iter().enumerate() {
+                for (r, row) in kernel_wide(groups, x.batch()).iter().enumerate() {
                     if base + r < first || base + r >= end {
                         continue;
                     }
@@ -546,7 +670,7 @@ mod tests {
                     let got: Vec<Vec<u32>> = m
                         .groups
                         .chunks_exact(blocks)
-                        .flat_map(|g| reference_wide(g, &a[0].blocks))
+                        .flat_map(|g| reference_wide(g, a[0].batch()))
                         .take(rows)
                         .map(|r| r[..n].iter().map(|v| v.to_bits()).collect())
                         .collect();
@@ -603,14 +727,14 @@ mod tests {
                 let m = Q4kMatrix::new(&data, stride).unwrap();
                 for g in m.groups.chunks_exact(blocks) {
                     assert_eq!(
-                        kernel_wide(g, &a.blocks).map(|r| r.map(f32::to_bits)),
-                        reference_wide(g, &a.blocks).map(|r| r.map(f32::to_bits))
+                        kernel_wide(g, a.batch()).map(|r| r.map(f32::to_bits)),
+                        reference_wide(g, a.batch()).map(|r| r.map(f32::to_bits))
                     );
                 }
                 for (r, row) in data.chunks_exact(stride).enumerate() {
                     let mut want = [0.; TOKENS];
                     PackedK::dot_tokens(&x, Kind::Q4K, row, &mut want).unwrap();
-                    let got = kernel_wide(&m.groups[r / 8 * blocks..][..blocks], &a.blocks);
+                    let got = kernel_wide(&m.groups[r / 8 * blocks..][..blocks], a.batch());
                     assert_eq!(got[r % 8].map(f32::to_bits), want.map(f32::to_bits));
                 }
             }
@@ -660,15 +784,18 @@ mod tests {
                     .map(|r| r[0])
                     .collect();
                 let m = Q4kMatrix::new(&data, stride).unwrap();
-                let one = Q4kTokens::new(&x[..1]).unwrap();
+                let forms = [
+                    Q4kTokens::new(&x[..1]).unwrap(),
+                    Q4kTokens::single(&x[0]).unwrap(),
+                ];
                 assert_eq!(
                     Q4kMatrix::required(rows, stride),
                     Some(rows.div_ceil(8) * blocks * size_of::<Wide>())
                 );
-                for first in 0..=rows {
+                for (first, one) in (0..=rows).flat_map(|f| forms.iter().map(move |o| (f, o))) {
                     for count in 0..=rows - first {
                         let mut got = Vec::new();
-                        m.dot_one(&one, first, count, |i, v| {
+                        m.dot_one(one, first, count, |i, v| {
                             assert_eq!(i, got.len());
                             got.push(v.to_bits());
                         })
@@ -695,7 +822,7 @@ mod tests {
             for rows in [1, 9, 17] {
                 let data = weights(rows, blocks);
                 let m = Q4kMatrix::new(&data, stride).unwrap();
-                let one = Q4kTokens::new(&x[..1]).unwrap();
+                let one = Q4kTokens::single(&x[0]).unwrap();
                 let mut got = vec![0u32; rows];
                 m.dot_one(&one, 0, rows, |i, v| got[i] = v.to_bits())
                     .unwrap();
@@ -730,5 +857,60 @@ mod tests {
         let [one, ..] = x;
         let [two, ..] = tokens(2);
         assert!(Q4kTokens::new(&[one, two]).is_err());
+    }
+
+    #[test]
+    fn portable_one_token_kernel_matches_wide_kernel_and_sdot_matches_it() {
+        for blocks in [1, 3, 7] {
+            let x = tokens(blocks);
+            let wide = Q4kTokens::new(&x[..1]).unwrap();
+            let one = Q4kTokens::single(&x[0]).unwrap();
+            let Form::One(one_blocks) = &one.form else {
+                panic!()
+            };
+            for fill in [None, Some(0xff), Some(0)] {
+                // Nine rows leave seven padded ones in the second group.
+                let mut data = weights(9, blocks);
+                if let Some(fill) = fill {
+                    for b in data.as_chunks_mut::<BLOCK>().0 {
+                        b[4..].fill(fill);
+                    }
+                }
+                let m = Q4kMatrix::new(&data, blocks * BLOCK).unwrap();
+                for g in m.groups.chunks_exact(blocks) {
+                    let want = reference_wide(g, wide.batch()).map(|r| r[0].to_bits());
+                    assert_eq!(reference_one(g, one_blocks).map(f32::to_bits), want);
+                    // Dispatches to SDOT on a phone, so this is the cross check.
+                    assert_eq!(kernel_one(g, one_blocks).map(f32::to_bits), want);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn sdot_one_token_matches_smmla_tile_and_dot() {
+        if !dotprod() || !i8mm() || arm_reference() {
+            return;
+        }
+        for blocks in [1, 3, 7] {
+            let x = tokens(blocks);
+            let stride = blocks * BLOCK;
+            let data = weights(17, blocks);
+            let m = Q4kMatrix::new(&data, stride).unwrap();
+            let (wide, one) = (
+                Q4kTokens::new(&x[..1]).unwrap(),
+                Q4kTokens::single(&x[0]).unwrap(),
+            );
+            let mut got = [0u32; 17];
+            m.dot_one(&one, 0, 17, |i, v| got[i] = v.to_bits()).unwrap();
+            let mut tile = [0u32; 17];
+            m.dot_one(&wide, 0, 17, |i, v| tile[i] = v.to_bits())
+                .unwrap();
+            assert_eq!(got, tile);
+            for (row, bits) in data.chunks_exact(stride).zip(got) {
+                assert_eq!(x[0].dot(Kind::Q4K, row).unwrap().to_bits(), bits);
+            }
+        }
     }
 }

@@ -81,6 +81,14 @@ pub(super) struct Reader {
     q4_repack: bool,
     /// `ML2_REPACK_ONCE=1` on top of that: decode reads the repacked copies.
     q4_once: bool,
+    /// `ML2_REPACK_MIN_TOKENS`: prompt tokens a request needs before it builds
+    /// repacked copies. 0 builds for every request.
+    pub(super) repack_min: usize,
+    /// Whether this request may build repacked copies. Existing ones are
+    /// always usable.
+    pub(super) repack_open: bool,
+    /// Prompt tokens evaluated so far by the current request.
+    pub(super) prefilled: usize,
     /// File ranges `[start, end)` whose original bytes were released from
     /// `resident` because a repacked copy replaces them. Sorted, disjoint.
     holes: Vec<(usize, usize)>,
@@ -106,6 +114,24 @@ impl Reader {
     }
     pub(super) fn resident_rows(&self, s: Span) -> Result<&[u8], String> {
         span_bytes(&self.resident, &self.holes, s).ok_or_else(|| "short matrix".into())
+    }
+    /// Whether the matrix may use a repacked copy: this request qualifies, or
+    /// the copy is already resident.
+    fn panel_ok(&self, s: Span) -> bool {
+        self.repack_open || self.panels.contains(s.start)
+    }
+    /// Count prompt tokens of the current request. True when this call opens
+    /// repacking, so the caller may release the originals now.
+    pub(super) fn admit_prefill(&mut self, tokens: usize, counted: bool) -> bool {
+        if self.repack_open || !counted {
+            return false;
+        }
+        self.prefilled += tokens;
+        if self.prefilled < self.repack_min {
+            return false;
+        }
+        self.repack_open = true;
+        self.panels.enabled() && !self.resident.is_empty()
     }
     /// Panels that stand in for released bytes must stay. If the budget
     /// dropped one, the retained buffer cannot serve it, so it goes too and
@@ -212,6 +238,9 @@ impl Reader {
             panels: Default::default(),
             q4_repack: quant::q4_repack_enabled(),
             q4_once: quant::q4_repack_once_enabled(),
+            repack_min: super::repack::min_tokens_from_env(),
+            repack_open: super::repack::min_tokens_from_env() == 0,
+            prefilled: 0,
             holes: Vec::new(),
             jobs,
             done,
@@ -269,6 +298,8 @@ impl Reader {
         self.bytes = 0;
         self.reads = 0;
         self.prefetched = 0;
+        self.repack_open = self.repack_min == 0;
+        self.prefilled = 0;
         Ok(())
     }
     pub fn rows(
@@ -294,16 +325,16 @@ impl Reader {
         if x.len() != s.cols {
             return Err("projection width mismatch".into());
         }
-        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q4K {
+        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q4K && self.panel_ok(s) {
             let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
             if let Some(matrix) = self.panels.get_q4k(s, source) {
-                let token = quant::Q4kTokens::new(&[quant::PackedK::new(x)?])?;
+                let token = quant::Q4kTokens::single(&quant::PackedK::new(x)?)?;
                 return matrix
                     .dot_one(&token, 0, s.rows, consume)
                     .map_err(String::from);
             }
         }
-        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q6K {
+        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q6K && self.panel_ok(s) {
             let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
             if let Some(matrix) = self.panels.get_q6k(s, source) {
                 let token = quant::Q6kTokens::single(&quant::PackedK::new(x)?)?;
@@ -475,6 +506,7 @@ impl Reader {
                     && self.q4_once
                     && s.kind == $kind
                     && self.panels.enabled()
+                    && self.panel_ok(s)
                 {
                     let start = self.timer.start();
                     let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
@@ -517,7 +549,7 @@ impl Reader {
             };
         }
         resident_one!(Kind::Q4K, get_q4k, quant::Q4kMatrix, |p| {
-            quant::Q4kTokens::new(std::slice::from_ref(p))
+            quant::Q4kTokens::single(p)
         });
         resident_one!(
             Kind::Q6K,
@@ -764,8 +796,11 @@ impl Reader {
                 let mut interleaved6 = None;
                 for (s, out) in spans.into_iter().zip(outputs) {
                     let started = self.timer.start();
-                    let q4 =
-                        self.q4_repack && batched && s.kind == Kind::Q4K && packed.len() >= TOKENS;
+                    let q4 = self.q4_repack
+                        && batched
+                        && s.kind == Kind::Q4K
+                        && packed.len() >= TOKENS
+                        && self.panel_ok(s);
                     if q4
                         && !self.ggml_repack
                         && let Some(tokens) = KTokens::k_tokens(packed)
@@ -821,8 +856,11 @@ impl Reader {
                         continue;
                     }
                     // Q6_K matrices take the same route with their own copies.
-                    let q6 =
-                        self.q4_repack && batched && s.kind == Kind::Q6K && packed.len() >= TOKENS;
+                    let q6 = self.q4_repack
+                        && batched
+                        && s.kind == Kind::Q6K
+                        && packed.len() >= TOKENS
+                        && self.panel_ok(s);
                     if q6
                         && !self.ggml_repack
                         && let Some(tokens) = KTokens::k_tokens(packed)
@@ -1268,6 +1306,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repack_min_tokens_builds_copies_only_for_long_prompts_and_keeps_bits() {
+        let (rows, blocks) = (21, 3);
+        let cols = 256 * blocks;
+        let stride = blocks * 144;
+        let mut spans = [Span {
+            start: 0,
+            rows,
+            cols,
+            stride,
+            kind: Kind::Q4K,
+        }; 2];
+        let mut data = Vec::new();
+        for span in &mut spans {
+            span.start = data.len();
+            for i in 0..rows * blocks {
+                let mut block: Vec<u8> = (0..144)
+                    .map(|j| (((i * 144 + j) as u32).wrapping_mul(2654435761) >> 24) as u8)
+                    .collect();
+                block[..4].copy_from_slice(&[(i % 251) as u8, 0x2c, i as u8, 0x21]);
+                data.extend(block);
+            }
+        }
+        let q4 = quant::Q4kMatrix::required(rows, stride).unwrap();
+        let q4_source = rows * stride;
+        let inputs: Vec<Vec<f32>> = (0..8)
+            .map(|t| {
+                (0..cols)
+                    .map(|i| ((i * 31 + t * 17) % 97) as f32 / 13. - 3.)
+                    .collect()
+            })
+            .collect();
+        let mut pool = Pool::new(Parallelism {
+            threads: 2,
+            multi_token_kernel: true,
+            split_decode: true,
+            ..Parallelism::from(CpuSettings::default())
+        });
+        let run = |r: &mut Reader, pool: &mut Pool| -> Vec<u32> {
+            let mut out = vec![vec![0.; rows]; inputs.len()];
+            let mut up = vec![vec![0.; rows]; 1];
+            r.project_batch(pool, spans[0], &inputs, &mut out, |_, v| v)
+                .unwrap();
+            r.project_batch(pool, spans[1], &inputs[..1], &mut up, |_, v| v)
+                .unwrap();
+            out.iter()
+                .chain(&up)
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let fresh = |once: bool, min: usize| {
+            let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+            assert!(
+                r.retain_cancellable(data.len(), &AtomicBool::new(false))
+                    .unwrap()
+            );
+            r.q4_repack = true;
+            r.q4_once = once;
+            r.repack_min = min;
+            r.panels.configure(4 * q4);
+            r.panels.begin(Some(u64::MAX), 0);
+            r.begin_request().unwrap();
+            r
+        };
+        let want = run(&mut fresh(false, 0), &mut pool);
+        for once in [false, true] {
+            let mut r = fresh(once, 48);
+            let full = r.resident.len();
+            // Prefill builds the first matrix; ONCE decode also builds the second.
+            let copies = if once { 2 * q4 } else { q4 };
+            // Short prompt: no copies, originals stay, same bits.
+            assert!(!r.admit_prefill(7, true));
+            assert_eq!(run(&mut r, &mut pool), want);
+            assert_eq!(r.panels.bytes(), 0);
+            assert_eq!(r.resident.len(), full);
+            // Generated tokens do not count toward the threshold.
+            assert!(!r.admit_prefill(1, false));
+            assert_eq!(r.prefilled, 7);
+            // Reaching the threshold opens it; only then may originals go.
+            assert!(r.admit_prefill(41, true));
+            if once {
+                r.release_q4k(&spans).unwrap();
+                assert_eq!(r.resident.len(), full - 2 * q4_source);
+            }
+            assert_eq!(run(&mut r, &mut pool), want);
+            assert_eq!(r.panels.bytes(), copies);
+            // Next request is short: copies stand, are reused, not rebuilt.
+            r.begin_request().unwrap();
+            assert!(!r.repack_open);
+            assert!(!r.admit_prefill(3, true));
+            assert_eq!(run(&mut r, &mut pool), want);
+            assert_eq!(r.panels.bytes(), copies);
+            assert_eq!(r.holes.len(), if once { 2 } else { 0 });
+        }
+        // Threshold 0 behaves as before: open from the start.
+        let r = fresh(false, 0);
+        assert!(r.repack_open);
     }
 
     #[test]
