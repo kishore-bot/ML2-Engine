@@ -1,10 +1,64 @@
 //! ARM NEON, DOTPROD and I8MM for GGUF projections, keeping the reference's
 //! float operations and their order.
 pub(super) mod q5;
+pub(super) mod q6_repack;
 pub(super) mod repack;
 use super::packed::{Block, arm_reference, reference_affine};
-use crate::cpu::decode_half;
+use crate::cpu::{decode_half, decode_half_pair_hw};
 use std::arch::{aarch64::*, asm};
+use std::sync::OnceLock;
+
+// Opt-in software prefetch for the single-token Q4_K/Q6_K weight streams.
+//   ML2_PREFETCH_BYTES=<n>  distance ahead of the block being read; 0 or unset
+//                           selects the unchanged kernels (const-generic off).
+//   ML2_PREFETCH_LEVEL=1|2  `prfm pldl1strm` or `pldl2strm` (default 2).
+// Read once into a static. Prefetch never changes results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Prefetch {
+    pub(super) bytes: usize,
+    pub(super) level: u8,
+}
+
+pub(super) const NO_PF: Prefetch = Prefetch { bytes: 0, level: 2 };
+
+pub(super) fn parse_prefetch(bytes: Option<&str>, level: Option<&str>) -> Option<Prefetch> {
+    let bytes = bytes?.trim().parse::<usize>().ok().filter(|&n| n > 0)?;
+    let level = if level.map(str::trim) == Some("1") {
+        1
+    } else {
+        2
+    };
+    Some(Prefetch { bytes, level })
+}
+
+pub(super) fn prefetch() -> Option<Prefetch> {
+    static CONFIG: OnceLock<Option<Prefetch>> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        parse_prefetch(
+            std::env::var("ML2_PREFETCH_BYTES").ok().as_deref(),
+            std::env::var("ML2_PREFETCH_LEVEL").ok().as_deref(),
+        )
+    })
+}
+
+/// Prefetch every 64-byte line of a `len`-byte block `p + bytes`. The address
+/// is only computed, never dereferenced, so running past the buffer is safe.
+#[inline(always)]
+pub(super) fn prefetch_lines(p: *const u8, len: usize, c: Prefetch) {
+    for off in (0..len).step_by(64) {
+        let a = p.wrapping_add(c.bytes + off);
+        // SAFETY: PRFM is a hint and cannot fault on any address.
+        unsafe {
+            if c.level == 1 {
+                asm!("prfm pldl1strm, [{a}]", a = in(reg) a,
+                     options(nostack, readonly, preserves_flags));
+            } else {
+                asm!("prfm pldl2strm, [{a}]", a = in(reg) a,
+                     options(nostack, readonly, preserves_flags));
+            }
+        }
+    }
+}
 
 // Group signed products into the same four lanes with or without SDOT.
 // SAFETY: the caller must check NEON and, when SDOT is true, DOTPROD.
@@ -165,15 +219,50 @@ unsafe fn affine_add<const MODE: u8>(mut z: int32x4_t, q: uint8x16_t, x: int8x16
     }
 }
 
+/// All eight (scale, min) pairs of a Q4_K/Q5_K header (`s` is bytes 4..16) in
+/// 12 scalar operations. Byte g of each result is what `scale_min(s, g)`
+/// returns in `.0` (scales) and `.1` (mins).
 #[inline(always)]
-unsafe fn affine_row<const WIDTH: usize, const MODE: u8>(row: &[[u8; WIDTH]], x: &[Block]) -> f32 {
+pub(super) fn scale_min_all(s: &[u8]) -> (u64, u64) {
+    let w = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+    let (t0, t1, t2) = (w(0), w(4), w(8));
+    const LOW6: u32 = 0x3f3f_3f3f;
+    const LOW4: u32 = 0x0f0f_0f0f;
+    const TOP2: u32 = 0x0303_0303;
+    let scales = u64::from(t0 & LOW6) | u64::from((t2 & LOW4) | (((t0 >> 6) & TOP2) << 4)) << 32;
+    let mins =
+        u64::from(t1 & LOW6) | u64::from(((t2 >> 4) & LOW4) | (((t1 >> 6) & TOP2) << 4)) << 32;
+    (scales, mins)
+}
+
+/// Sum over the eight groups of min * activation sum, exact in any order.
+#[inline(always)]
+pub(super) unsafe fn min_dot(mins: u64, sums: &[i32; 8]) -> i32 {
+    unsafe {
+        let m = vmovl_u8(vcreate_u8(mins));
+        let lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(m)));
+        let hi = vreinterpretq_s32_u32(vmovl_high_u16(m));
+        let low = vmulq_s32(lo, vld1q_s32(sums.as_ptr()));
+        vaddvq_s32(vmlaq_s32(low, hi, vld1q_s32(sums.as_ptr().add(4))))
+    }
+}
+
+#[inline(always)]
+unsafe fn affine_row<const WIDTH: usize, const MODE: u8, const PF: bool>(
+    row: &[[u8; WIDTH]],
+    x: &[Block],
+    pf: Prefetch,
+) -> f32 {
     const { assert!(WIDTH == 144 || WIDTH == 176) }
     let baseline = arm_reference();
     let (mut acc, mut offset) = (0f32, 0f32);
     for (b, x) in row.iter().zip(x) {
+        if PF {
+            prefetch_lines(b.as_ptr(), WIDTH, pf);
+        }
         // Each plane contains the low nibbles for two groups. Q5_K
         // adds one 32-byte bitmap after the header, one bit per group.
-        let mut min = 0i32;
+        let (scales, mins) = scale_min_all(&b[4..16]);
         // SAFETY: the low planes occupy the final 128 bytes. Bitmap
         // loads stay in 16..48 and each group consumes 32 activations.
         let total = unsafe {
@@ -182,8 +271,7 @@ unsafe fn affine_row<const WIDTH: usize, const MODE: u8>(row: &[[u8; WIDTH]], x:
                 let low = [0, 16].map(|h| vld1q_u8(b.as_ptr().add(WIDTH - 128 + plane * 32 + h)));
                 for half in 0..2 {
                     let g = 2 * plane + half;
-                    let (sc, m) = super::scale_min(&b[4..16], g);
-                    min += i32::from(m) * x.sums[g];
+                    let sc = (scales >> (8 * g)) as u8;
                     let mut lanes = vdupq_n_s32(0);
                     for (j, raw) in low.into_iter().enumerate() {
                         let mut q = if half == 0 {
@@ -205,31 +293,37 @@ unsafe fn affine_row<const WIDTH: usize, const MODE: u8>(row: &[[u8; WIDTH]], x:
             }
             vaddvq_s32(total)
         };
+        // SAFETY: sums holds eight integers.
+        let min = unsafe { min_dot(mins, &x.sums) };
+        let (d, dmin) = decode_half_pair_hw(&b[..4]);
         // Bound: 256*31*127*63 fits i32. Retain the scalar FMA order.
         if baseline {
-            acc = reference_affine(
-                WIDTH == 144,
-                acc,
-                decode_half([b[0], b[1]]) * x.scale,
-                decode_half([b[2], b[3]]) * x.scale,
-                total,
-                min,
-            );
+            acc = reference_affine(WIDTH == 144, acc, d * x.scale, dmin * x.scale, total, min);
             continue;
         }
-        offset = (decode_half([b[2], b[3]]) * x.scale).mul_add(min as f32, offset);
-        acc = (decode_half([b[0], b[1]]) * x.scale).mul_add(total as f32, acc);
+        offset = (dmin * x.scale).mul_add(min as f32, offset);
+        acc = (d * x.scale).mul_add(total as f32, acc);
     }
     acc - offset
 }
 
 #[target_feature(enable = "neon,i8mm")]
 unsafe fn affine_i8mm<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
-    unsafe { affine_row::<W, I8MM>(row, x) }
+    unsafe {
+        match prefetch() {
+            None => affine_row::<W, I8MM, false>(row, x, NO_PF),
+            Some(pf) => affine_row::<W, I8MM, true>(row, x, pf),
+        }
+    }
 }
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn affine_sdot<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
-    unsafe { affine_row::<W, DOT>(row, x) }
+    unsafe {
+        match prefetch() {
+            None => affine_row::<W, DOT, false>(row, x, NO_PF),
+            Some(pf) => affine_row::<W, DOT, true>(row, x, pf),
+        }
+    }
 }
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
@@ -240,7 +334,7 @@ pub(super) unsafe fn affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32
         } else if crate::arm_isa::capabilities().dotprod {
             affine_sdot(row, x)
         } else {
-            affine_row::<W, NEON>(row, x)
+            affine_row::<W, NEON, false>(row, x, NO_PF)
         }
     }
 }
@@ -269,11 +363,10 @@ pub(super) unsafe fn q4k_tokens<const N: usize>(
     let mut offset = [0f32; N];
     for (i, b) in row.iter().enumerate() {
         let tokens: [&Block; N] = std::array::from_fn(|t| &x[t][i]);
-        let pairs: [(u8, u8); 8] = std::array::from_fn(|g| super::scale_min(&b[4..16], g));
-        let mins: [i32; 8] = std::array::from_fn(|g| i32::from(pairs[g].1));
+        let (scales, mins) = scale_min_all(&b[4..16]);
         // Group sums times their scales. At most 256 * 15 * 127 * 63.
         let mut totals = [vdupq_n_s32(0); N];
-        for (plane, two) in pairs.as_chunks::<2>().0.iter().enumerate() {
+        for plane in 0..4 {
             // SAFETY: four 32-byte planes follow the 16-byte header, and each
             // holds two groups of 32 activations of a 256-value block.
             unsafe {
@@ -282,7 +375,8 @@ pub(super) unsafe fn q4k_tokens<const N: usize>(
                 let high = raw.map(|r| vreinterpretq_s8_u8(vshrq_n_u8::<4>(r)));
                 for (total, token) in totals.iter_mut().zip(tokens) {
                     let a = token.values.as_ptr().add(plane * 64);
-                    for (g, (q, &(scale, _))) in [low, high].iter().zip(two).enumerate() {
+                    for (g, q) in [low, high].iter().enumerate() {
+                        let scale = (scales >> (8 * (2 * plane + g))) as u8;
                         let mut lanes = vdupq_n_s32(0);
                         lanes = integer_add(lanes, q[0], vld1q_s8(a.add(32 * g)));
                         lanes = integer_add(lanes, q[1], vld1q_s8(a.add(32 * g + 16)));
@@ -291,9 +385,12 @@ pub(super) unsafe fn q4k_tokens<const N: usize>(
                 }
             }
         }
-        let (d, dmin) = (decode_half([b[0], b[1]]), decode_half([b[2], b[3]]));
-        // SAFETY: both arrays hold eight integers.
-        let min = unsafe { [vld1q_s32(mins.as_ptr()), vld1q_s32(mins.as_ptr().add(4))] };
+        let (d, dmin) = decode_half_pair_hw(&b[..4]);
+        let m = vmovl_u8(vcreate_u8(mins));
+        let min = [
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(m))),
+            vreinterpretq_s32_u32(vmovl_high_u16(m)),
+        ];
         for t in 0..N {
             let token = tokens[t];
             let min_sum = unsafe {
@@ -326,6 +423,134 @@ pub(super) unsafe fn q4k_tokens<const N: usize>(
 mod tests {
     use super::*;
 
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn pf_sdot(w: &[[u8; 176]], x: &[Block], pf: Prefetch) -> f32 {
+        unsafe { affine_row::<176, DOT, true>(w, x, pf) }
+    }
+    #[target_feature(enable = "neon,i8mm")]
+    unsafe fn pf_i8mm(w: &[[u8; 176]], x: &[Block], pf: Prefetch) -> f32 {
+        unsafe { affine_row::<176, I8MM, true>(w, x, pf) }
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn packed_scale_min_matches_scale_min() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..20_000 {
+            let bytes: [u8; 12] = std::array::from_fn(|_| xorshift(&mut rng) as u8);
+            let (scales, mins) = scale_min_all(&bytes);
+            for g in 0..8 {
+                let (s, m) = super::super::scale_min(&bytes, g);
+                assert_eq!(((scales >> (8 * g)) as u8, (mins >> (8 * g)) as u8), (s, m));
+            }
+        }
+    }
+
+    // Plain integer and float reference for Q4_K (144) and Q5_K (176).
+    fn scalar_affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32 {
+        let (mut acc, mut offset) = (0f32, 0f32);
+        for (b, x) in row.iter().zip(x) {
+            let (mut total, mut min) = (0i32, 0i32);
+            for g in 0..8 {
+                let (sc, m) = super::super::scale_min(&b[4..16], g);
+                min += i32::from(m) * x.sums[g];
+                let mut sum = 0i32;
+                for k in 0..32 {
+                    let byte = b[W - 128 + 32 * (g / 2) + k];
+                    let mut q = (byte >> (4 * (g % 2))) & 15;
+                    if W == 176 {
+                        q |= ((b[16 + k] >> g) & 1) << 4;
+                    }
+                    sum += i32::from(q) * i32::from(x.values[32 * g + k]);
+                }
+                total += i32::from(sc) * sum;
+            }
+            offset = (decode_half([b[2], b[3]]) * x.scale).mul_add(min as f32, offset);
+            acc = (decode_half([b[0], b[1]]) * x.scale).mul_add(total as f32, acc);
+        }
+        acc - offset
+    }
+
+    fn random_blocks(rng: &mut u64, n: usize) -> Vec<Block> {
+        (0..n)
+            .map(|_| {
+                let values: [i8; 256] = std::array::from_fn(|_| xorshift(rng) as i8);
+                Block {
+                    values,
+                    scale: (xorshift(rng) % 1000 + 1) as f32 / 4099.,
+                    sums: std::array::from_fn(|i| {
+                        values[i * 32..][..32].iter().copied().map(i32::from).sum()
+                    }),
+                    halves: std::array::from_fn(|i| {
+                        values[i * 16..][..16].iter().copied().map(i16::from).sum()
+                    }),
+                }
+            })
+            .collect()
+    }
+
+    // Finite FP16 headers, including subnormals and both signs.
+    fn random_row<const W: usize>(rng: &mut u64, n: usize) -> Vec<[u8; W]> {
+        (0..n)
+            .map(|_| {
+                let mut b: [u8; W] = std::array::from_fn(|_| xorshift(rng) as u8);
+                b[1] &= 0xb3;
+                b[3] &= 0xb3;
+                b
+            })
+            .collect()
+    }
+
+    #[test]
+    fn affine_kernels_match_scalar_on_random_data() {
+        if !crate::arm_isa::capabilities().neon || arm_reference() {
+            return;
+        }
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        for n in [1, 2, 3, 5, 7, 13] {
+            let x = random_blocks(&mut rng, n);
+            let r4 = random_row::<144>(&mut rng, n);
+            let r5 = random_row::<176>(&mut rng, n);
+            // SAFETY: NEON verified; rows and activations hold n blocks.
+            unsafe {
+                assert_eq!(
+                    affine(&r4, &x).to_bits(),
+                    scalar_affine(&r4, &x).to_bits(),
+                    "q4 n={n}"
+                );
+                assert_eq!(
+                    affine(&r5, &x).to_bits(),
+                    scalar_affine(&r5, &x).to_bits(),
+                    "q5 n={n}"
+                );
+                assert_eq!(
+                    affine_row::<144, NEON, false>(&r4, &x, NO_PF).to_bits(),
+                    scalar_affine(&r4, &x).to_bits()
+                );
+                if crate::arm_isa::capabilities().dotprod {
+                    assert_eq!(
+                        affine_sdot(&r4, &x).to_bits(),
+                        scalar_affine(&r4, &x).to_bits()
+                    );
+                    let two = [x.as_slice(), x.as_slice()];
+                    let (acc, offset) = q4k_tokens::<2>(&r4, two);
+                    let got = super::super::packed::finish(acc[1], offset[1]);
+                    assert_eq!(
+                        got.to_bits(),
+                        scalar_affine(&r4, &x).to_bits(),
+                        "tokens n={n}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn affine_variants_match_neon() {
         let dot = crate::arm_isa::capabilities().dotprod;
@@ -354,7 +579,26 @@ mod tests {
         });
         // SAFETY: only execute extensions reported by this CPU.
         unsafe {
-            let expected = affine_row::<176, NEON>(&weights, &activations).to_bits();
+            let expected = affine_row::<176, NEON, false>(&weights, &activations, NO_PF).to_bits();
+            let narrow: [[u8; 144]; 3] =
+                std::array::from_fn(|k| std::array::from_fn(|i| weights[k][i]));
+            let narrow_expected =
+                affine_row::<144, NEON, false>(&narrow, &activations, NO_PF).to_bits();
+            for (bytes, level) in [(512, 1), (512, 2), (64, 2), (1 << 20, 2)] {
+                let pf = Prefetch { bytes, level };
+                let r = affine_row::<176, NEON, true>(&weights, &activations, pf);
+                assert_eq!(r.to_bits(), expected);
+                let r = affine_row::<144, NEON, true>(&narrow, &activations, pf);
+                assert_eq!(r.to_bits(), narrow_expected);
+                if dot {
+                    let r = pf_sdot(&weights, &activations, pf);
+                    assert_eq!(r.to_bits(), expected);
+                }
+                if i8mm {
+                    let r = pf_i8mm(&weights, &activations, pf);
+                    assert_eq!(r.to_bits(), expected);
+                }
+            }
             if dot {
                 assert_eq!(affine_sdot(&weights, &activations).to_bits(), expected);
             }

@@ -8,6 +8,7 @@ use profile::RequestProfile;
 pub mod trace;
 pub use planning::MemoryPolicy;
 pub mod sampling;
+pub mod speculate;
 pub mod tuning;
 pub use config::Config;
 use control::Control;
@@ -127,6 +128,14 @@ pub struct Session {
     prefix: Option<SavedPrefix>,
     reused_tokens: usize,
 }
+/// Decode-phase width from `ML2_DECODE_THREADS`. Zero, unparsable or above
+/// the session budget leaves the full width.
+fn decode_threads(value: Option<&str>, threads: usize) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=threads).contains(n))
+        .unwrap_or(threads)
+}
 impl Session {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
         Self::open_with_kernels(path, config, Kernels::for_host(config.threads))
@@ -175,7 +184,13 @@ impl Session {
             control,
             tuning: tuning::Cache::default(),
             last_profile: None,
-            phase_threads: [config.threads; 2],
+            phase_threads: [
+                config.threads,
+                decode_threads(
+                    std::env::var("ML2_DECODE_THREADS").ok().as_deref(),
+                    config.threads,
+                ),
+            ],
             prefix_reuse: false,
             prefix: None,
             reused_tokens: 0,
@@ -439,6 +454,14 @@ impl Session {
             .map(|ms| ms * 1_000_000);
         let mut hint = None;
         let mut tried_hint = false;
+        // Prompt-lookup drafting needs exact KV rollback and greedy decoding.
+        let spec = if FIXED || !ctx.can_rewind() {
+            0
+        } else {
+            speculate::parse(std::env::var("ML2_SPEC_NGRAM").ok().as_deref())
+        };
+        let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
+        let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
         let mut pending = None;
         if record {
             ctx.record_prefix();
@@ -491,9 +514,30 @@ impl Session {
             };
             let token = pending.take();
             let end = (offset + budget.batch.min(batch)).min(ids.len());
+            // Copy drafts from earlier text. The verify pass emits at most
+            // drafts + 1 tokens, which must fit the limit and the context.
+            let drafts = match token {
+                Some(_) if spec > 0 => {
+                    let room = ctx.room().saturating_sub(1).min(limit - generated - 1);
+                    speculate::draft(&hist, spec.min(room))
+                }
+                _ => Vec::new(),
+            };
+            let base = ctx.position();
+            let mut verified: Vec<usize> = Vec::new();
             let mut step = || -> Result<Option<usize>, Error> {
                 if let Some(id) = token {
-                    ctx.evaluate(&[id])?;
+                    if drafts.is_empty() {
+                        ctx.evaluate(&[id])?;
+                    } else {
+                        let mut fed = vec![id];
+                        fed.extend_from_slice(&drafts);
+                        verified = ctx.verify(&fed).map_err(|message| match message.as_str() {
+                            "invalid logits" => Error::InvalidLogits,
+                            _ => Error::Model(message),
+                        })?;
+                        return Ok(verified.first().copied());
+                    }
                 } else if end < ids.len() {
                     ctx.append_prefix(&ids[offset..end])?;
                     return Ok(None);
@@ -532,27 +576,53 @@ impl Session {
                     p.prefill_kernels.merge(&ctx.take_dispatch());
                 }
             }
-            check()?;
-            if self.vocab.is_end(id) {
-                ended = true;
+            // Keep the drafts the verify pass agrees with, plus its own token
+            // after them, and discard KV state for the rest.
+            let mut emitted = vec![id];
+            if !drafts.is_empty() {
+                let m = speculate::accepted(&drafts, &verified);
+                passes += 1;
+                drafted += drafts.len();
+                kept += m;
+                emitted = verified[..=m].to_vec();
+                if m < drafts.len() {
+                    ctx.rewind(base + m + 1)?;
+                }
+            }
+            for id in emitted {
+                check()?;
+                if self.vocab.is_end(id) {
+                    ended = true;
+                    break;
+                }
+                let piece = self
+                    .vocab
+                    .piece(id)
+                    .ok_or(Error::Invalid("missing token piece"))?;
+                first_token.get_or_insert_with(|| start.elapsed());
+                let delivery = profile.as_ref().map(|_| Instant::now());
+                if !sink(id, piece) {
+                    return Err(Error::Cancelled);
+                }
+                if let (Some(p), Some(begin)) = (&mut profile, delivery) {
+                    p.sink += begin.elapsed();
+                }
+                generated += 1;
+                let id = i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?;
+                if spec > 0 {
+                    hist.push(id);
+                }
+                pending = (generated < limit).then_some(id);
+                if generated >= limit {
+                    break;
+                }
+            }
+            if ended {
                 break;
             }
-            let piece = self
-                .vocab
-                .piece(id)
-                .ok_or(Error::Invalid("missing token piece"))?;
-            first_token.get_or_insert_with(|| start.elapsed());
-            let delivery = profile.as_ref().map(|_| Instant::now());
-            if !sink(id, piece) {
-                return Err(Error::Cancelled);
-            }
-            if let (Some(p), Some(begin)) = (&mut profile, delivery) {
-                p.sink += begin.elapsed();
-            }
-            generated += 1;
-            if generated < limit {
-                pending = Some(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
-            }
+        }
+        if spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some()) {
+            eprintln!("spec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept}");
         }
         let weight_bytes_read = ctx.weight_bytes_read();
         let decode = ctx.take_profile();
@@ -729,5 +799,19 @@ mod prefix_reuse_tests {
             assert_eq!(session.retained_bytes(), 0);
             assert_eq!(run(&mut session, &base, 4).reused, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_threads_tests {
+    use super::decode_threads;
+    #[test]
+    fn decode_threads_clamp() {
+        assert_eq!(decode_threads(None, 4), 4);
+        assert_eq!(decode_threads(Some("2"), 4), 2);
+        assert_eq!(decode_threads(Some("4"), 4), 4);
+        assert_eq!(decode_threads(Some("0"), 4), 4);
+        assert_eq!(decode_threads(Some("5"), 4), 4);
+        assert_eq!(decode_threads(Some("x"), 4), 4);
     }
 }

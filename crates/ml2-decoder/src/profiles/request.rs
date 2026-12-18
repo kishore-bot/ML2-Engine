@@ -227,6 +227,7 @@ impl Model {
 
     pub fn set_repack_budget(&mut self, bytes: usize) {
         self.reader.panels.configure(bytes);
+        self.reader.sync_release();
     }
 
     pub fn repacked_bytes(&self) -> usize {
@@ -299,6 +300,11 @@ impl Model {
                 available_memory(),
                 workspace.saturating_add(reserve_bytes.max(WEIGHT_HEADROOM)),
             );
+            // With ML2_REPACK_ONCE, the original Q4_K bytes of each matrix
+            // whose repacked copy the budget admits are released here.
+            self.reader.sync_release();
+            let spans = self.plan.projection_spans();
+            self.reader.release_q4k(&spans)?;
         }
         let states = self.fresh_state(context, batch)?;
         self.hot.begin_request();
@@ -382,7 +388,65 @@ impl RequestContext<'_> {
     pub fn append_prefix(&mut self, ids: &[i32]) -> Result<()> {
         self.evaluate_chunk(ids, false)
     }
-    fn evaluate_chunk(&mut self, ids: &[i32], predict: bool) -> Result<()> {
+    /// Largest token batch the context accepts right now.
+    pub fn room(&self) -> usize {
+        self.batch.min(self.context - self.position)
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Whether `rewind` is exact: every layer must be a plain FP16 KV cache.
+    /// Convolution state and compressed pages cannot be undone.
+    pub fn can_rewind(&self) -> bool {
+        self.states
+            .iter()
+            .all(|s| matches!(s, Cache::Attention(c) if !c.compressed()))
+    }
+
+    /// Drop positions at and after `len`, as if they were never evaluated.
+    pub fn rewind(&mut self, len: usize) -> Result<()> {
+        if self.failed || len == 0 || len > self.position || !self.can_rewind() {
+            return Err("cannot rewind this context".into());
+        }
+        for state in &mut self.states {
+            if let Cache::Attention(cache) = state {
+                cache.rewind(len).inspect_err(|_| self.failed = true)?;
+            }
+        }
+        if let Some(row) = self.hidden.take() {
+            self.workspace.recycle(row);
+        }
+        self.scores.clear();
+        self.position = len;
+        Ok(())
+    }
+
+    /// Evaluate `ids` and return the greedy next token after every position.
+    /// Appends all of them to the context; `rewind` discards rejected ones.
+    pub fn verify(&mut self, ids: &[i32]) -> Result<Vec<usize>> {
+        self.load_ids(ids)?;
+        if let Some(row) = self.hidden.take() {
+            self.workspace.recycle(row);
+        }
+        self.scores.clear();
+        let result = self
+            .model
+            .hidden_rows(&self.ids, &mut self.states, &mut self.workspace, ids.len())
+            .and_then(|mut rows| {
+                self.position += ids.len();
+                let tokens = self.model.head_rows(&mut rows);
+                for row in rows {
+                    self.workspace.recycle(row);
+                }
+                tokens
+            });
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn load_ids(&mut self, ids: &[i32]) -> Result<()> {
         if self.failed {
             return Err("context stopped after a model evaluation error".into());
         }
@@ -398,6 +462,11 @@ impl RequestContext<'_> {
                 .ok_or("invalid input token")?;
             self.ids.push(id);
         }
+        Ok(())
+    }
+
+    fn evaluate_chunk(&mut self, ids: &[i32], predict: bool) -> Result<()> {
+        self.load_ids(ids)?;
         if let Some(row) = self.hidden.take() {
             self.workspace.recycle(row);
         }
@@ -519,5 +588,6 @@ impl RequestContext<'_> {
 impl Drop for RequestContext<'_> {
     fn drop(&mut self) {
         self.model.reader.clear_head_scratch();
+        self.model.reader.panels.persist();
     }
 }

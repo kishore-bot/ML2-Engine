@@ -1,8 +1,10 @@
 //! ARM output tiles work directly on pairs of GGUF rows. Interleave
 //! in registers so a model does not need a second resident weight copy.
 use super::super::{packed::finish, scale_min};
-use super::{Block, DOT, NEON, affine_add};
-use crate::cpu::decode_half;
+use super::{
+    Block, DOT, NEON, NO_PF, Prefetch, affine_add, min_dot, prefetch, prefetch_lines, scale_min_all,
+};
+use crate::cpu::{decode_half_hw, decode_half_pair_hw};
 use std::arch::{aarch64::*, asm};
 
 /// Interleave two sixteen-byte vectors as two pairs of eight-byte rows.
@@ -106,8 +108,7 @@ pub(in crate::quant) unsafe fn q4_gemm(rows: [&[[u8; 144]]; 2], x: [&[Block]; 4]
             let totals = unpack(totals);
             let mins = unpack(mins);
             for r in 0..2 {
-                let d = decode_half([b[r][0], b[r][1]]);
-                let m = decode_half([b[r][2], b[r][3]]);
+                let (d, m) = decode_half_pair_hw(&b[r][..4]);
                 acc[r] = vfmaq_f32(acc[r], vmulq_n_f32(scale, d), vcvtq_f32_s32(totals[r]));
                 offset[r] = vfmaq_f32(offset[r], vmulq_n_f32(scale, m), vcvtq_f32_s32(mins[r]));
             }
@@ -129,7 +130,7 @@ pub(in crate::quant) unsafe fn q4_decode(rows: [&[[u8; 144]]; 2], x: &[Block]) -
     for (i, a) in x.iter().enumerate() {
         let b = rows.map(|r| &r[i]);
         let mut totals = [vdupq_n_s32(0); 2];
-        let mut mins = [0i32; 2];
+        let packed = b.map(|v| scale_min_all(&v[4..16]));
         // SAFETY: four 32-byte planes share eight 32-byte activation groups.
         unsafe {
             for plane in 0..4 {
@@ -148,8 +149,7 @@ pub(in crate::quant) unsafe fn q4_decode(rows: [&[[u8; 144]]; 2], x: &[Block]) -
                     let g = plane * 2 + half;
                     let act = [0, 16].map(|h| vld1q_s8(a.values.as_ptr().add(32 * g + h)));
                     for r in 0..2 {
-                        let (scale, min) = scale_min(&b[r][4..16], g);
-                        mins[r] += i32::from(min) * a.sums[g];
+                        let scale = (packed[r].0 >> (8 * g)) as u8;
                         let q = w[r].map(|v| {
                             if half == 0 {
                                 vandq_u8(v, vdupq_n_u8(15))
@@ -165,10 +165,11 @@ pub(in crate::quant) unsafe fn q4_decode(rows: [&[[u8; 144]]; 2], x: &[Block]) -
             }
         }
         for r in 0..2 {
-            let d = decode_half([b[r][0], b[r][1]]);
-            let m = decode_half([b[r][2], b[r][3]]);
+            let (d, m) = decode_half_pair_hw(&b[r][..4]);
+            // SAFETY: sums holds eight integers.
+            let min = unsafe { min_dot(packed[r].1, &a.sums) };
             acc[r] = (d * a.scale).mul_add(vaddvq_s32(totals[r]) as f32, acc[r]);
-            offset[r] = (m * a.scale).mul_add(mins[r] as f32, offset[r]);
+            offset[r] = (m * a.scale).mul_add(min as f32, offset[r]);
         }
     }
     [acc[0] - offset[0], acc[1] - offset[1]]
@@ -255,7 +256,7 @@ pub(in crate::quant) unsafe fn q6_gemm(rows: [&[[u8; 210]]; 2], x: [&[Block]; 4]
                         } else {
                             vmovl_high_s8(scales)
                         };
-                        let weight = decode_half([b[r][208], b[r][209]]);
+                        let weight = decode_half_hw(&b[r][208..]);
                         for t in 0..2 {
                             let select = |v| {
                                 if r == 0 {
@@ -288,36 +289,63 @@ pub(in crate::quant) unsafe fn q6_gemm(rows: [&[[u8; 210]]; 2], x: [&[Block]; 4]
     }
 }
 
+/// Both 16-value halves of one 32-value Q6_K group for every row and token.
+#[inline(always)]
+unsafe fn q6_group<const MODE: u8, const R: usize, const N: usize, const G: usize>(
+    b: &[&[u8; 210]; R],
+    tokens: &[&Block; N],
+    sums: &mut [[[int32x4_t; 2]; N]; R],
+) {
+    // SAFETY: G < 8, so activations at G * 32 + 16 * half stay inside the
+    // 256 values and the scale bytes at 192 + 2 * G + half inside the block.
+    unsafe {
+        for half in 0..2 {
+            let a = tokens.map(|t| vld1q_s8(t.values.as_ptr().add(G * 32 + half * 16)));
+            for (r, w) in b.iter().enumerate() {
+                let q = q6_values(w, G, half);
+                let scale = i32::from(w[192 + 2 * G + half] as i8);
+                for (lanes, &act) in sums[r].iter_mut().zip(a.iter()) {
+                    let dot = affine_add::<MODE>(vdupq_n_s32(0), q, act);
+                    lanes[half] = vmlaq_n_s32(lanes[half], dot, scale);
+                }
+            }
+        }
+    }
+}
+
 /// Dot-product fallback preserves eight independent accumulators.
 #[inline(always)]
-unsafe fn q6<const MODE: u8, const R: usize, const N: usize>(
+unsafe fn q6<const MODE: u8, const R: usize, const N: usize, const PF: bool>(
     rows: [&[[u8; 210]]; R],
     x: [&[Block]; N],
+    pf: Prefetch,
 ) -> [[f32; N]; R] {
     unsafe {
         let baseline = super::arm_reference();
         let mut acc = [[[vdupq_n_f32(0.); 2]; N]; R];
         for i in 0..x[0].len() {
             let b = rows.map(|r| &r[i]);
+            if PF {
+                for w in &b {
+                    prefetch_lines(w.as_ptr(), 210, pf);
+                }
+            }
             let tokens = x.map(|t| &t[i]);
             let mut sums = [[[vdupq_n_s32(0); 2]; N]; R];
             // SAFETY: 128 low bytes, 64 high bytes, 16 signed scale bytes,
             // then 2 FP16 scale bytes. Activations occupy 16 * 16 bytes.
-            for group in 0..8 {
-                for half in 0..2 {
-                    let a = tokens.map(|t| vld1q_s8(t.values.as_ptr().add(group * 32 + half * 16)));
-                    for (r, w) in b.iter().enumerate() {
-                        let q = q6_values(w, group, half);
-                        let scale = i32::from(w[192 + 2 * group + half] as i8);
-                        for (lanes, &act) in sums[r].iter_mut().zip(a.iter()) {
-                            let dot = affine_add::<MODE>(vdupq_n_s32(0), q, act);
-                            lanes[half] = vmlaq_n_s32(lanes[half], dot, scale);
-                        }
-                    }
-                }
-            }
+            // Groups are unrolled so every offset, shift and scale index is a
+            // compile-time constant.
+            q6_group::<MODE, R, N, 0>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 1>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 2>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 3>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 4>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 5>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 6>(&b, &tokens, &mut sums);
+            q6_group::<MODE, R, N, 7>(&b, &tokens, &mut sums);
             for (r, w) in b.iter().enumerate() {
-                let d = decode_half([w[208], w[209]]);
+                let d = decode_half_hw(&w[208..]);
                 let scales = vld1q_s8(w.as_ptr().add(192).cast());
                 let wide = [vmovl_s8(vget_low_s8(scales)), vmovl_high_s8(scales)];
                 for ((acc, lanes), token) in acc[r].iter_mut().zip(sums[r]).zip(tokens) {
@@ -358,7 +386,13 @@ pub(in crate::quant) unsafe fn q6_dot<const R: usize, const N: usize>(
     rows: [&[[u8; 210]]; R],
     x: [&[Block]; N],
 ) -> [[f32; N]; R] {
-    unsafe { q6::<DOT, R, N>(rows, x) }
+    unsafe {
+        match prefetch() {
+            // Prefetch applies to the single-token decode path only.
+            Some(pf) if N == 1 => q6::<DOT, R, N, true>(rows, x, pf),
+            _ => q6::<DOT, R, N, false>(rows, x, NO_PF),
+        }
+    }
 }
 
 #[target_feature(enable = "neon")]
@@ -366,5 +400,44 @@ pub(in crate::quant) unsafe fn q6_neon<const R: usize>(
     rows: [&[[u8; 210]]; R],
     x: &[Block],
 ) -> [[f32; 1]; R] {
-    unsafe { q6::<NEON, R, 1>(rows, [x]) }
+    unsafe { q6::<NEON, R, 1, false>(rows, [x], NO_PF) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q6_prefetch_is_bit_identical() {
+        if !crate::arm_isa::capabilities().neon {
+            return;
+        }
+        let blocks: [Block; 3] = std::array::from_fn(|k| {
+            let values = std::array::from_fn(|i| (((i * 41 + k * 13) % 255) as i16 - 127) as i8);
+            Block {
+                values,
+                scale: (k + 1) as f32 / 79.,
+                sums: std::array::from_fn(|i| {
+                    values[i * 32..][..32].iter().copied().map(i32::from).sum()
+                }),
+                halves: std::array::from_fn(|i| {
+                    values[i * 16..][..16].iter().copied().map(i16::from).sum()
+                }),
+            }
+        });
+        let weights: [[u8; 210]; 3] = std::array::from_fn(|k| {
+            let mut b = std::array::from_fn(|i| (i * 37 + k * 17) as u8);
+            b[208..].copy_from_slice(&[0x9d, 0x2a]);
+            b
+        });
+        // SAFETY: NEON is checked above.
+        unsafe {
+            let expected = q6::<NEON, 1, 1, false>([&weights], [&blocks], NO_PF)[0][0];
+            for (bytes, level) in [(512, 1), (512, 2), (64, 2), (1 << 20, 2)] {
+                let pf = Prefetch { bytes, level };
+                let got = q6::<NEON, 1, 1, true>([&weights], [&blocks], pf)[0][0];
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+    }
 }

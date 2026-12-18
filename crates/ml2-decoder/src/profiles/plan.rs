@@ -38,6 +38,20 @@ pub(super) struct Attention {
 }
 
 impl Plan {
+    /// Every per-layer projection a decode step reads. The embedding is not
+    /// listed: it also serves rows for lookups and the output head.
+    pub fn projection_spans(&self) -> Vec<Span> {
+        let mut out = Vec::with_capacity(self.blocks.len() * 7);
+        for block in self.blocks.iter() {
+            out.extend([block.gate, block.up, block.down]);
+            match block.mixer {
+                Mixer::Convolution { input, output, .. } => out.extend([input, output]),
+                Mixer::Attention(a) => out.extend([a.query, a.key, a.value, a.output]),
+            }
+        }
+        out
+    }
+
     pub fn compile(
         spans: HashMap<String, Span>,
         arch: &str,
