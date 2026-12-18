@@ -1,7 +1,8 @@
-//! Four or eight interleaved Q4_K rows by four tokens with SMMLA.
+//! Four or eight interleaved Q4_K rows by four tokens with SMMLA, and eight
+//! rows by one token with SDOT.
 use super::super::{
     packed::Block,
-    q4_repack::{Group, TokenBlock, Wide},
+    q4_repack::{Group, OneBlock, TokenBlock, Wide},
 };
 use super::tile::mmla;
 use std::{arch::aarch64::*, borrow::Borrow};
@@ -190,6 +191,98 @@ pub(in crate::quant) unsafe fn q4_8x4(groups: &[Wide], x: &[TokenBlock]) -> [[f3
         let mut out = [[0.; 4]; 8];
         for r in 0..8 {
             vst1q_f32(out[r].as_mut_ptr(), vsubq_f32(acc[r], offset[r]));
+        }
+        out
+    }
+}
+
+/// Returns the scores of eight resident rows for one token. An SDOT lane sums
+/// four columns, so two rows of a register give [r0, r0, r1, r1] lanes with
+/// the eight activation bytes of the chunk repeated, and no column is wasted.
+/// The lane sums of a sub-block are added before the integer scale, which is
+/// exact, then the float steps are those of `q4_8x4` and `PackedK::dot`.
+///
+/// # Safety
+/// The CPU must support NEON and DOTPROD.
+#[target_feature(enable = "neon,dotprod")]
+#[allow(clippy::needless_range_loop)] // The indices address several arrays.
+pub(in crate::quant) unsafe fn q4_8x1(groups: &[Wide], x: &[OneBlock]) -> [f32; 8] {
+    // SAFETY: every load covers 16 bytes of a fixed array, or eight bytes at
+    // 64 * plane + 8 * chunk (+ 32) of the 256 activation values, or eight
+    // scales or minimums.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.); 2];
+        let mut offset = acc;
+        for (group, a) in groups.iter().zip(x) {
+            // [rows 0..4, rows 4..8]
+            let mut totals = [vdupq_n_s32(0); 2];
+            for plane in 0..4 {
+                // [nibble half][row pair]: [r0 lanes 0..4, r0 4..8, r1 ..]
+                let mut sums = [[vdupq_n_s32(0); 4]; 2];
+                for chunk in 0..4 {
+                    let at = 64 * plane + 8 * chunk;
+                    let low = vld1_s8(a.values.as_ptr().add(at));
+                    let high = vld1_s8(a.values.as_ptr().add(at + 32));
+                    let act = [vcombine_s8(low, low), vcombine_s8(high, high)];
+                    let rows = group.w[plane][chunk].as_flattened();
+                    for p in 0..4 {
+                        let w = vld1q_u8(rows[16 * p..][..16].as_ptr());
+                        let w = [
+                            vreinterpretq_s8_u8(vandq_u8(w, vdupq_n_u8(15))),
+                            vreinterpretq_s8_u8(vshrq_n_u8::<4>(w)),
+                        ];
+                        for half in 0..2 {
+                            sums[half][p] = vdotq_s32(sums[half][p], w[half], act[half]);
+                        }
+                    }
+                }
+                for half in 0..2 {
+                    let s = vmovl_u8(vld1_u8(group.scales[2 * plane + half].as_ptr()));
+                    let four = [
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s))),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s))),
+                    ];
+                    let sum = &sums[half];
+                    let rows = [vpaddq_s32(sum[0], sum[1]), vpaddq_s32(sum[2], sum[3])];
+                    for i in 0..2 {
+                        totals[i] = vmlaq_s32(totals[i], rows[i], four[i]);
+                    }
+                }
+            }
+            let scale = a.scale;
+            let d = [
+                vld1q_f32(group.d.as_ptr()),
+                vld1q_f32(group.d.as_ptr().add(4)),
+            ];
+            for i in 0..2 {
+                acc[i] = vfmaq_f32(acc[i], vmulq_n_f32(d[i], scale), vcvtq_f32_s32(totals[i]));
+            }
+            let mut mins = [vdupq_n_s32(0); 2];
+            for g in 0..8 {
+                let m = vmovl_u8(vld1_u8(group.mins[g].as_ptr()));
+                let four = [
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(m))),
+                    vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(m))),
+                ];
+                for i in 0..2 {
+                    mins[i] = vmlaq_n_s32(mins[i], four[i], a.sums[g]);
+                }
+            }
+            let dmin = [
+                vld1q_f32(group.dmin.as_ptr()),
+                vld1q_f32(group.dmin.as_ptr().add(4)),
+            ];
+            for i in 0..2 {
+                offset[i] = vfmaq_f32(
+                    offset[i],
+                    vmulq_n_f32(dmin[i], scale),
+                    vcvtq_f32_s32(mins[i]),
+                );
+            }
+        }
+        let mut out = [0.; 8];
+        for i in 0..2 {
+            vst1q_f32(out.as_mut_ptr().add(4 * i), vsubq_f32(acc[i], offset[i]));
         }
         out
     }

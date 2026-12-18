@@ -10,6 +10,23 @@ use ml_tensor::{
 };
 use std::collections::HashMap;
 
+/// Threshold `ML2_REPACK_MIN_TOKENS=auto` stands for. A first guess to tune on
+/// the phone: the break-even where the 0.5-0.9 s build is repaid by prefill.
+pub(super) const AUTO_MIN_TOKENS: usize = 48;
+
+/// Unset, empty, `0` or garbage mean 0 (repack for every request).
+pub(super) fn parse_min_tokens(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        Some("auto") => AUTO_MIN_TOKENS,
+        Some(v) => v.parse().unwrap_or(0),
+        None => 0,
+    }
+}
+
+pub(super) fn min_tokens_from_env() -> usize {
+    parse_min_tokens(std::env::var("ML2_REPACK_MIN_TOKENS").ok().as_deref())
+}
+
 enum Entry {
     Q5(Matrix),
     Q4k(Q4kMatrix),
@@ -193,6 +210,19 @@ impl Panels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_tokens_parse_unset_zero_number_auto_and_garbage() {
+        assert_eq!(parse_min_tokens(None), 0);
+        assert_eq!(parse_min_tokens(Some("0")), 0);
+        assert_eq!(parse_min_tokens(Some("32")), 32);
+        assert_eq!(parse_min_tokens(Some(" 7 ")), 7);
+        assert_eq!(parse_min_tokens(Some("auto")), AUTO_MIN_TOKENS);
+        assert_eq!(AUTO_MIN_TOKENS, 48);
+        for bad in ["", "-3", "many", "1.5", "AUTO"] {
+            assert_eq!(parse_min_tokens(Some(bad)), 0, "{bad}");
+        }
+    }
 
     #[test]
     fn second_panels_loads_the_stored_q4k_copy_instead_of_repacking() {

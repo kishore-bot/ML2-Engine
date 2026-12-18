@@ -462,6 +462,7 @@ impl Session {
         };
         let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
+        let mut controller = speculate::Controller::new();
         let mut pending = None;
         if record {
             ctx.record_prefix();
@@ -519,7 +520,10 @@ impl Session {
             let drafts = match token {
                 Some(_) if spec > 0 => {
                     let room = ctx.room().saturating_sub(1).min(limit - generated - 1);
-                    speculate::draft(&hist, spec.min(room))
+                    match controller.plan(spec.min(room)) {
+                        Some(p) => speculate::draft_with(&hist, p.len, p.min_match),
+                        None => Vec::new(),
+                    }
                 }
                 _ => Vec::new(),
             };
@@ -584,6 +588,7 @@ impl Session {
                 passes += 1;
                 drafted += drafts.len();
                 kept += m;
+                controller.record(drafts.len(), m);
                 emitted = verified[..=m].to_vec();
                 if m < drafts.len() {
                     ctx.rewind(base + m + 1)?;
@@ -622,7 +627,13 @@ impl Session {
             }
         }
         if spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some()) {
-            eprintln!("spec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept}");
+            eprintln!(
+                "spec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
+                 backoffs={} skipped_steps={} rate={:.2}",
+                controller.backoffs,
+                controller.skipped,
+                controller.rate()
+            );
         }
         let weight_bytes_read = ctx.weight_bytes_read();
         let decode = ctx.take_profile();

@@ -319,8 +319,10 @@ impl Model {
             // With ML2_REPACK_ONCE, the original Q4_K bytes of each matrix
             // whose repacked copy the budget admits are released here.
             self.reader.sync_release();
-            let spans = self.plan.projection_spans();
-            self.reader.release_q4k(&spans)?;
+            if self.reader.repack_open {
+                let spans = self.plan.projection_spans();
+                self.reader.release_q4k(&spans)?;
+            }
         }
         let states = self.fresh_state(context, batch)?;
         self.hot.begin_request();
@@ -482,6 +484,7 @@ impl RequestContext<'_> {
     }
 
     fn evaluate_chunk(&mut self, ids: &[i32], predict: bool) -> Result<()> {
+        self.admit_repack(ids.len())?;
         self.load_ids(ids)?;
         if let Some(row) = self.hidden.take() {
             self.workspace.recycle(row);
@@ -507,6 +510,20 @@ impl RequestContext<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// With `ML2_REPACK_MIN_TOKENS`, open repacking once the prompt tokens of
+    /// this request reach the threshold, then release originals as at open.
+    fn admit_repack(&mut self, tokens: usize) -> Result<()> {
+        if self.model.reader.repack_open {
+            return Ok(());
+        }
+        let counted = tokens > 1 || self.position == 0;
+        if self.model.reader.admit_prefill(tokens, counted) {
+            let spans = self.model.plan.projection_spans();
+            self.model.reader.release_q4k(&spans)?;
+        }
+        Ok(())
     }
 
     /// Consume the last hidden row without materializing a second vocabulary
