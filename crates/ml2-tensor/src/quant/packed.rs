@@ -369,10 +369,16 @@ impl PackedK {
             Kind::Q5K => 176,
             Kind::IQ4XS => 136,
             Kind::Q6K => 210,
+            Kind::Q2K => 84,
+            Kind::Q3K => 110,
             _ => return Err("not a K weight"),
         };
         if row.len() != self.count * stride {
             return Err("K width mismatch");
+        }
+        if matches!(kind, Kind::Q2K | Kind::Q3K) {
+            crate::dispatch::record(kind, "scalar", 1, 1, row.len());
+            return super::extra::k(self.blocks(), kind, row);
         }
         if kind == Kind::IQ4XS {
             crate::dispatch::record(kind, super::narrow::path(), 1, 1, row.len());

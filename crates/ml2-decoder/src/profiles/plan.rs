@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 pub(super) struct Plan {
     pub embedding: Span,
+    /// The output projection: `output.weight` of an untied unlisted file,
+    /// otherwise the token embedding.
+    pub head: Span,
     pub output_norm: Span,
     pub blocks: Box<[Block]>,
     pub projection_rows: usize,
@@ -116,8 +119,10 @@ impl Plan {
                 down: get("ffn_down")?,
             });
         }
+        let embedding = resolve("token_embd")?;
         Ok(Self {
-            embedding: resolve("token_embd")?,
+            embedding,
+            head: embedding,
             output_norm: resolve(if arch == "lfm2" {
                 "token_embd_norm"
             } else {

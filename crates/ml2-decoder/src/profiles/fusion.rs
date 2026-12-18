@@ -75,7 +75,9 @@ impl Model {
             }};
         }
         let pack = match g.kind {
-            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => compute!(PackedK),
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS | Kind::Q2K | Kind::Q3K => {
+                compute!(PackedK)
+            }
             _ => compute!(Packed32),
         };
         if start.is_some() {

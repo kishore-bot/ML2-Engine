@@ -2,6 +2,7 @@
 use crate::{cpu::decode_half, gguf::Kind};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arm;
+mod extra;
 mod narrow;
 mod packed;
 mod q4_repack;
@@ -128,6 +129,10 @@ pub fn decode(kind: Kind, bytes: &[u8], dst: &mut [f32]) -> Result<(), &'static 
         Kind::IQ4XS => (256, 136),
         Kind::Q5_0 => (32, 22),
         Kind::Q8_0 => (32, 34),
+        Kind::Q5_1 => (32, 24),
+        Kind::Q2K => (256, 84),
+        Kind::Q3K => (256, 110),
+        Kind::BF16 => (1, 2),
         Kind::Q4K => (256, 144),
         Kind::Q5K => (256, 176),
         Kind::Q6K => (256, 210),
@@ -151,6 +156,7 @@ pub fn decode(kind: Kind, bytes: &[u8], dst: &mut [f32]) -> Result<(), &'static 
                 }
             }
             Kind::IQ4NL | Kind::IQ4XS | Kind::Q4_1 => narrow::decode(kind, b, row),
+            Kind::Q5_1 | Kind::Q2K | Kind::Q3K | Kind::BF16 => extra::decode(kind, b, row),
             Kind::Q8_0 | Kind::Q4_0 => {
                 let d = half(0);
                 for (i, y) in row.iter_mut().enumerate() {
@@ -356,12 +362,19 @@ impl Packed32 {
         let width = match kind {
             Kind::Q4_0 | Kind::IQ4NL => 18,
             Kind::Q4_1 => 20,
+            Kind::Q5_1 => 24,
+            Kind::F16 | Kind::BF16 => 64,
+            Kind::F32 => 128,
             Kind::Q5_0 => 22,
             Kind::Q8_0 => 34,
             _ => return Err("not a 32-channel block"),
         };
         if w.len() != self.0.len() / 34 * width {
             return Err("invalid packed row length");
+        }
+        if extra::block32_width(kind).is_some() {
+            crate::dispatch::record(kind, "scalar", 1, 1, w.len());
+            return extra::block32(&self.0, kind, w);
         }
         if matches!(kind, Kind::IQ4NL | Kind::Q4_1) {
             crate::dispatch::record(kind, narrow::path(), 1, 1, w.len());

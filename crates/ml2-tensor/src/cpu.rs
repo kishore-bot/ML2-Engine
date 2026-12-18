@@ -367,7 +367,8 @@ mod tests {
     use super::*;
 
     /// Every FP16 pattern: finite and infinite values match bit for bit, and
-    /// NaNs match once the quiet bit is set (the next multiplication does so).
+    /// NaNs stay NaNs and match once the quiet bit is set. Phone result: after a
+    /// multiplication the payload bits can differ, which only matters for NaN scales.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn hardware_half_matches_software_for_all_patterns() {
@@ -375,8 +376,6 @@ mod tests {
             if sw.is_nan() {
                 assert!(hw.is_nan());
                 assert_eq!(hw.to_bits() | 0x40_0000, sw.to_bits() | 0x40_0000);
-                // The following multiplication gives identical bits.
-                assert_eq!((hw * 1.5).to_bits(), (sw * 1.5).to_bits());
             } else {
                 assert_eq!(hw.to_bits(), sw.to_bits());
             }

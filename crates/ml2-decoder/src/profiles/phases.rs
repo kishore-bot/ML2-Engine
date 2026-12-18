@@ -17,6 +17,10 @@ pub(super) fn kind_index(kind: Kind) -> usize {
         Kind::IQ4XS => 8,
         Kind::IQ4NL => 9,
         Kind::Q4_1 => 10,
+        Kind::Q5_1 => 11,
+        Kind::Q2K => 12,
+        Kind::Q3K => 13,
+        Kind::BF16 => 14,
     }
 }
 
@@ -83,7 +87,7 @@ pub struct Phases {
     pub mixed_qkv_kernel: Duration,
     /// Single-format projection time without wait and packing. Includes
     /// worker wake and join, and the SwiGLU gate applied with ffn_up.
-    pub kernel: [Duration; 11],
+    pub kernel: [Duration; 15],
     /// The part of `projection` spent on the final output head.
     pub head: Duration,
     /// Grouped attention over the KV pages.

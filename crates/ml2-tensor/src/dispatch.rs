@@ -101,6 +101,10 @@ pub(crate) fn record(kind: Kind, path: &'static str, rows: usize, tokens: usize,
             Kind::IQ4XS => "IQ4_XS",
             Kind::F32 => "F32",
             Kind::F16 => "F16",
+            Kind::BF16 => "BF16",
+            Kind::Q5_1 => "Q5_1",
+            Kind::Q2K => "Q2_K",
+            Kind::Q3K => "Q3_K",
         };
         let fallback = match path {
             "scalar" | "scalar_panel" => Some("no_matching_simd_path"),
