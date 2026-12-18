@@ -174,6 +174,22 @@ impl Model {
         if !self.instruct {
             return Err("checkpoint has no verified instruction template".into());
         }
+        // A file outside the digest list names its own end markers. None of
+        // the ids pinned to the verified vocabularies below apply to it.
+        if let Some(chat) = &self.chat {
+            let template = match chat.thinking {
+                Some((think, end_think)) if self.arch == "qwen3" => {
+                    Template::Qwen { think, end_think }
+                }
+                // Plain ChatML, which `Smol` frames without any extra turn.
+                _ => Template::Smol,
+            };
+            return Ok(RequestVocabulary {
+                tokenizer: Arc::clone(&self.tokenizer),
+                stops: chat.stops.clone(),
+                template,
+            });
+        }
         let template = match self.arch.as_str() {
             "lfm2" => Template::Lfm,
             "llama" => Template::Smol,

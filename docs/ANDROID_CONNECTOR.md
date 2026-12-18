@@ -57,3 +57,12 @@ Both `scripts/android-arm64.sh` and `native/android/build.sh` use thin LTO by de
 | `ML2_BUILD_PGO=file.profdata` | Uses a merged profile, such as `train.profdata` from [ANDROID_PGO.md](ANDROID_PGO.md) |
 
 The default build writes to `target/aarch64-linux-android/thin` and `target/connector`. A build with any other setting is written to its own folder, such as `target/connector-nolto`. On a phone, thin LTO plus the pin and repack switches gave the fastest first token; chip-specific features added nothing. Profiles are trained with the command line program, so check how much of one applies to the library before trusting a library result.
+
+## Automatic plan (opt-in)
+
+`ML2_AUTO_PLAN=1` makes the worker choose prefill and decode widths and the
+repack budget from battery, thermal status and free memory at the start of each
+request (never during one). The policy and its first-guess thresholds are in
+`crates/ml2-hardware/src/plan.rs`. Explicit `ML2_DECODE_THREADS`,
+`ML2_REPACK_MIB` and `ML2_PIN_EACH` always win. The repack budget is only
+managed with `ML2_ARM_REPACK=1`. There is no FFI flag yet.

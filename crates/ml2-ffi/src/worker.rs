@@ -4,6 +4,7 @@ use super::{
 };
 use ml2_hardware::{
     condition::{Conditions, decide},
+    plan::{Device, Explicit, Hardware, Plan, choose_plan, read_battery},
     thermal::Monitor,
 };
 use ml2_runtime::{Config, Error, Input, Kernels, Session};
@@ -126,6 +127,65 @@ fn ceiling(
     };
     decide(cfg.threads, cfg.reserve_bytes, conditions).map_err(Error::Stopped)
 }
+
+/// `ML2_AUTO_PLAN=1`: choose widths and repack budget from the device between
+/// requests (see `ml2_hardware::plan`). Off by default.
+fn auto_plan_enabled() -> bool {
+    std::env::var("ML2_AUTO_PLAN").as_deref() == Ok("1")
+}
+
+/// Settings the user fixed by env. They win over the plan.
+fn explicit_settings(threads: usize) -> Explicit {
+    let num = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    };
+    Explicit {
+        decode_threads: num("ML2_DECODE_THREADS").filter(|n| (1..=threads).contains(n)),
+        repack_mib: num("ML2_REPACK_MIB"),
+        pin_each: match std::env::var("ML2_PIN_EACH").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        },
+    }
+}
+
+/// Sample the device and pick the plan for the next request.
+fn next_plan(
+    host: Option<HostCondition>,
+    cfg: &Config,
+    monitor: &mut Option<Monitor>,
+    previous: Option<Plan>,
+) -> Plan {
+    let (battery_percent, charging) = read_battery();
+    let device = Device {
+        thermal_status: host
+            .and_then(|h| h.thermal_status)
+            .or_else(|| monitor.get_or_insert_with(Monitor::default).status()),
+        battery_percent,
+        charging,
+        power_saver: host.is_some_and(|h| h.power_saver),
+        available_bytes: ml2_policy::available_memory(),
+    };
+    // Repack is only in play when the user opted in to the ARM repack path.
+    let wanted = if std::env::var("ML2_ARM_REPACK").as_deref() == Ok("1") {
+        AUTO_REPACK_MIB
+    } else {
+        0
+    };
+    let hw = Hardware {
+        threads: cfg.threads,
+        reserve_bytes: cfg.reserve_bytes,
+        repack_wanted_mib: wanted,
+        explicit: explicit_settings(cfg.threads),
+    };
+    choose_plan(device, &hw, previous)
+}
+
+/// First guess for the repack ceiling when `ML2_ARM_REPACK=1`.
+const AUTO_REPACK_MIB: usize = 1024;
 
 // Hold at most one pending/active input. Reserve a separate terminal slot so
 // cancellation never needs a consumer to make space in the output queue.
@@ -316,6 +376,9 @@ impl Shared {
             return self.finish(Err(e), start, true);
         }
         let mut calibrated = None;
+        let auto = auto_plan_enabled();
+        let mut plan: Option<Plan> = None;
+        let mut applied_repack: Option<usize> = None;
         let mut session = match Session::open_cancellable(
             path,
             cfg,
@@ -356,6 +419,21 @@ impl Shared {
             let threads = condition.map_or(Ok(cfg.threads), |host| {
                 let n = ceiling(host, &cfg, &mut monitor)?;
                 session.set_phase_threads(n, n)?;
+                Ok(n)
+            });
+            // Apply the plan here, between requests, never during one.
+            let threads = threads.and_then(|n| {
+                if auto && !job.calibrate {
+                    let p = next_plan(condition, &cfg, &mut monitor, plan);
+                    plan = Some(p);
+                    session.set_phase_threads(p.prefill_threads.min(n), p.decode_threads.min(n))?;
+                    if let Some(mib) = p.repack_mib
+                        && applied_repack != Some(mib)
+                    {
+                        session.set_repack_budget(mib << 20);
+                        applied_repack = Some(mib);
+                    }
+                }
                 Ok(n)
             });
             let result = threads.and_then(|threads| {

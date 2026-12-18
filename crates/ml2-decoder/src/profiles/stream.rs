@@ -326,7 +326,10 @@ impl Reader {
                 pack
             }};
         }
-        let pack = if matches!(s.kind, Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS) {
+        let pack = if matches!(
+            s.kind,
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS | Kind::Q2K | Kind::Q3K
+        ) {
             run!(quant::PackedK)
         } else {
             run!(quant::Packed32)
@@ -601,8 +604,10 @@ impl Reader {
                 s.kind == Kind::Q5_0 || (self.q4_once && matches!(s.kind, Kind::Q4K | Kind::Q6K))
             });
         let uses_k_blocks = |s: Span| match s.kind {
-            Kind::Q4_0 | Kind::Q4_1 | Kind::IQ4NL | Kind::Q5_0 | Kind::Q8_0 => Some(false),
-            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => Some(true),
+            Kind::Q4_0 | Kind::Q4_1 | Kind::Q5_1 | Kind::IQ4NL | Kind::Q5_0 | Kind::Q8_0 => {
+                Some(false)
+            }
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS | Kind::Q2K | Kind::Q3K => Some(true),
             _ => None,
         };
         let compatible = uses_k_blocks(spans[0]).is_some_and(|k_blocks| {
@@ -986,7 +991,7 @@ impl Reader {
             }};
         }
         match kind {
-            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => {
+            Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS | Kind::Q2K | Kind::Q3K => {
                 multiply!(quant::PackedK, quant::PackedK::storage_bytes)
             }
             // One FP16 scale and 32 int8 values per Q8_0 activation block.

@@ -28,6 +28,8 @@ use pool::Pool;
 pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
 mod smollm2;
 mod stream;
+#[cfg(test)]
+mod synthetic;
 mod unlisted;
 mod verify;
 use crate::Tokenizer;
@@ -90,6 +92,8 @@ pub struct Model {
     digest: String,
     arch: String,
     instruct: bool,
+    /// Reply framing read from the metadata of a file outside the digest list.
+    chat: Option<unlisted::Chat>,
     context: usize,
     width: usize,
     head: usize,
@@ -215,6 +219,10 @@ impl Model {
         let retention = Instant::now();
         let mut prefix = Vec::new();
         let size = usize::try_from(size).map_err(|_| "oversize model")?;
+        let limits = match &admission {
+            Admission::Session { limits, .. } => Some(*limits),
+            Admission::Budget(_) => None,
+        };
         let mut decision = admission.plan(
             size,
             tile,
@@ -225,7 +233,7 @@ impl Model {
             decision = Retention::Retry("reservation_failed");
         }
         profile.retention_reason = decision.reason();
-        let retain = decision == Retention::Resident;
+        let mut retain = decision == Retention::Resident;
         let keep = if retain {
             size
         } else {
@@ -292,16 +300,30 @@ impl Model {
         let blocks = uint(&format!("{arch}.block_count"))?;
         let tensors = spans.len();
         if listed.is_none() {
-            unlisted::metadata(m, arch, head, blocks, tensors)?;
+            unlisted::metadata(
+                m,
+                &header.opaque_keys(),
+                arch,
+                (width, head),
+                blocks,
+                tensors,
+            )?;
         }
-        let plan = Plan::compile(spans, arch, blocks, head)?;
+        // Only a file outside the digest list may carry its own output head.
+        let output = spans.get("output.weight").copied();
+        let mut plan = Plan::compile(spans, arch, blocks, head)?;
+        let mut chat = None;
         let instruct = if listed.is_none() {
+            if let Some(output) = output {
+                plan.head = output;
+            }
             unlisted::shapes(&plan, tensors, width, head, tokenizer.size())?;
+            if uint("tokenizer.ggml.eos_token_id")? >= tokenizer.size() {
+                return Err("special token outside the vocabulary".into());
+            }
             // The request template is ChatML. Require the file to say so.
-            matches!(m.get("tokenizer.chat_template"),
-                Some(Value::Text(template)) if template.contains("<|im_start|>"))
-                && tokenizer.control_id("<|im_end|>").ok()
-                    == Some(uint("tokenizer.ggml.eos_token_id")?)
+            chat = unlisted::chat(m, &tokenizer)?;
+            chat.is_some()
         } else {
             digest != "f4ef55b8a42ef4df4b1a53e6007a4c707019b18eb23e42d3d9f163ea12c33eff"
         };
@@ -330,6 +352,7 @@ impl Model {
             tokenizer: Arc::new(tokenizer),
             arch: arch.into(),
             instruct,
+            chat,
             digest,
             context: uint(&format!("{arch}.context_length"))?.min(8192),
             width,
@@ -342,6 +365,28 @@ impl Model {
         };
         check_cancel(cancel)?;
         let retention = Instant::now();
+        // The size was not on the list, so admission could not price the
+        // request. Now that the layer plan is known, keep the copy only if a
+        // full session still fits beside it.
+        if retain
+            && let Some(limits) = limits
+            && !loading::known_size(size as u64)
+        {
+            let context = limits.context.min(model.context);
+            let fits = model
+                .request_workspace(context, limits.batch.min(context))
+                .ok()
+                .and_then(|work| work.checked_add(size as u64))
+                .zip(crate::resources::available_memory())
+                .is_some_and(|(need, free)| {
+                    free.saturating_sub(limits.reserve.max(crate::resources::WEIGHT_HEADROOM))
+                        >= need
+                });
+            if !fits {
+                retain = false;
+                model.load_profile.retention_reason = "insufficient_memory";
+            }
+        }
         if retain {
             model.load_profile.retained_bytes = prefix.len() as u64;
             model.reader.resident = prefix;
@@ -782,10 +827,10 @@ impl Model {
         for x in rows.iter_mut() {
             norm(x, &self.tensor(self.plan.output_norm)?, self.eps);
         }
-        let emb = self.plan.embedding;
+        let head = self.plan.head;
         let started = self.reader.timer.start();
         let best =
-            ml_tensor::dispatch::with_head(|| self.reader.argmax_rows(&mut self.pool, emb, rows))?;
+            ml_tensor::dispatch::with_head(|| self.reader.argmax_rows(&mut self.pool, head, rows))?;
         self.reader.timer.phases.head += since(started);
         best.into_iter()
             .map(|(score, id)| {
@@ -803,13 +848,9 @@ impl Model {
         norm(x, &self.tensor(self.plan.output_norm)?, self.eps);
         if let Some(t) = start {
             self.reader.timer.phases.math.normalization += t.elapsed();
-            self.reader
-                .timer
-                .phases
-                .math
-                .projection(self.plan.embedding, 1);
+            self.reader.timer.phases.math.projection(self.plan.head, 1);
         }
-        let emb = self.plan.embedding;
+        let emb = self.plan.head;
 
         let started = self.reader.timer.start();
         let mut hash = self.reader.timer.phases.logits_hash;

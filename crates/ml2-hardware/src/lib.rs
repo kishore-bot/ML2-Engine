@@ -3,6 +3,7 @@ pub mod affinity;
 pub mod condition;
 pub mod cpu_settings;
 pub mod hints;
+pub mod plan;
 pub mod thermal;
 pub mod topology;
 

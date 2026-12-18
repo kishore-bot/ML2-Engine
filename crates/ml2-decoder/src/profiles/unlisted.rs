@@ -2,7 +2,8 @@
 //! shapes and math of a listed file. Here the metadata and tensors must, so
 //! anything the decoder would silently ignore is rejected.
 use super::{Result, plan::Mixer, plan::Plan};
-use ml_tensor::gguf::{Span, Value};
+use crate::Tokenizer;
+use ml_tensor::gguf::{Kind, Span, Value};
 use std::collections::HashMap;
 
 pub(super) fn arch(m: &HashMap<&str, Value<'_>>) -> Option<&'static str> {
@@ -14,17 +15,36 @@ pub(super) fn arch(m: &HashMap<&str, Value<'_>>) -> Option<&'static str> {
     }
 }
 
+/// Array settings whose content the decoder does not need: the plan reads
+/// head counts and feed-forward widths from the tensor shapes.
+const SHAPE_ARRAYS: [&str; 3] = [
+    "attention.head_count",
+    "attention.head_count_kv",
+    "feed_forward_length",
+];
+
 /// Reject metadata that asks for math the decoder does not implement.
+/// `opaque` lists the keys whose values the parser could not read as scalars.
 pub(super) fn metadata(
     m: &HashMap<&str, Value<'_>>,
+    opaque: &[&str],
     arch: &str,
-    head: usize,
+    (width, head): (usize, usize),
     blocks: usize,
     tensors: usize,
 ) -> Result<()> {
     // Every block owns several tensors. This also bounds the plan allocation.
     if blocks == 0 || blocks > tensors {
         return Err("block count disagrees with the tensor table".into());
+    }
+    // A setting stored as an array or an exotic integer type cannot be
+    // compared with what the decoder implements, so it is not ignored.
+    for key in opaque {
+        if let Some(name) = key.strip_prefix(arch).and_then(|key| key.strip_prefix('.'))
+            && !SHAPE_ARRAYS.contains(&name)
+        {
+            return Err(format!("unsupported model setting {key}"));
+        }
     }
     for (key, value) in m {
         let Some(name) = key.strip_prefix(arch).and_then(|key| key.strip_prefix('.')) else {
@@ -35,6 +55,17 @@ pub(super) fn metadata(
                 matches!(value, Value::Uint(n) if *n as usize == head)
             }
             "rope.scaling.type" => matches!(value, Value::Text("none")),
+            // Only the three-tap window is implemented.
+            "shortconv.l_cache" => matches!(value, Value::Uint(3)),
+            "rope.freq_base" => matches!(value, Value::Float(v) if v.is_finite() && *v > 0.),
+            "attention.layer_norm_rms_epsilon" => {
+                matches!(value, Value::Float(v) if v.is_finite() && *v > 0.)
+            }
+            // Qwen3 sizes heads by key_length. Elsewhere the heads must tile
+            // the embedding exactly, or the head size would be a rounded one.
+            "attention.head_count" if arch != "qwen3" => {
+                matches!(value, Value::Uint(n) if (*n as usize).checked_mul(head) == Some(width))
+            }
             _ => {
                 !name.starts_with("rope.scaling")
                     && !name.contains("sliding_window")
@@ -46,6 +77,63 @@ pub(super) fn metadata(
         }
     }
     Ok(())
+}
+
+/// How an unlisted file frames a chat turn. Only ChatML is implemented, and
+/// the file must say it uses it.
+pub(super) struct Chat {
+    /// Every token that ends a reply, from the file's own metadata.
+    pub stops: Vec<usize>,
+    /// The `<think>` and `</think>` ids when the template has a thinking turn.
+    pub thinking: Option<(usize, usize)>,
+}
+
+pub(super) fn chat(m: &HashMap<&str, Value<'_>>, tokenizer: &Tokenizer) -> Result<Option<Chat>> {
+    let Some(Value::Text(template)) = m.get("tokenizer.chat_template") else {
+        return Ok(None);
+    };
+    if !template.contains("<|im_start|>") || !template.contains("<|im_end|>") {
+        return Ok(None);
+    }
+    let (Ok(_), Ok(end)) = (
+        tokenizer.control_id("<|im_start|>"),
+        tokenizer.control_id("<|im_end|>"),
+    ) else {
+        return Ok(None);
+    };
+    let mut stops = vec![end];
+    for key in [
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+    ] {
+        match m.get(key) {
+            Some(Value::Uint(id)) => stops.push(*id as usize),
+            Some(_) => return Err(format!("invalid {key}")),
+            None => {}
+        }
+    }
+    if stops.iter().any(|&id| id >= tokenizer.size())
+        || tokenizer.bos().is_some_and(|id| id >= tokenizer.size())
+    {
+        return Err("special token outside the vocabulary".into());
+    }
+    stops.sort_unstable();
+    stops.dedup();
+    let thinking = match (
+        template.contains("<think>"),
+        tokenizer.control_id("<think>"),
+        tokenizer.control_id("</think>"),
+    ) {
+        (true, Ok(open), Ok(close)) => Some((open, close)),
+        _ => None,
+    };
+    Ok(Some(Chat { stops, thinking }))
+}
+
+/// The dot kernels read quantized rows only.
+fn projectable(s: Span) -> bool {
+    !matches!(s.kind, Kind::F32 | Kind::F16)
 }
 
 /// Every tensor must be used, with shapes that agree with each other.
@@ -65,6 +153,14 @@ pub(super) fn shapes(
     check(matrix(plan.embedding, vocabulary, width), "token embedding")?;
     check(vector(plan.output_norm, width), "output norm")?;
     let mut used = 2;
+    // An untied head has its own tensor, shape and quantization.
+    if plan.head != plan.embedding {
+        check(
+            matrix(plan.head, vocabulary, width) && projectable(plan.head),
+            "output head",
+        )?;
+        used += 1;
+    }
     for b in &plan.blocks {
         check(vector(b.norm, width) && vector(b.ffn_norm, width), "norm")?;
         let hidden = b.gate.rows;
@@ -74,19 +170,47 @@ pub(super) fn shapes(
                 && matrix(b.down, width, hidden),
             "feed-forward",
         )?;
+        check(
+            [b.gate, b.up, b.down].into_iter().all(projectable),
+            "feed-forward type",
+        )?;
         used += 5;
         match b.mixer {
-            Mixer::Convolution { input, output, .. } => {
-                check(input.cols == width && output.rows == width, "convolution")?;
+            Mixer::Convolution {
+                input,
+                kernel,
+                output,
+            } => {
+                // Three taps per channel, stored as [3, width], and a
+                // projection that yields the gate, input and value rows.
+                check(
+                    width.checked_mul(3) == Some(input.rows)
+                        && input.cols == width
+                        && matrix(kernel, width, 3)
+                        && matrix(output, width, width),
+                    "convolution",
+                )?;
+                check(
+                    projectable(input) && projectable(output),
+                    "convolution type",
+                )?;
                 used += 3;
             }
             Mixer::Attention(a) => {
+                // The attention kernels are written for these head sizes.
+                check(matches!(head, 64 | 128), "attention head size")?;
                 check(
                     a.query.cols == width
                         && a.key.cols == width
                         && a.value.cols == width
                         && matrix(a.output, width, a.query.rows),
                     "attention",
+                )?;
+                check(
+                    [a.query, a.key, a.value, a.output]
+                        .into_iter()
+                        .all(projectable),
+                    "attention type",
                 )?;
                 used += 4;
                 if let Some((q, k)) = a.norms {
@@ -96,7 +220,7 @@ pub(super) fn shapes(
             }
         }
     }
-    // An output head, bias or rope table would land here.
+    // A bias or rope table would land here.
     if used != tensors {
         return Err(format!(
             "model has {tensors} tensors but the decoder uses {used}"
@@ -113,7 +237,14 @@ mod tests {
     #[test]
     fn metadata_that_changes_the_math_is_rejected() {
         let check = |key: &str, value, blocks| {
-            metadata(&HashMap::from([(key, value)]), "llama", 8, blocks, 20)
+            metadata(
+                &HashMap::from([(key, value)]),
+                &[],
+                "llama",
+                (16, 8),
+                blocks,
+                20,
+            )
         };
         assert!(check("llama.rope.dimension_count", Value::Uint(8), 2).is_ok());
         assert!(check("llama.rope.dimension_count", Value::Uint(4), 2).is_err());
@@ -121,6 +252,89 @@ mod tests {
         assert!(check("llama.attention.sliding_window", Value::Uint(8), 2).is_err());
         assert!(check("llama.logit_scale", Value::Float(2.), 2).is_err());
         assert!(check("general.name", Value::Text("x"), 21).is_err());
+    }
+
+    #[test]
+    fn unreadable_settings_and_odd_values_are_rejected() {
+        let check = |m: &[(&str, Value)], opaque: &[&str]| {
+            let m: HashMap<_, _> = m.iter().copied().collect();
+            metadata(&m, opaque, "lfm2", (32, 32), 2, 20)
+        };
+        assert!(check(&[("lfm2.shortconv.l_cache", Value::Uint(3))], &[]).is_ok());
+        assert!(check(&[("lfm2.shortconv.l_cache", Value::Uint(4))], &[]).is_err());
+        assert!(check(&[("lfm2.attention.head_count", Value::Uint(1))], &[]).is_ok());
+        assert!(check(&[("lfm2.attention.head_count", Value::Uint(3))], &[]).is_err());
+        assert!(check(&[("lfm2.rope.freq_base", Value::Float(f32::NAN))], &[]).is_err());
+        assert!(check(&[("lfm2.rope.freq_base", Value::Float(1e6))], &[]).is_ok());
+        assert!(
+            check(
+                &[("lfm2.attention.layer_norm_rms_epsilon", Value::Float(0.))],
+                &[]
+            )
+            .is_err()
+        );
+        // Arrays and exotic integers are not comparable, so only shape arrays pass.
+        assert!(
+            check(
+                &[],
+                &["lfm2.attention.head_count_kv", "tokenizer.ggml.tokens"]
+            )
+            .is_ok()
+        );
+        assert!(check(&[], &["lfm2.rope.scaling.factor"]).is_err());
+        assert!(check(&[], &["lfm2.attention.sliding_window"]).is_err());
+        assert!(check(&[], &["lfm2.shortconv.l_cache"]).is_err());
+    }
+
+    #[test]
+    fn separate_head_and_convolution_shapes_are_checked() {
+        let span = |rows, cols, kind| Span {
+            start: 0,
+            cols,
+            rows,
+            kind,
+            stride: cols,
+        };
+        let q = |rows, cols| span(rows, cols, Kind::Q8_0);
+        let f = |rows, cols| span(rows, cols, Kind::F32);
+        let spans = HashMap::from([
+            ("token_embd.weight".to_string(), q(10, 32)),
+            ("token_embd_norm.weight".to_string(), f(1, 32)),
+            ("blk.0.attn_norm.weight".to_string(), f(1, 32)),
+            ("blk.0.ffn_norm.weight".to_string(), f(1, 32)),
+            ("blk.0.ffn_gate.weight".to_string(), q(32, 32)),
+            ("blk.0.ffn_up.weight".to_string(), q(32, 32)),
+            ("blk.0.ffn_down.weight".to_string(), q(32, 32)),
+            ("blk.0.shortconv.in_proj.weight".to_string(), q(96, 32)),
+            ("blk.0.shortconv.conv.weight".to_string(), f(32, 3)),
+            ("blk.0.shortconv.out_proj.weight".to_string(), q(32, 32)),
+        ]);
+        let compile =
+            |spans: &HashMap<String, Span>| Plan::compile(spans.clone(), "lfm2", 1, 32).unwrap();
+        assert!(shapes(&compile(&spans), 10, 32, 32, 10).is_ok());
+        for (name, bad) in [
+            ("blk.0.shortconv.conv.weight", f(3, 32)),
+            ("blk.0.shortconv.conv.weight", f(32, 4)),
+            ("blk.0.shortconv.in_proj.weight", q(64, 32)),
+            ("blk.0.shortconv.out_proj.weight", q(32, 64)),
+            ("blk.0.shortconv.in_proj.weight", span(96, 32, Kind::F32)),
+        ] {
+            let mut changed = spans.clone();
+            changed.insert(name.into(), bad);
+            assert!(
+                shapes(&compile(&changed), 10, 32, 32, 10).is_err(),
+                "{name}"
+            );
+        }
+        // An untied head adds one tensor of the vocabulary shape.
+        let mut plan = compile(&spans);
+        plan.head = span(10, 32, Kind::Q4_0);
+        assert!(shapes(&plan, 11, 32, 32, 10).is_ok());
+        assert!(shapes(&plan, 10, 32, 32, 10).is_err());
+        plan.head = span(9, 32, Kind::Q4_0);
+        assert!(shapes(&plan, 11, 32, 32, 10).is_err());
+        plan.head = span(10, 32, Kind::F16);
+        assert!(shapes(&plan, 11, 32, 32, 10).is_err());
     }
 
     #[test]

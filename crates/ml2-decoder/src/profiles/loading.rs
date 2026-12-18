@@ -106,6 +106,11 @@ pub(super) fn identify(digest: &str, size: u64) -> Result<Option<&'static str>> 
     })
 }
 
+/// Whether admission could price this length from the list.
+pub(super) fn known_size(size: u64) -> bool {
+    KNOWN.iter().any(|c| c.size == size)
+}
+
 pub(super) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -212,7 +217,15 @@ impl Admission {
         let fits = match self {
             Self::Session { limits, .. } => {
                 if !KNOWN.iter().any(|c| c.size == size) {
-                    return Ok(Retention::Retry("unknown_size"));
+                    // The layer plan is unknown until the file is parsed, so
+                    // the KV and scratch cost cannot be added yet. Reading
+                    // straight into the final allocation avoids a second
+                    // whole-file read at the first request. The load rechecks
+                    // the actual request cost and releases the copy if needed.
+                    if free.saturating_sub(limits.reserve.max(WEIGHT_HEADROOM)) < size + overhead {
+                        return Ok(Retention::Retry("unknown_size"));
+                    }
+                    return Ok(Retention::Resident);
                 }
                 Model::can_retain_at_open(size, tile, threads, limits, available)
             }

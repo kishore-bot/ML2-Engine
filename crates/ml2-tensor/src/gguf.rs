@@ -10,6 +10,10 @@ pub enum Kind {
     IQ4NL,
     IQ4XS,
     Q5_0,
+    Q5_1,
+    Q2K,
+    Q3K,
+    BF16,
     Q6K,
     Q4K,
     Q5K,
@@ -104,6 +108,10 @@ fn tensor_index(
             20 => (Kind::IQ4NL, 32, 18),
             23 => (Kind::IQ4XS, 256, 136),
             6 => (Kind::Q5_0, 32, 22),
+            7 => (Kind::Q5_1, 32, 24),
+            10 => (Kind::Q2K, 256, 84),
+            11 => (Kind::Q3K, 256, 110),
+            30 => (Kind::BF16, 1, 2),
             8 => (Kind::Q8_0, 32, 34),
             12 => (Kind::Q4K, 256, 144),
             13 => (Kind::Q5K, 256, 176),
@@ -181,6 +189,8 @@ struct Array<'a> {
 pub struct Header<'a> {
     values: HashMap<&'a str, Value<'a>>,
     arrays: HashMap<&'a str, Array<'a>>,
+    /// Scalars of a type that is skipped rather than decoded.
+    skipped: Vec<&'a str>,
     tensor_count: usize,
     tensors: &'a [u8],
     prefix_len: usize,
@@ -201,6 +211,7 @@ impl<'a> Header<'a> {
         }
         let mut values = HashMap::new();
         let mut arrays = HashMap::new();
+        let mut skipped = Vec::new();
         let mut seen = std::collections::HashSet::with_capacity(n);
         for _ in 0..n {
             let key = std::str::from_utf8(r.string()?).map_err(|_| "invalid key")?;
@@ -237,6 +248,7 @@ impl<'a> Header<'a> {
                 }
                 t => {
                     r.skip(t, 1)?;
+                    skipped.push(key);
                     continue;
                 }
             };
@@ -245,6 +257,7 @@ impl<'a> Header<'a> {
         Ok(Self {
             values,
             arrays,
+            skipped,
             tensor_count,
             tensors: r.0,
             prefix_len,
@@ -271,6 +284,16 @@ impl<'a> Header<'a> {
 
     pub fn metadata(&self) -> &HashMap<&'a str, Value<'a>> {
         &self.values
+    }
+
+    /// Keys whose value is not in [`Self::metadata`]: arrays and scalars of
+    /// types this parser skips. Their content is never interpreted.
+    pub fn opaque_keys(&self) -> Vec<&'a str> {
+        self.skipped
+            .iter()
+            .copied()
+            .chain(self.arrays.keys().copied())
+            .collect()
     }
 
     pub fn strings(&self, key: &str) -> Result<Vec<&'a str>> {
@@ -387,5 +410,102 @@ mod tests {
         ] {
             assert!(index(&bad, usize::MAX).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod hostile {
+    use super::*;
+
+    fn file(kvs: &[u8], count: u64, tensors: &[u8]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(count.to_le_bytes());
+        b.extend(kvs);
+        b.extend(tensors);
+        b
+    }
+    fn key(name: &str) -> Vec<u8> {
+        let mut b = (name.len() as u64).to_le_bytes().to_vec();
+        b.extend(name.as_bytes());
+        b
+    }
+
+    #[test]
+    fn counts_lengths_and_offsets_at_their_limits_are_errors() {
+        // Metadata count.
+        for n in [4097, u64::MAX] {
+            assert!(Header::parse(&file(&[], n, &[])).is_err());
+        }
+        // A string or an array that claims more bytes than exist.
+        for claim in [u64::MAX, 1 << 40, 1 << 20] {
+            let mut string = key("k");
+            string.extend(8u32.to_le_bytes());
+            string.extend(claim.to_le_bytes());
+            assert!(Header::parse(&file(&string, 1, &[])).is_err());
+            for element in [4u32, 8, 0, 10] {
+                let mut array = key("k");
+                array.extend(9u32.to_le_bytes());
+                array.extend(element.to_le_bytes());
+                array.extend(claim.to_le_bytes());
+                assert!(Header::parse(&file(&array, 1, &[])).is_err());
+            }
+        }
+        // Tensors: a huge table, huge dimensions and overflowing offsets.
+        let tensor = |dims: [u64; 2], offset: u64| {
+            let mut t = key("t");
+            t.extend(2u32.to_le_bytes());
+            t.extend(dims[0].to_le_bytes());
+            t.extend(dims[1].to_le_bytes());
+            t.extend(0u32.to_le_bytes());
+            t.extend(offset.to_le_bytes());
+            t
+        };
+        let hostile = |count: u64, t: &[u8]| {
+            let mut b = file(&[], 0, t);
+            b[8..16].copy_from_slice(&count.to_le_bytes());
+            Header::parse(&b).and_then(|h| h.index(1 << 20))
+        };
+        assert!(hostile(1, &tensor([4, 4], 0)).is_ok());
+        for count in [0, 4097, u64::MAX] {
+            assert!(hostile(count, &tensor([4, 4], 0)).is_err());
+        }
+        for dims in [
+            [u64::MAX, 1],
+            [1, u64::MAX],
+            [1 << 31, 1 << 31],
+            [4, 1 << 40],
+            [0, 4],
+        ] {
+            assert!(hostile(1, &tensor(dims, 0)).is_err(), "{dims:?}");
+        }
+        for offset in [1 << 40, u64::MAX - 31, u64::MAX / 32 * 32] {
+            assert!(hostile(1, &tensor([4, 4], offset)).is_err(), "{offset}");
+        }
+    }
+
+    #[test]
+    fn keys_the_parser_cannot_read_are_reported() {
+        let mut kvs = Vec::new();
+        for (name, kind, payload) in [
+            ("a", 4u32, 1u32.to_le_bytes().to_vec()),
+            ("b", 10, 1u64.to_le_bytes().to_vec()),
+            ("c", 5, 1i32.to_le_bytes().to_vec()),
+        ] {
+            kvs.extend(key(name));
+            kvs.extend(kind.to_le_bytes());
+            kvs.extend(payload);
+        }
+        kvs.extend(key("d"));
+        kvs.extend(9u32.to_le_bytes());
+        kvs.extend(4u32.to_le_bytes());
+        kvs.extend(0u64.to_le_bytes());
+        let bytes = file(&kvs, 4, &[]);
+        let header = Header::parse(&bytes).unwrap();
+        let mut opaque = header.opaque_keys();
+        opaque.sort_unstable();
+        assert_eq!(opaque, ["b", "c", "d"]);
+        assert!(header.metadata().contains_key("a"));
     }
 }
