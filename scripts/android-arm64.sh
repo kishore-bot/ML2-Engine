@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/android-flags.sh
 : "${ANDROID_NDK:?Set ANDROID_NDK to the Linux NDK directory}"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
 flags=()
@@ -16,4 +17,4 @@ esac
 if (( $# > 1 )); then echo "unexpected arguments" >&2; exit 2; fi
 packages=(-p ml2)
 if [[ ${1:-} == --native-* ]]; then packages+=(-p ml2-ffi); fi
-cargo build --locked --release "${packages[@]}" --target aarch64-linux-android "${flags[@]}"
+cargo build --locked --profile "$cargo_profile" "${packages[@]}" --target aarch64-linux-android "${flags[@]}"

@@ -1,3 +1,4 @@
+mod bandwidth;
 mod frames;
 mod profile;
 mod routing;
@@ -10,6 +11,9 @@ use std::{
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "bandwidth") {
+        return bandwidth::run(&args[1..]);
+    }
     if !(3..=6).contains(&args.len()) {
         return Err("usage: ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]".into());
     }

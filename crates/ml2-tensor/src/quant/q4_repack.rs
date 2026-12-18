@@ -4,7 +4,10 @@
 //! on the worker stack, one block at a time, so it holds no extra weight copy.
 //! `Q4kMatrix` keeps eight interleaved rows resident for a caller that owns
 //! verified weights. It costs 1216 bytes per eight blocks, about 106% of the
-//! original Q4_K matrix on top of it, plus zero rows padding the last group.
+//! original Q4_K matrix, plus zero rows padding the last group. With
+//! `ML2_REPACK_ONCE=1` the decoder releases the original bytes, so the net
+//! cost is the 6% of padding and scales. `Q4kMatrix::dot_one` is the
+//! single-token GEMV over the same layout, with the bits of `PackedK::dot`.
 //! Its activations are interleaved once per group of four tokens.
 //!
 //! Integer sums are exact. The float operations per row, token and block are
@@ -72,6 +75,48 @@ impl Wide {
                     chunk[r] = *eight;
                 }
             }
+        }
+        out
+    }
+}
+
+const WIDE_BYTES: usize = size_of::<Wide>();
+
+impl Wide {
+    fn to_bytes(&self, out: &mut [u8; WIDE_BYTES]) {
+        let mut at = 0;
+        for v in self.d.iter().chain(&self.dmin) {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            at += 4;
+        }
+        for row in self.scales.iter().chain(&self.mins) {
+            out[at..at + WIDE].copy_from_slice(row);
+            at += WIDE;
+        }
+        for chunk in self.w.iter().flatten().flatten() {
+            out[at..at + 8].copy_from_slice(chunk);
+            at += 8;
+        }
+        debug_assert_eq!(at, WIDE_BYTES);
+    }
+
+    fn from_bytes(b: &[u8; WIDE_BYTES]) -> Self {
+        let f = |i: usize| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+        let mut out = Self {
+            d: std::array::from_fn(f),
+            dmin: std::array::from_fn(|i| f(WIDE + i)),
+            scales: [[0; WIDE]; 8],
+            mins: [[0; WIDE]; 8],
+            w: [[[[0; 8]; WIDE]; 4]; 4],
+        };
+        let mut at = 64;
+        for row in out.scales.iter_mut().chain(out.mins.iter_mut()) {
+            row.copy_from_slice(&b[at..at + WIDE]);
+            at += WIDE;
+        }
+        for chunk in out.w.iter_mut().flatten().flatten() {
+            chunk.copy_from_slice(&b[at..at + 8]);
+            at += 8;
         }
         out
     }
@@ -207,6 +252,15 @@ pub fn q4_repack_enabled() -> bool {
         && !arm_reference()
 }
 
+/// True with `ML2_REPACK_ONCE=1` on top of `ML2_ARM_REPACK=1`. Decode and
+/// prefill then read only the eight-row copy: the decoder releases the
+/// original bytes of each matrix whose copy it built. Off by default.
+pub fn q4_repack_once_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("ML2_REPACK_ONCE").is_some_and(|v| v == "1"))
+        && q4_repack_enabled()
+}
+
 /// Score the leading complete groups of four rows for four tokens, packing
 /// each block on the stack. Returns the number of rows consumed. The caller
 /// has checked that `rows` is a whole number of rows.
@@ -308,6 +362,77 @@ impl Q4kMatrix {
             groups,
             rows,
             blocks,
+        })
+    }
+
+    /// Rows of the original matrix.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Bytes per row of the original matrix.
+    pub fn stride(&self) -> usize {
+        self.blocks * BLOCK
+    }
+
+    /// Write the resident layout, little endian, exactly `required` bytes.
+    /// The format does not depend on the host, so a stored copy loads anywhere.
+    pub fn write_repacked(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut buf = [0u8; WIDE_BYTES];
+        for g in &self.groups {
+            g.to_bytes(&mut buf);
+            out.write_all(&buf)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild a copy written by `write_repacked` for a matrix of `rows` rows
+    /// and `stride` bytes per row. Rejects short input and nonfinite scales.
+    pub fn read_repacked(
+        input: &mut impl std::io::Read,
+        rows: usize,
+        stride: usize,
+    ) -> Result<Self, &'static str> {
+        let bytes = Self::required(rows, stride).ok_or("invalid Q4_K matrix dimensions")?;
+        let blocks = stride / BLOCK;
+        let mut groups = Vec::new();
+        groups
+            .try_reserve_exact(bytes / WIDE_BYTES)
+            .map_err(|_| "Q4_K repack allocation failed")?;
+        let mut buf = [0u8; WIDE_BYTES];
+        for _ in 0..bytes / WIDE_BYTES {
+            input
+                .read_exact(&mut buf)
+                .map_err(|_| "short repacked Q4_K data")?;
+            let group = Wide::from_bytes(&buf);
+            if !group.d.iter().chain(&group.dmin).all(|v| v.is_finite()) {
+                return Err("nonfinite Q4_K scale");
+            }
+            groups.push(group);
+        }
+        Ok(Self {
+            groups,
+            rows,
+            blocks,
+        })
+    }
+
+    /// Single-token GEMV over rows `first..first + count`. `x` holds exactly
+    /// one token; `consume` gets the row relative to `first` and its score.
+    /// The float steps and their order are those of `PackedK::dot`, so the
+    /// scores have the same bits as the original layout on every path.
+    pub fn dot_one(
+        &self,
+        x: &Q4kTokens,
+        first: usize,
+        count: usize,
+        mut consume: impl FnMut(usize, f32),
+    ) -> Result<(), &'static str> {
+        if x.count != 1 {
+            return Err("single-token repacked projection needs one token");
+        }
+        self.dot_rows(std::slice::from_ref(x), first, count, |r, _, scores| {
+            consume(r, scores[0]);
         })
     }
 
@@ -519,6 +644,65 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!((used, seen), (8, 8));
+            }
+        }
+    }
+
+    #[test]
+    fn one_token_gemv_matches_reference_bits_for_odd_shapes_and_ranges() {
+        for blocks in [1, 3, 7] {
+            let x = tokens(blocks);
+            let stride = blocks * BLOCK;
+            for rows in [1, 3, 8, 9, 15, 17] {
+                let data = weights(rows, blocks);
+                let want: Vec<u32> = expected(&x[..1], &data, stride)
+                    .into_iter()
+                    .map(|r| r[0])
+                    .collect();
+                let m = Q4kMatrix::new(&data, stride).unwrap();
+                let one = Q4kTokens::new(&x[..1]).unwrap();
+                assert_eq!(
+                    Q4kMatrix::required(rows, stride),
+                    Some(rows.div_ceil(8) * blocks * size_of::<Wide>())
+                );
+                for first in 0..=rows {
+                    for count in 0..=rows - first {
+                        let mut got = Vec::new();
+                        m.dot_one(&one, first, count, |i, v| {
+                            assert_eq!(i, got.len());
+                            got.push(v.to_bits());
+                        })
+                        .unwrap();
+                        assert_eq!(got, want[first..first + count]);
+                    }
+                }
+                // Two tokens are a caller error for the GEMV entry point.
+                let two = Q4kTokens::new(&x[..2]).unwrap();
+                assert!(m.dot_one(&two, 0, rows, |_, _| panic!()).is_err());
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn one_token_gemv_matches_affine_decode_bits() {
+        if !i8mm() || arm_reference() {
+            return;
+        }
+        for blocks in [1, 3, 7] {
+            let x = tokens(blocks);
+            let stride = blocks * BLOCK;
+            for rows in [1, 9, 17] {
+                let data = weights(rows, blocks);
+                let m = Q4kMatrix::new(&data, stride).unwrap();
+                let one = Q4kTokens::new(&x[..1]).unwrap();
+                let mut got = vec![0u32; rows];
+                m.dot_one(&one, 0, rows, |i, v| got[i] = v.to_bits())
+                    .unwrap();
+                for (row, bits) in data.chunks_exact(stride).zip(got) {
+                    // The single-token decode path, which reads the original layout.
+                    assert_eq!(x[0].dot(Kind::Q4K, row).unwrap().to_bits(), bits);
+                }
             }
         }
     }

@@ -45,3 +45,15 @@ Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result in
 ## Verify
 
 Run `bash native/android/test.sh` to check settings and split UTF-8. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. Android device execution remains unverified.
+
+## Build settings
+
+Both `scripts/android-arm64.sh` and `native/android/build.sh` use thin LTO by default and take these optional variables.
+
+| Variable | Effect |
+|---|---|
+| `ML2_BUILD_LTO=off` or `fat` | Plain release profile, or fat LTO (thin is the default) |
+| `ML2_BUILD_CPU=sm7635` | Builds in dotprod, i8mm, LSE and RCpc. The result crashes on CPUs without them |
+| `ML2_BUILD_PGO=file.profdata` | Uses a merged profile, such as `train.profdata` from [ANDROID_PGO.md](ANDROID_PGO.md) |
+
+The default build writes to `target/aarch64-linux-android/thin` and `target/connector`. A build with any other setting is written to its own folder, such as `target/connector-nolto`. On a phone, thin LTO plus the pin and repack switches gave the fastest first token; chip-specific features added nothing. Profiles are trained with the command line program, so check how much of one applies to the library before trusting a library result.

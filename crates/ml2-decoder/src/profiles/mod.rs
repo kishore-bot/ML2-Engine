@@ -20,6 +20,7 @@ mod pool;
 pub use phases::Phases;
 pub use pool::Parallelism;
 mod repack;
+mod repack_cache;
 mod request;
 pub use request::{ExactPrefix, PrefixIdentity, SavedPrefix, StateMemory};
 mod residency;
@@ -307,7 +308,10 @@ impl Model {
         profile.parse = parse.elapsed();
         check_cancel(cancel)?;
         let setup = Instant::now();
-        let reader = Reader::verified(file, tile, size, pages)?;
+        let mut reader = Reader::verified(file, tile, size, pages)?;
+        reader
+            .panels
+            .set_cache(repack_cache::RepackCache::from_env(&digest, size as u64));
         let create = Instant::now();
         let pool = Pool::new(cpu.settings().into());
         profile.pool_creation = create.elapsed();
@@ -600,6 +604,36 @@ impl Model {
         workspace: &mut BatchWorkspace,
         predict: bool,
     ) -> Result<Vec<f32>> {
+        self.forward(ids, states, workspace, usize::from(predict))?;
+        workspace.x.pop().ok_or_else(|| "empty batch".into())
+    }
+
+    /// Hidden rows of the last `score` positions, in order. Used to verify
+    /// speculative drafts; hand each row back to the workspace when done.
+    fn hidden_rows(
+        &mut self,
+        ids: &[usize],
+        states: &mut [Cache],
+        workspace: &mut BatchWorkspace,
+        score: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if score == 0 || score > ids.len() {
+            return Err("invalid scored row count".into());
+        }
+        self.forward(ids, states, workspace, score)?;
+        Ok(workspace.x.split_off(ids.len() - score))
+    }
+
+    /// Run every layer, appending all positions to the caches. Only the last
+    /// `score` rows are carried through the final layer's FFN. They are left
+    /// at the end of `workspace.x`.
+    fn forward(
+        &mut self,
+        ids: &[usize],
+        states: &mut [Cache],
+        workspace: &mut BatchWorkspace,
+        score: usize,
+    ) -> Result<()> {
         let _graph = self.pool.graph();
         let available = workspace.memory.available();
         // Stream the rest of this request. A later one may read them again.
@@ -608,6 +642,7 @@ impl Model {
         }
         self.reader.partial.pressure(available);
         self.reader.panels.pressure(available);
+        self.reader.sync_release();
         self.hot.pressure(available);
         let emb = self.plan.embedding;
         if self.reader.timer.enabled {
@@ -644,7 +679,7 @@ impl Model {
             let layer = self.plan.blocks[i];
             let final_layer = i + 1 == self.plan.blocks.len();
             let first = if final_layer && allow_prune {
-                ids.len() - usize::from(predict)
+                ids.len() - score
             } else {
                 0
             };
@@ -709,7 +744,11 @@ impl Model {
                 }
                 break;
             }
-            let first = if final_layer { ids.len() - 1 } else { 0 };
+            let first = if final_layer {
+                ids.len() - score.max(1)
+            } else {
+                0
+            };
             let x = &mut x[first..];
             let z = &mut z[first..];
             let start = self.reader.timer.start();
@@ -734,7 +773,29 @@ impl Model {
                 audit::row(i, "ffn", &x[x.len() - 1])?;
             }
         }
-        x.pop().ok_or_else(|| "empty batch".into())
+        Ok(())
+    }
+
+    /// Greedy token for each row, with the same norm and ordered tie rule as
+    /// `head`. One pass over the output matrix serves every row.
+    fn head_rows(&mut self, rows: &mut [Vec<f32>]) -> Result<Vec<usize>> {
+        for x in rows.iter_mut() {
+            norm(x, &self.tensor(self.plan.output_norm)?, self.eps);
+        }
+        let emb = self.plan.embedding;
+        let started = self.reader.timer.start();
+        let best =
+            ml_tensor::dispatch::with_head(|| self.reader.argmax_rows(&mut self.pool, emb, rows))?;
+        self.reader.timer.phases.head += since(started);
+        best.into_iter()
+            .map(|(score, id)| {
+                if score.is_finite() {
+                    Ok(id)
+                } else {
+                    Err("invalid logits".into())
+                }
+            })
+            .collect()
     }
 
     fn head(&mut self, x: &mut Vec<f32>) -> Result<usize> {

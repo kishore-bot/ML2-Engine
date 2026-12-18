@@ -120,6 +120,42 @@ pub fn decode_half(b: [u8; 2]) -> f32 {
     };
     f32::from_bits(bits)
 }
+/// Hardware FP16 -> FP32 for the first two bytes of `b` (little endian).
+/// Equal to `decode_half` for every value except that a signalling NaN comes
+/// back quieted. Every caller multiplies the result at once, and that
+/// multiplication quiets the NaN with the same payload, so results match.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn decode_half_hw(b: &[u8]) -> f32 {
+    use std::arch::{aarch64::float32x4_t, asm};
+    assert!(b.len() >= 2);
+    let v: float32x4_t;
+    // SAFETY: the assert covers the two bytes read. FCVT H->S is base ARMv8.
+    unsafe {
+        asm!("ldr {t:h}, [{p}]", "fcvt {t:s}, {t:h}",
+             p = in(reg) b.as_ptr(), t = out(vreg) v,
+             options(pure, readonly, nostack, preserves_flags));
+        std::arch::aarch64::vgetq_lane_f32::<0>(v)
+    }
+}
+
+/// Two adjacent FP16 values (bytes 0..2 and 2..4) with one load and one FCVTL.
+/// Same NaN note as `decode_half_hw`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn decode_half_pair_hw(b: &[u8]) -> (f32, f32) {
+    use std::arch::{aarch64::float32x4_t, aarch64::vgetq_lane_f32, asm};
+    assert!(b.len() >= 4);
+    let v: float32x4_t;
+    // SAFETY: the assert covers the four bytes read.
+    unsafe {
+        asm!("ldr {t:s}, [{p}]", "fcvtl {t:v}.4s, {t:v}.4h",
+             p = in(reg) b.as_ptr(), t = out(vreg) v,
+             options(pure, readonly, nostack, preserves_flags));
+        (vgetq_lane_f32::<0>(v), vgetq_lane_f32::<1>(v))
+    }
+}
+
 fn scalar(w: &[u8; 18], x: &[u8; 34]) -> i32 {
     let mut sum = 0;
     for j in 0..16 {
@@ -329,6 +365,33 @@ pub fn project(data: &[u8], input: &[f32], batch: usize) -> Result<Vec<f32>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every FP16 pattern: finite and infinite values match bit for bit, and
+    /// NaNs match once the quiet bit is set (the next multiplication does so).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn hardware_half_matches_software_for_all_patterns() {
+        let same = |hw: f32, sw: f32| {
+            if sw.is_nan() {
+                assert!(hw.is_nan());
+                assert_eq!(hw.to_bits() | 0x40_0000, sw.to_bits() | 0x40_0000);
+                // The following multiplication gives identical bits.
+                assert_eq!((hw * 1.5).to_bits(), (sw * 1.5).to_bits());
+            } else {
+                assert_eq!(hw.to_bits(), sw.to_bits());
+            }
+        };
+        for x in 0..=u16::MAX {
+            let b = x.to_le_bytes();
+            same(decode_half_hw(&b), decode_half(b));
+            let y = x.rotate_left(5).to_le_bytes();
+            let pair = [b[0], b[1], y[0], y[1]];
+            let (p, q) = decode_half_pair_hw(&pair);
+            same(p, decode_half(b));
+            same(q, decode_half(y));
+        }
+    }
+
     #[test]
     fn rectangular_linear() {
         let mut y = [0.; 4];

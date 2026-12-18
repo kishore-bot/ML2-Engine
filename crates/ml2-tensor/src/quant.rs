@@ -5,11 +5,13 @@ mod arm;
 mod narrow;
 mod packed;
 mod q4_repack;
+mod q6_repack;
 pub mod repacked;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 pub use packed::{PackedK, arm_reference};
-pub use q4_repack::{Q4kMatrix, Q4kTokens, q4_repack_enabled};
+pub use q4_repack::{Q4kMatrix, Q4kTokens, q4_repack_enabled, q4_repack_once_enabled};
+pub use q6_repack::{Q6kMatrix, Q6kTokens};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
 /// and compatible input shape are still required at each dispatch.

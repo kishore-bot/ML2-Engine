@@ -315,3 +315,49 @@ fn prefix_keeps_state_and_invalidates_logits() {
     assert_eq!(actual.len(), reference.len());
     assert!(actual == reference);
 }
+
+#[test]
+#[ignore = "requires ML2_SMOL pointing to the verified SmolLM2 GGUF"]
+fn ngram_speculation_matches_plain_greedy() {
+    let path = std::env::var_os("ML2_SMOL").unwrap();
+    let cfg = Config {
+        threads: 2,
+        context: 512,
+        ..Config::default()
+    };
+    let mut session = Session::open(path, cfg).unwrap();
+    let mut run = |prompt: &str, switch: Option<&str>| {
+        // SAFETY: this is the only test in this binary that touches the variable
+        // and it is ignored by default; run it alone.
+        unsafe {
+            match switch {
+                Some(v) => std::env::set_var("ML2_SPEC_NGRAM", v),
+                None => std::env::remove_var("ML2_SPEC_NGRAM"),
+            }
+        }
+        let mut out = Vec::new();
+        session
+            .generate_ids(
+                Input::Completion(prompt),
+                96,
+                &AtomicBool::new(false),
+                |id, _| {
+                    out.push(id);
+                    true
+                },
+            )
+            .unwrap();
+        out
+    };
+    for prompt in [
+        "one two three four one two three four one two three four one two three",
+        "The board voted to approve the budget and then",
+    ] {
+        let plain = run(prompt, None);
+        assert!(!plain.is_empty());
+        for n in ["2", "4", "8"] {
+            assert_eq!(run(prompt, Some(n)), plain, "n={n} prompt={prompt}");
+        }
+    }
+    unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
+}

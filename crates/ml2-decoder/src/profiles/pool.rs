@@ -1,6 +1,6 @@
 //! Persistent workers with an active subset. Dynamic claims are the
 //! default. Static ranges are available only for independent math chunks.
-//! The calling thread works too. It is pinned only with `ML2_PIN_EACH=1`, and
+//! The calling thread works too. It is pinned by default on Android arm64 (`ML2_PIN_EACH=0` disables), or with `ML2_PIN_EACH=1`, and
 //! only while a job or graph guard is live.
 //!
 //! `ML2_SPIN_MS=<n>` (at most 50) keeps idle workers and the joining caller
@@ -494,6 +494,29 @@ fn software_budget_never_impersonates_hardware() {
     }
 }
 
+/// One fast core per thread is on by default only on Android arm64 (phone:
+/// first token 5.8 s to 4.4 s, 6 of 6 rounds). `ML2_PIN_EACH=1` forces it on
+/// elsewhere and `ML2_PIN_EACH=0` turns it off. Without enough allowed fast
+/// cores the pool falls back to its earlier placement.
+const PIN_EACH_DEFAULT: bool = cfg!(all(target_os = "android", target_arch = "aarch64"));
+
+fn pin_each_enabled(env: Option<&str>, default: bool) -> bool {
+    match env {
+        Some("0") => false,
+        Some("1") => true,
+        _ => default,
+    }
+}
+
+#[test]
+fn pin_each_environment_switch() {
+    assert!(!pin_each_enabled(Some("0"), true));
+    assert!(pin_each_enabled(Some("1"), false));
+    assert!(pin_each_enabled(None, true));
+    assert!(!pin_each_enabled(None, false));
+    assert!(pin_each_enabled(Some("x"), true));
+}
+
 impl Pool {
     /// A worker that cannot be started or pinned only costs speed.
     pub(super) fn new(config: Parallelism) -> Self {
@@ -501,7 +524,10 @@ impl Pool {
             config,
             spin_budget(std::env::var("ML2_SPIN").ok().as_deref()),
             spin_budget(std::env::var("ML2_GRAPH_SPIN").ok().as_deref()),
-            std::env::var("ML2_PIN_EACH").as_deref() == Ok("1"),
+            pin_each_enabled(
+                std::env::var("ML2_PIN_EACH").ok().as_deref(),
+                PIN_EACH_DEFAULT,
+            ),
             spin_window(std::env::var("ML2_SPIN_MS").ok().as_deref()),
             None,
         )

@@ -79,6 +79,11 @@ pub(super) struct Reader {
     pub(super) panels: super::repack::Panels,
     /// `ML2_ARM_REPACK=1` with a kernel that can run it.
     q4_repack: bool,
+    /// `ML2_REPACK_ONCE=1` on top of that: decode reads the repacked copies.
+    q4_once: bool,
+    /// File ranges `[start, end)` whose original bytes were released from
+    /// `resident` because a repacked copy replaces them. Sorted, disjoint.
+    holes: Vec<(usize, usize)>,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
@@ -97,16 +102,67 @@ impl Reader {
         self.panels.clear();
         self.partial.clear();
         self.resident = Vec::new();
+        self.holes.clear();
     }
     pub(super) fn resident_rows(&self, s: Span) -> Result<&[u8], String> {
-        let end = s
-            .rows
-            .checked_mul(s.stride)
-            .and_then(|n| s.start.checked_add(n))
-            .ok_or("matrix extent overflow")?;
-        self.resident
-            .get(s.start..end)
-            .ok_or_else(|| "short matrix".into())
+        span_bytes(&self.resident, &self.holes, s).ok_or_else(|| "short matrix".into())
+    }
+    /// Panels that stand in for released bytes must stay. If the budget
+    /// dropped one, the retained buffer cannot serve it, so it goes too and
+    /// the next request streams or reloads the original file.
+    pub(super) fn sync_release(&mut self) {
+        if self
+            .holes
+            .iter()
+            .any(|&(start, _)| !self.panels.contains(start))
+        {
+            self.discard_resident();
+        }
+    }
+    /// Build the repacked copy of each listed Q4_K or Q6_K matrix that the budget
+    /// admits, then remove those matrices' original bytes from `resident`.
+    /// Only whole, untouched buffers qualify. Returns the bytes released.
+    pub(super) fn release_q4k(&mut self, spans: &[Span]) -> Result<usize, String> {
+        if !self.q4_once || !self.holes.is_empty() || self.resident.is_empty() {
+            return Ok(0);
+        }
+        let mut ranges = Vec::new();
+        for &s in spans {
+            if !matches!(s.kind, Kind::Q4K | Kind::Q6K) {
+                continue;
+            }
+            let Some(data) = span_bytes(&self.resident, &[], s) else {
+                continue;
+            };
+            let built = if s.kind == Kind::Q4K {
+                self.panels.get_q4k(s, data).is_some()
+            } else {
+                self.panels.get_q6k(s, data).is_some()
+            };
+            if built {
+                ranges.push((s.start, s.start + data.len()));
+            }
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err("overlapping projection spans".into());
+        }
+        // Compact in place: keep every byte outside the released ranges.
+        let total = self.resident.len();
+        let (mut read, mut write) = (0, 0);
+        for &(start, end) in &ranges {
+            self.resident.copy_within(read..start, write);
+            write += start - read;
+            read = end;
+        }
+        self.resident.copy_within(read..total, write);
+        write += total - read;
+        let released = total - write;
+        self.resident.truncate(write);
+        self.resident.shrink_to_fit();
+        self.holes = ranges;
+        Ok(released)
     }
     #[cfg(test)]
     fn new(mut file: impl Read + Seek + Send + 'static, tile: usize) -> Result<Self, String> {
@@ -155,6 +211,8 @@ impl Reader {
             partial: Default::default(),
             panels: Default::default(),
             q4_repack: quant::q4_repack_enabled(),
+            q4_once: quant::q4_repack_once_enabled(),
+            holes: Vec::new(),
             jobs,
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
@@ -190,6 +248,8 @@ impl Reader {
         self.bytes += buf.len();
         self.reads += 1;
         self.resident = buf;
+        // A fresh buffer holds every original byte again.
+        self.holes.clear();
         Ok(true)
     }
     pub fn unfilled_tile_bytes(&self) -> usize {
@@ -233,6 +293,24 @@ impl Reader {
     ) -> Result<(), String> {
         if x.len() != s.cols {
             return Err("projection width mismatch".into());
+        }
+        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q4K {
+            let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
+            if let Some(matrix) = self.panels.get_q4k(s, source) {
+                let token = quant::Q4kTokens::new(&[quant::PackedK::new(x)?])?;
+                return matrix
+                    .dot_one(&token, 0, s.rows, consume)
+                    .map_err(String::from);
+            }
+        }
+        if self.q4_once && self.panels.enabled() && s.kind == Kind::Q6K {
+            let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
+            if let Some(matrix) = self.panels.get_q6k(s, source) {
+                let token = quant::Q6kTokens::single(&quant::PackedK::new(x)?)?;
+                return matrix
+                    .dot_one(&token, 0, s.rows, consume)
+                    .map_err(String::from);
+            }
         }
         let started = self.timer.start();
         let waited = self.timer.phases.read_wait;
@@ -328,6 +406,29 @@ impl Reader {
         }
         Ok(best)
     }
+    /// `argmax` for several rows with one pass over the weights. Each dot keeps
+    /// the single-row accumulation order, and the scan breaks ties the same way.
+    pub fn argmax_rows(
+        &mut self,
+        pool: &mut Pool,
+        s: Span,
+        xs: &[Vec<f32>],
+    ) -> Result<Vec<(f32, usize)>, String> {
+        let mut scores = vec![vec![0.; s.rows]; xs.len()];
+        self.project_batch(pool, s, xs, &mut scores, |_, v| v)?;
+        Ok(scores
+            .iter()
+            .map(|row| {
+                let mut best = (f32::NEG_INFINITY, 0);
+                for (i, &score) in row.iter().enumerate() {
+                    if score.is_nan() || score > best.0 {
+                        best = (score, i);
+                    }
+                }
+                best
+            })
+            .collect())
+    }
     fn record(
         &mut self,
         s: Span,
@@ -364,12 +465,70 @@ impl Reader {
         {
             return Err("projection batch shape mismatch".into());
         }
+        // Released matrices are only readable through their repacked copy.
+        macro_rules! resident_one {
+            ($kind:expr, $get:ident, $matrix:ty, $tokens:expr) => {
+                if let [x] = inputs
+                    && self.q4_once
+                    && s.kind == $kind
+                    && self.panels.enabled()
+                {
+                    let start = self.timer.start();
+                    let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
+                    if let Some(matrix) = self.panels.$get(s, source) {
+                        let repack = since(start);
+                        let token = $tokens(&quant::PackedK::new(x)?)?;
+                        let parallel = pool.config.split_decode
+                            && pool.threads() > 1
+                            && s.stride * s.rows >= PARALLEL_BYTES;
+                        let threads = if parallel { pool.threads() } else { 1 };
+                        let chunk = if parallel {
+                            s.rows
+                                .div_ceil(threads * 8)
+                                .next_multiple_of(<$matrix>::ROWS)
+                        } else {
+                            s.rows
+                        };
+                        pool.for_chunks(parallel, &mut out[0], chunk, |i, ys| {
+                            matrix
+                                .dot_one(&token, i * chunk, ys.len(), |j, value| {
+                                    ys[j] = update(ys[j], value);
+                                })
+                                .map_err(String::from)
+                        })?;
+                        if start.is_some() {
+                            self.timer.phases.repack += repack;
+                            self.timer.phases.panel_calls += 1;
+                            let waited = self.timer.phases.read_wait;
+                            self.record(
+                                s,
+                                since(start),
+                                std::time::Duration::ZERO,
+                                waited,
+                                threads,
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
+            };
+        }
+        resident_one!(Kind::Q4K, get_q4k, quant::Q4kMatrix, |p| {
+            quant::Q4kTokens::new(std::slice::from_ref(p))
+        });
+        resident_one!(
+            Kind::Q6K,
+            get_q6k,
+            quant::Q6kMatrix,
+            quant::Q6kTokens::single
+        );
         if let [x] = inputs
             && s.kind == Kind::Q5_0
             && self.panels.enabled()
         {
             let start = self.timer.start();
-            if let Some(matrix) = self.panels.get(s, &self.resident) {
+            let source = span_bytes(&self.resident, &self.holes, s).unwrap_or_default();
+            if let Some(matrix) = self.panels.get(s, source) {
                 let repack = since(start);
                 let activation = quant::Packed32::new(x)?;
                 let pack = since(start).saturating_sub(repack);
@@ -434,9 +593,13 @@ impl Reader {
             }
         }
         // Repacked Q5_0 panels have their own decode path.
+        // Released Q4_K matrices are only readable through their panels, so
+        // a single token takes the per-span path, which checks them first.
         let special = inputs.len() == 1
             && self.panels.enabled()
-            && spans.iter().any(|s| s.kind == Kind::Q5_0);
+            && spans.iter().any(|s| {
+                s.kind == Kind::Q5_0 || (self.q4_once && matches!(s.kind, Kind::Q4K | Kind::Q6K))
+            });
         let uses_k_blocks = |s: Span| match s.kind {
             Kind::Q4_0 | Kind::Q4_1 | Kind::IQ4NL | Kind::Q5_0 | Kind::Q8_0 => Some(false),
             Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::IQ4XS => Some(true),
@@ -593,6 +756,7 @@ impl Reader {
                 let mut pack = since(started);
                 // Built on first use and shared by every repacked span.
                 let mut interleaved = None;
+                let mut interleaved6 = None;
                 for (s, out) in spans.into_iter().zip(outputs) {
                     let started = self.timer.start();
                     let q4 =
@@ -600,7 +764,10 @@ impl Reader {
                     if q4
                         && !self.ggml_repack
                         && let Some(tokens) = KTokens::k_tokens(packed)
-                        && let Some(matrix) = self.panels.get_q4k(s, &self.resident)
+                        && let Some(matrix) = self.panels.get_q4k(
+                            s,
+                            span_bytes(&self.resident, &self.holes, s).unwrap_or_default(),
+                        )
                     {
                         let repack = since(started);
                         let mut interleave = std::time::Duration::ZERO;
@@ -622,6 +789,63 @@ impl Reader {
                         let chunk = if parallel {
                             projection_chunk(s.rows, threads, false, layout)
                                 .next_multiple_of(quant::Q4kMatrix::ROWS)
+                                .min(s.rows)
+                        } else {
+                            s.rows
+                        };
+                        projection_views(pool, parallel, out, 0..s.rows, chunk, |i, ys| {
+                            let rows = ys[0].len();
+                            matrix.dot_rows(groups, i * chunk, rows, |r, group, scores| {
+                                let dest = ys[group * TOKENS..].iter_mut();
+                                for (&value, y) in scores.iter().zip(dest) {
+                                    y[r] = update(y[r], value);
+                                }
+                            })?;
+                            Ok(())
+                        })?;
+                        if started.is_some() {
+                            self.timer.phases.repack += repack;
+                            self.timer.phases.panel_calls += 1;
+                            let total = since(started) + pack;
+                            let waited = self.timer.phases.read_wait;
+                            let packing = pack + interleave + repack;
+                            self.record(s, total, packing, waited, threads);
+                            self.timer.phases.pack -= repack;
+                            pack = std::time::Duration::ZERO;
+                        }
+                        continue;
+                    }
+                    // Q6_K matrices take the same route with their own copies.
+                    let q6 =
+                        self.q4_repack && batched && s.kind == Kind::Q6K && packed.len() >= TOKENS;
+                    if q6
+                        && !self.ggml_repack
+                        && let Some(tokens) = KTokens::k_tokens(packed)
+                        && let Some(matrix) = self.panels.get_q6k(
+                            s,
+                            span_bytes(&self.resident, &self.holes, s).unwrap_or_default(),
+                        )
+                    {
+                        let repack = since(started);
+                        let mut interleave = std::time::Duration::ZERO;
+                        if interleaved6.is_none() {
+                            let start = self.timer.start();
+                            interleaved6 = Some(
+                                tokens
+                                    .chunks(TOKENS)
+                                    .map(quant::Q6kTokens::new)
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            );
+                            interleave = since(start);
+                        }
+                        let groups = interleaved6.as_deref().unwrap_or_default();
+                        let parallel = allow_split
+                            && pool.threads() > 1
+                            && (s.rows * s.stride).saturating_mul(packed.len()) >= PARALLEL_BYTES;
+                        let threads = if parallel { pool.threads() } else { 1 };
+                        let chunk = if parallel {
+                            projection_chunk(s.rows, threads, false, layout)
+                                .next_multiple_of(quant::Q6kMatrix::ROWS)
                                 .min(s.rows)
                         } else {
                             s.rows
@@ -796,14 +1020,13 @@ impl Reader {
             return Err("invalid tile range".into());
         }
         if !self.resident.is_empty() {
-            let data = self
-                .resident
-                .get(s.start..)
-                .ok_or("invalid resident offset")?;
-            let rows = data
-                .get(..s.rows.checked_mul(s.stride).ok_or("weight size overflow")?)
-                .ok_or("short resident weights")?;
-            return consume(0, &rows[start * s.stride..(start + n) * s.stride]);
+            if let Some(rows) = span_bytes(&self.resident, &self.holes, s) {
+                return consume(0, &rows[start * s.stride..(start + n) * s.stride]);
+            }
+            // A released matrix reads from the file below, verified as usual.
+            if !released(&self.holes, s) {
+                return Err("short resident weights".into());
+            }
         }
         let per_tile = self.tile / s.stride;
         let mut filling = None;
@@ -886,6 +1109,31 @@ impl KTokens for quant::Packed32 {
 }
 
 // Opt in separately from the CPU kernel selection for A/B runs.
+/// Bytes of `s` in the retained buffer, or None when they are not there.
+/// Without released matrices the file offset is the buffer offset.
+fn span_bytes<'a>(resident: &'a [u8], holes: &[(usize, usize)], s: Span) -> Option<&'a [u8]> {
+    let len = s.rows.checked_mul(s.stride)?;
+    let end = s.start.checked_add(len)?;
+    let mut removed = 0;
+    for &(start, stop) in holes {
+        if stop <= s.start {
+            removed += stop - start;
+        } else if start < end {
+            return None;
+        }
+    }
+    let at = s.start - removed;
+    resident.get(at..at + len)
+}
+
+/// Whether a released matrix lies inside `s`. Its bytes come from the file.
+fn released(holes: &[(usize, usize)], s: Span) -> bool {
+    let end = s.start.saturating_add(s.rows.saturating_mul(s.stride));
+    holes
+        .iter()
+        .any(|&(start, stop)| start < end && s.start < stop)
+}
+
 fn arm_layout() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(target_arch = "aarch64", target_endian = "little"))
@@ -1094,6 +1342,202 @@ mod tests {
                     let cached = if tokens >= 4 { cached } else { 0 };
                     assert_eq!(r.panels.bytes(), cached);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn released_q4k_keeps_bits_and_drops_only_the_original_bytes() {
+        let (blocks, rows) = (3, 21);
+        let cols = 256 * blocks;
+        let mut spans = [Kind::Q4K, Kind::Q6K, Kind::Q4K].map(|kind| Span {
+            start: 0,
+            rows,
+            cols,
+            stride: blocks * if kind == Kind::Q4K { 144 } else { 210 },
+            kind,
+        });
+        let mut data = Vec::new();
+        for span in &mut spans {
+            span.start = data.len();
+            let width = span.stride / blocks;
+            for i in 0..rows * blocks {
+                let mut block: Vec<u8> = (0..width)
+                    .map(|j| (((i * width + j) as u32).wrapping_mul(2654435761) >> 24) as u8)
+                    .collect();
+                if span.kind == Kind::Q4K {
+                    block[..4].copy_from_slice(&[(i % 251) as u8, 0x2c, i as u8, 0x21]);
+                } else {
+                    block[208..].copy_from_slice(&[0, 0x21]);
+                }
+                data.extend(block);
+            }
+        }
+        let q4 = quant::Q4kMatrix::required(rows, spans[0].stride).unwrap();
+        let q4_source = rows * spans[0].stride;
+        let mut pool = Pool::new(Parallelism {
+            threads: 3,
+            multi_token_kernel: true,
+            split_decode: true,
+            ..Parallelism::from(CpuSettings::default())
+        });
+        let run = |r: &mut Reader, pool: &mut Pool, tokens: usize| -> Vec<u32> {
+            let inputs: Vec<Vec<f32>> = (0..tokens)
+                .map(|t| {
+                    (0..cols)
+                        .map(|i| ((i * 31 + t * 17) % 97) as f32 / 13. - 3.)
+                        .collect()
+                })
+                .collect();
+            let mut out: [Vec<Vec<f32>>; 3] = std::array::from_fn(|_| vec![Vec::new(); tokens]);
+            let [a, b, c] = &mut out;
+            r.project_qkv(pool, spans, &inputs, [a, b, c]).unwrap();
+            let mut up = vec![vec![0.5; rows]; tokens];
+            r.project_batch(pool, spans[2], &inputs, &mut up, |x, y| x * 3. + y)
+                .unwrap();
+            let mut single = vec![0.; rows];
+            r.project(spans[0], &inputs[0], |i, v| single[i] = v)
+                .unwrap();
+            out.iter()
+                .flatten()
+                .chain(&up)
+                .flatten()
+                .copied()
+                .chain(single)
+                .map(f32::to_bits)
+                .collect()
+        };
+        let fresh = |once: bool, budget: usize| {
+            let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+            assert!(
+                r.retain_cancellable(data.len(), &AtomicBool::new(false))
+                    .unwrap()
+            );
+            r.q4_repack = once;
+            r.q4_once = once;
+            r.panels.configure(budget);
+            r.panels.begin(Some(u64::MAX), 0);
+            r
+        };
+        for tokens in [1, 5] {
+            let want = run(&mut fresh(false, 0), &mut pool, tokens);
+            // Budget for both Q4_K copies, then for one of them.
+            for (budget, released) in [(2 * q4, 2 * q4_source), (q4, q4_source)] {
+                let mut r = fresh(true, budget);
+                let spans_before = r.resident.len();
+                let freed = r.release_q4k(&spans).unwrap();
+                assert_eq!(freed, released);
+                assert_eq!(r.resident.len(), spans_before - freed);
+                assert_eq!(r.panels.bytes(), released / q4_source * q4);
+                assert_eq!(run(&mut r, &mut pool, tokens), want);
+                // Releasing again is a no-op while the copies stand.
+                assert_eq!(r.release_q4k(&spans).unwrap(), 0);
+            }
+        }
+        // Losing the budget takes the retained buffer with the copies.
+        let mut r = fresh(true, 2 * q4);
+        r.release_q4k(&spans).unwrap();
+        r.panels.configure(0);
+        r.sync_release();
+        assert!(r.resident.is_empty());
+        assert!(r.holes.is_empty());
+    }
+
+    #[test]
+    fn resident_q6_repack_keeps_bits_under_budget_and_release() {
+        let (blocks, rows) = (3, 21);
+        let cols = 256 * blocks;
+        let mut spans = [Kind::Q6K; 3].map(|kind| Span {
+            start: 0,
+            rows,
+            cols,
+            stride: blocks * if kind == Kind::Q4K { 144 } else { 210 },
+            kind,
+        });
+        let mut data = Vec::new();
+        for span in &mut spans {
+            span.start = data.len();
+            let width = span.stride / blocks;
+            for i in 0..rows * blocks {
+                let mut block: Vec<u8> = (0..width)
+                    .map(|j| (((i * width + j) as u32).wrapping_mul(2654435761) >> 24) as u8)
+                    .collect();
+                if span.kind == Kind::Q4K {
+                    block[..4].copy_from_slice(&[(i % 251) as u8, 0x2c, i as u8, 0x21]);
+                } else {
+                    block[208..].copy_from_slice(&[(i % 251) as u8, 0x21]);
+                }
+                data.extend(block);
+            }
+        }
+        let q6 = quant::Q6kMatrix::required(rows, spans[0].stride).unwrap();
+        let q6_source = rows * spans[0].stride;
+        let mut pool = Pool::new(Parallelism {
+            threads: 3,
+            multi_token_kernel: true,
+            split_decode: true,
+            ..Parallelism::from(CpuSettings::default())
+        });
+        let run = |r: &mut Reader, pool: &mut Pool, tokens: usize| -> Vec<u32> {
+            let inputs: Vec<Vec<f32>> = (0..tokens)
+                .map(|t| {
+                    (0..cols)
+                        .map(|i| ((i * 31 + t * 17) % 97) as f32 / 13. - 3.)
+                        .collect()
+                })
+                .collect();
+            let mut out: [Vec<Vec<f32>>; 3] = std::array::from_fn(|_| vec![Vec::new(); tokens]);
+            let [a, b, c] = &mut out;
+            r.project_qkv(pool, spans, &inputs, [a, b, c]).unwrap();
+            let mut up = vec![vec![0.5; rows]; tokens];
+            r.project_batch(pool, spans[2], &inputs, &mut up, |x, y| x * 3. + y)
+                .unwrap();
+            let mut single = vec![0.; rows];
+            r.project(spans[0], &inputs[0], |i, v| single[i] = v)
+                .unwrap();
+            out.iter()
+                .flatten()
+                .chain(&up)
+                .flatten()
+                .copied()
+                .chain(single)
+                .map(f32::to_bits)
+                .collect()
+        };
+        let fresh = |once: bool, budget: usize| {
+            let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+            assert!(
+                r.retain_cancellable(data.len(), &AtomicBool::new(false))
+                    .unwrap()
+            );
+            r.q4_repack = once;
+            r.q4_once = once;
+            r.panels.configure(budget);
+            r.panels.begin(Some(u64::MAX), 0);
+            r
+        };
+        for tokens in [1, 3, 4, 5, 9] {
+            let want = run(&mut fresh(false, 0), &mut pool, tokens);
+            // Batches of four or more build copies as they go. The copies
+            // never exceed the budget and never change a bit.
+            for (budget, cached) in [(3 * q6, 3 * q6), (2 * q6 + 1, 2 * q6), (q6 - 1, 0)] {
+                let mut r = fresh(false, budget);
+                r.q4_repack = true;
+                assert_eq!(run(&mut r, &mut pool, tokens), want);
+                assert!(r.panels.bytes() <= budget);
+                if tokens >= 4 {
+                    assert_eq!(r.panels.bytes(), cached);
+                }
+            }
+            // With ML2_REPACK_ONCE the originals of whatever fit are released.
+            for (budget, released) in [(3 * q6, 3 * q6_source), (q6, q6_source), (1, 0)] {
+                let mut r = fresh(true, budget);
+                let before = r.resident.len();
+                let freed = r.release_q4k(&spans).unwrap();
+                assert_eq!(freed, released);
+                assert_eq!(r.resident.len(), before - freed);
+                assert!(r.panels.bytes() <= budget);
+                assert_eq!(run(&mut r, &mut pool, tokens), want);
             }
         }
     }
