@@ -62,6 +62,16 @@ fn prefix(
     }
 }
 
+/// The cache order that suits the code reading it. The tiled code takes heads
+/// of 64 or 128 channels.
+pub(super) fn arrange(cache: PagedKv, head: usize) -> PagedKv {
+    if tile::chosen() && matches!(head, 64 | 128) {
+        cache.by_head(head)
+    } else {
+        cache
+    }
+}
+
 fn wide_enabled() -> bool {
     static FP32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FP32.get_or_init(|| std::env::var("ML2_ATTN_FP32").as_deref() == Ok("1"))
@@ -507,31 +517,38 @@ pub(super) fn prefill(
     // A batch can straddle KV2's first cold page. In that one batch
     // dispatch by each query's own visible history, just like decode.
     if tile::enabled(cache, base + 1) {
-        pool.for_chunks(parallel, out, tile::QUERIES, |index, rows| {
-            let start = index * tile::QUERIES;
-            let n = rows.len();
-            let mut src: [&[f32]; tile::QUERIES] = [&[]; tile::QUERIES];
-            let mut dst: [&mut [f32]; tile::QUERIES] = std::array::from_fn(|_| &mut [][..]);
-            for (i, row) in rows.iter_mut().enumerate() {
-                src[i] = &q[start + i];
-                row.resize(src[i].len(), 0.);
-                dst[i] = row;
+        let len = q[0].len();
+        let whole = d != 0 && width != 0 && width.is_multiple_of(d);
+        if !whole || len == 0 || !len.is_multiple_of(width) || q.iter().any(|r| r.len() != len) {
+            return Err("invalid tiled query range".into());
+        }
+        // One task is one KV head for some queries, which read its pages once.
+        let (groups, share) = (width / d, tile::QUERIES);
+        let mut tasks: Vec<(usize, Vec<&mut [f32]>)> = Vec::new();
+        for (part, rows) in out.chunks_mut(share).enumerate() {
+            let first = tasks.len();
+            tasks.extend((0..groups).map(|_| (part * share, Vec::with_capacity(rows.len()))));
+            for row in rows {
+                row.resize(len, 0.);
+                let heads = row.chunks_mut(len / groups);
+                for (task, heads) in tasks[first..].iter_mut().zip(heads) {
+                    task.1.push(heads);
+                }
             }
-            tile::block(
-                &src[..n],
-                cache,
-                d,
-                width,
-                base + start + 1,
-                0,
-                &mut dst[..n],
-            )
-        })?;
-        return Ok(if parallel {
-            workers.min(q.len().div_ceil(tile::QUERIES))
+        }
+        let used = if parallel {
+            workers.min(tasks.len())
         } else {
             1
-        });
+        };
+        pool.for_each(parallel, &mut tasks, |i, (start, rows)| {
+            let src: Vec<&[f32]> = q[*start..*start + rows.len()]
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            tile::block(&src, cache, d, width, base + *start + 1, i % groups, rows)
+        })?;
+        return Ok(used);
     }
     // Keep at least one full chunk per participating worker. Small batches
     // benefit more from independent query jobs than sharing a KV scan.

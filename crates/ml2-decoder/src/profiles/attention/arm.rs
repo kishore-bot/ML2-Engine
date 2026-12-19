@@ -93,23 +93,88 @@ pub(super) fn update_block<const RESCALE: bool>(
 /// score has the reduction order of `dot`. Returns the highest score, or None
 /// if any is not finite.
 #[inline]
-pub(super) fn page_scores(
-    head: &[f32],
-    keys: &[[f32; 128]],
-    scale: f32,
-    out: &mut [f32],
-) -> Option<f32> {
-    let d = head.len();
-    assert_eq!(keys.len(), out.len());
-    let (pairs, tail) = out.as_chunks_mut::<2>();
-    for (pair, key) in pairs.iter_mut().zip(keys.as_chunks::<2>().0) {
-        *pair = dot_shared(head, &key[0][..d], &key[1][..d]);
+/// FP16 rows of one page as FP32 columns: `cols[channel][row]`. Missing rows
+/// become zeros.
+pub(super) fn unpack_columns(rows: &[&[u16]], cols: &mut [[f32; 16]]) {
+    let blank = [0u16; 128];
+    let d = cols.len();
+    assert!(rows.len() <= 16 && d <= 128 && d.is_multiple_of(4));
+    assert!(rows.iter().all(|r| r.len() == d));
+    for at in (0..16).step_by(4) {
+        let four: [&[u16]; 4] =
+            std::array::from_fn(|i| rows.get(at + i).copied().unwrap_or(&blank[..d]));
+        for (c, out) in cols.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            // SAFETY: every row holds `d` values and `4 * c + 4 <= d`. Each
+            // store covers columns `at..at + 4` of a row of sixteen.
+            unsafe {
+                let [a, b, c, d] = four.map(|row| {
+                    let input = vld1_u16(row.as_ptr().add(4 * c));
+                    let value: float32x4_t;
+                    asm!("fcvtl {v:v}.4s, {h:v}.4h", v = out(vreg) value, h = in(vreg) input,
+                         options(nomem, nostack, preserves_flags));
+                    value
+                });
+                let (ab, cd) = (vtrnq_f32(a, b), vtrnq_f32(c, d));
+                let low = |x, y| vcombine_f32(vget_low_f32(x), vget_low_f32(y));
+                let high = |x, y| vcombine_f32(vget_high_f32(x), vget_high_f32(y));
+                let turned = [
+                    low(ab.0, cd.0),
+                    low(ab.1, cd.1),
+                    high(ab.0, cd.0),
+                    high(ab.1, cd.1),
+                ];
+                for (row, value) in out.iter_mut().zip(turned) {
+                    vst1q_f32(row.as_mut_ptr().add(at), value);
+                }
+            }
+        }
     }
-    if let ([last], Some(key)) = (tail, keys.last()) {
-        *last = dot_ordered::<32, 8>(head, &key[..d]);
+}
+
+/// Dot products of some heads with the sixteen keys of a page. A score adds
+/// its channels in order, one fused step each, so it does not depend on the
+/// heads computed next to it.
+pub(super) fn column_scores<const H: usize>(
+    heads: [&[f32]; H],
+    cols: &[[f32; 16]],
+    out: &mut [[f32; 16]],
+) {
+    assert!(heads.iter().all(|h| h.len() == cols.len()) && out.len() == H);
+    assert!(cols.len().is_multiple_of(4));
+    // SAFETY: each head has one value per column, read four at a time, and a
+    // column holds four vectors.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.); 4]; H];
+        for (c, four) in cols.as_chunks::<4>().0.iter().enumerate() {
+            let q = heads.map(|h| vld1q_f32(h.as_ptr().add(4 * c)));
+            macro_rules! channel {
+                ($lane:literal) => {
+                    let key: [_; 4] =
+                        std::array::from_fn(|i| vld1q_f32(four[$lane].as_ptr().add(4 * i)));
+                    for (acc, &q) in acc.iter_mut().zip(&q) {
+                        for (a, &k) in acc.iter_mut().zip(&key) {
+                            *a = vfmaq_laneq_f32::<$lane>(*a, k, q);
+                        }
+                    }
+                };
+            }
+            channel!(0);
+            channel!(1);
+            channel!(2);
+            channel!(3);
+        }
+        for (out, acc) in out.iter_mut().zip(acc) {
+            for (i, a) in acc.into_iter().enumerate() {
+                vst1q_f32(out.as_mut_ptr().add(4 * i), a);
+            }
+        }
     }
+}
+
+/// Scale the scores in use and return the highest, None if one is not finite.
+pub(super) fn peak(scores: &mut [f32], scale: f32) -> Option<f32> {
     let (mut peak, mut finite) = (f32::NEG_INFINITY, true);
-    for s in out.iter_mut() {
+    for s in scores {
         *s *= scale;
         finite &= s.is_finite();
         peak = peak.max(*s);
@@ -352,19 +417,38 @@ mod tests {
     }
 
     #[test]
-    fn page_scores_and_weights_match_wide_math() {
+    fn column_scores_and_weights_match_wide_math() {
         for d in [64, 128] {
             let head: Vec<f32> = (0..d).map(|i| ((i * 7) as f32 * 0.31).sin()).collect();
             let keys: [[f32; 128]; 16] =
                 std::array::from_fn(|r| std::array::from_fn(|j| ((r * 37 + j) as f32).cos()));
             for count in 1..=16 {
-                let mut scores = [f32::NAN; 16];
-                let peak = page_scores(&head, &keys[..count], 0.125, &mut scores[..count]).unwrap();
-                for (s, key) in scores[..count].iter().zip(&keys) {
-                    let expected = dot_ordered::<32, 8>(&head, &key[..d]) * 0.125;
-                    assert_eq!(s.to_bits(), expected.to_bits());
+                let half = keys.map(|k| k.map(|x| ml_tensor::quant::encode_half(x).unwrap()));
+                let rows: Vec<&[u16]> = half[..count].iter().map(|k| &k[..d]).collect();
+                let mut cols = [[f32::NAN; 16]; 128];
+                unpack_columns(&rows, &mut cols[..d]);
+                let other: Vec<f32> = head.iter().map(|x| 1. - x).collect();
+                let mut four = [[f32::NAN; 16]; 4];
+                column_scores([&other, &head, &other, &head], &cols[..d], &mut four);
+                let mut two = [[f32::NAN; 16]; 2];
+                column_scores([&head, &other], &cols[..d], &mut two);
+                let mut one = [[f32::NAN; 16]];
+                column_scores([&head], &cols[..d], &mut one);
+                let mut scores = one[0];
+                for same in [four[1], four[3], two[0]] {
+                    assert_eq!(same.map(f32::to_bits), scores.map(f32::to_bits));
+                }
+                assert_eq!(four[0].map(f32::to_bits), two[1].map(f32::to_bits));
+                let peak = peak(&mut scores[..count], 0.125).unwrap();
+                for (s, key) in scores[..count].iter().zip(&half) {
+                    let pairs = head.iter().zip(key);
+                    let sum = pairs.fold(0f32, |sum, (&q, &k)| {
+                        super::super::unpack(k).mul_add(q, sum)
+                    });
+                    assert_eq!(s.to_bits(), (sum * 0.125).to_bits());
                     assert!(*s <= peak);
                 }
+                assert!(scores[count..].iter().all(|&s| s == 0.));
                 let before = scores;
                 let sum = weights(&mut scores, count, peak);
                 let mut wide = 0f64;
@@ -393,9 +477,7 @@ mod tests {
         assert_eq!(weights(&mut s, 16, 0.), 1.);
         assert_eq!(s[..3], [1., 0., 0.]);
         for bad in [f32::INFINITY, f32::NAN] {
-            let mut head = [0.5; 64];
-            head[63] = bad;
-            assert!(page_scores(&head, &[[1.; 128]; 3], 1., &mut [0.; 3]).is_none());
+            assert!(peak(&mut [1., bad, 0.], 1.).is_none());
         }
     }
 

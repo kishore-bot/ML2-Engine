@@ -1,18 +1,26 @@
-//! Four causal queries reuse one decoded 16-position page per KV head.
+//! Up to `QUERIES` causal queries reuse one decoded 16-position page per KV
+//! head. Over a long text most of the time goes into reading the pages, and
+//! sharing them does not change the steps or the bits of any query.
 //! Only the page, 16 scores and running normalizers are materialized.
 use super::super::kv::PAGE;
 use super::{PagedKv, Result, dot};
-pub(super) const QUERIES: usize = 4;
+/// Most queries that share one pass over the pages. More of them no longer fit
+/// the first cache level next to a page and take longer.
+pub(super) const QUERIES: usize = 24;
 
 pub(super) fn enabled(cache: &PagedKv, visible: usize) -> bool {
+    cache.split() || !cache.exact_prefix(visible) || chosen()
+}
+
+/// Whether this code also reads uncompressed pages.
+pub(super) fn chosen() -> bool {
     static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cache.exact_prefix(visible)
-        || *TILED.get_or_init(|| match std::env::var("ML2_ATTN_TILED").as_deref() {
-            Ok("1") => true,
-            Ok(_) => false,
-            // On SM7635 it takes far less time than the FP16 running sums.
-            Err(_) => cfg!(target_arch = "aarch64") && !ml_tensor::quant::arm_reference(),
-        })
+    *TILED.get_or_init(|| match std::env::var("ML2_ATTN_TILED").as_deref() {
+        Ok("1") => true,
+        Ok(_) => false,
+        // On SM7635 it takes far less time than the FP16 running sums.
+        Err(_) => cfg!(target_arch = "aarch64") && !ml_tensor::quant::arm_reference(),
+    })
 }
 
 fn rescale(acc: &mut [f32], mass: &mut f32, factor: f32) {
@@ -58,7 +66,7 @@ pub(super) fn block(
         return Err("invalid tiled query range".into());
     }
     let cold = cache.visible_packed(visible);
-    // A compression boundary may split the four-query tile. Split it before
+    // A compression boundary may split the queries. Split them before
     // reading shared K/V, so a future query never changes earlier scores.
     if cache.visible_packed(visible + q.len() - 1) != cold {
         let cut = (1..q.len())
@@ -81,6 +89,10 @@ pub(super) fn block(
     let avx = super::x86::available();
     #[cfg(target_arch = "aarch64")]
     let neon = super::arm::standard_fp();
+    #[cfg(target_arch = "aarch64")]
+    let mut columns = [[0f32; PAGE]; 128];
+    #[cfg(target_arch = "aarch64")]
+    let mut scored = vec![[0f32; PAGE]; if neon { q.len() * ratio } else { 0 }];
     let mut keys = [[0f32; 128]; PAGE];
     let mut values = [[0f32; 128]; PAGE];
     let end = visible + q.len() - 1;
@@ -89,15 +101,31 @@ pub(super) fn block(
     }
     let mut unpack_ns = 0;
     for g in 0..groups {
-        let mut states = [[(f32::NEG_INFINITY, 0f32); 64]; QUERIES];
+        let mut states = vec![[(f32::NEG_INFINITY, 0f32); 64]; q.len()];
         for page in 0..end.div_ceil(PAGE) {
             let base = page * PAGE;
             let unpack_start = cache.profiling().then(std::time::Instant::now);
-            for t in 0..(end - base).min(PAGE) {
+            let count = (end - base).min(PAGE);
+            #[cfg(target_arch = "aarch64")]
+            let mut half: [&[u16]; PAGE] = [&[]; PAGE];
+            // Already in the order the kernels read.
+            #[cfg(target_arch = "aarch64")]
+            let straight = neon && cache.split();
+            #[cfg(not(target_arch = "aarch64"))]
+            let straight = false;
+            #[cfg(target_arch = "aarch64")]
+            if straight {
+                let [k, v] = cache.head(page, (group_start + g) * d)?;
+                super::arm::unpack(k, columns[..d].as_flattened_mut());
+                for (v, value) in v.chunks_exact(d).zip(&mut values[..count]) {
+                    super::arm::unpack(v, &mut value[..d]);
+                }
+            }
+            for t in 0..if straight { 0 } else { count } {
                 #[cfg(target_arch = "aarch64")]
                 if neon && page >= cold {
                     let [k, v] = cache.half_row(page, t, (group_start + g) * d, d)?;
-                    super::arm::unpack(k, &mut keys[t][..d]);
+                    half[t] = k;
                     super::arm::unpack(v, &mut values[t][..d]);
                     continue;
                 }
@@ -110,8 +138,49 @@ pub(super) fn block(
                     &mut values[t][..d],
                 )?;
             }
+            #[cfg(target_arch = "aarch64")]
+            if neon && !straight {
+                if page >= cold {
+                    super::arm::unpack_columns(&half[..count], &mut columns[..d]);
+                } else {
+                    for (c, column) in columns[..d].iter_mut().enumerate() {
+                        *column = std::array::from_fn(|t| keys[t][c]);
+                    }
+                }
+            }
             if let Some(start) = unpack_start {
                 unpack_ns += start.elapsed().as_nanos() as u64;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if neon {
+                // Queries that see nothing of this page come first. Heads are
+                // scored four at a time, which the registers hold at once.
+                let first = (base + 1).saturating_sub(visible);
+                let head = |n: usize| {
+                    let source = ((group_start + g) * ratio + n % ratio) * d;
+                    &q[n / ratio][source..source + d]
+                };
+                let mut n = first * ratio;
+                let cols = &columns[..d];
+                while n < scored.len() {
+                    let out = &mut scored[n..];
+                    n += match out.len() {
+                        4.. => {
+                            let heads = [head(n), head(n + 1), head(n + 2), head(n + 3)];
+                            super::arm::column_scores(heads, cols, &mut out[..4]);
+                            4
+                        }
+                        2.. => {
+                            let heads = [head(n), head(n + 1)];
+                            super::arm::column_scores(heads, cols, &mut out[..2]);
+                            2
+                        }
+                        _ => {
+                            super::arm::column_scores([head(n)], cols, &mut out[..1]);
+                            1
+                        }
+                    };
+                }
             }
             for (i, query) in q.iter().enumerate() {
                 let count = (visible + i).saturating_sub(base).min(PAGE);
@@ -127,13 +196,9 @@ pub(super) fn block(
                     let mut scores = [0f32; PAGE];
                     #[cfg(target_arch = "aarch64")]
                     if neon {
-                        let high = super::arm::page_scores(
-                            head,
-                            &keys[..count],
-                            scale,
-                            &mut scores[..count],
-                        )
-                        .ok_or("non-finite tiled attention score")?;
+                        scores = scored[i * ratio + h];
+                        let high = super::arm::peak(&mut scores[..count], scale)
+                            .ok_or("non-finite tiled attention score")?;
                         if high > *peak {
                             rescale(acc, mass, (*peak - high).exp());
                             *peak = high;
@@ -265,6 +330,55 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(actual.as_slice(), rows);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_pages_give_every_query_the_bits_it_gets_alone() {
+        for bits in [2, 4, 16] {
+            let (d, width) = (64, 128);
+            let mut kv = PagedKv::with_bits(width, 311, bits, 128).unwrap();
+            let mut split = PagedKv::with_bits(width, 311, bits, 128)
+                .unwrap()
+                .by_head(d);
+            assert_eq!(split.split(), bits == 16);
+            for t in 0..311 {
+                let row: [f32; 128] =
+                    std::array::from_fn(|i| ((t * 29 + i * 5) as f32 * 0.077).sin());
+                kv.push(&row, &row).unwrap();
+                split.push(&row, &row).unwrap();
+            }
+            let queries: Vec<Vec<f32>> = (0..QUERIES)
+                .map(|n| {
+                    (0..2 * width)
+                        .map(|i| ((n * 41 + i * 3) as f32 * 0.05).cos())
+                        .collect()
+                })
+                .collect();
+            for count in [2, 5, 17, QUERIES] {
+                let visible = 312 - count;
+                let src: Vec<&[f32]> = queries[..count].iter().map(Vec::as_slice).collect();
+                for group in 0..2 {
+                    let mut shared = vec![vec![0.; width]; count];
+                    let mut rows: Vec<&mut [f32]> =
+                        shared.iter_mut().map(Vec::as_mut_slice).collect();
+                    block(&src, &split, d, width, visible, group, &mut rows).unwrap();
+                    for (i, got) in shared.iter().enumerate() {
+                        let mut one = vec![0.; width];
+                        block(
+                            &src[i..=i],
+                            &kv,
+                            d,
+                            width,
+                            visible + i,
+                            group,
+                            &mut [&mut one],
+                        )
+                        .unwrap();
+                        assert!(one.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()));
+                    }
+                }
             }
         }
     }
