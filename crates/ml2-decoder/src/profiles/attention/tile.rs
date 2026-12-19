@@ -7,7 +7,19 @@ pub(super) const QUERIES: usize = 4;
 pub(super) fn enabled(cache: &PagedKv, visible: usize) -> bool {
     static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !cache.exact_prefix(visible)
-        || *TILED.get_or_init(|| std::env::var("ML2_ATTN_TILED").as_deref() == Ok("1"))
+        || *TILED.get_or_init(|| match std::env::var("ML2_ATTN_TILED").as_deref() {
+            Ok("1") => true,
+            Ok(_) => false,
+            // On SM7635 it takes far less time than the FP16 running sums.
+            Err(_) => cfg!(target_arch = "aarch64") && !ml_tensor::quant::arm_reference(),
+        })
+}
+
+fn rescale(acc: &mut [f32], mass: &mut f32, factor: f32) {
+    for x in acc.iter_mut() {
+        *x *= factor;
+    }
+    *mass *= factor;
 }
 
 pub(super) fn block(
@@ -69,8 +81,6 @@ pub(super) fn block(
     let avx = super::x86::available();
     #[cfg(target_arch = "aarch64")]
     let neon = super::arm::standard_fp();
-    #[cfg(target_arch = "aarch64")]
-    let blocked = neon && super::arm::blocked();
     let mut keys = [[0f32; 128]; PAGE];
     let mut values = [[0f32; 128]; PAGE];
     let end = visible + q.len() - 1;
@@ -84,6 +94,13 @@ pub(super) fn block(
             let base = page * PAGE;
             let unpack_start = cache.profiling().then(std::time::Instant::now);
             for t in 0..(end - base).min(PAGE) {
+                #[cfg(target_arch = "aarch64")]
+                if neon && page >= cold {
+                    let [k, v] = cache.half_row(page, t, (group_start + g) * d, d)?;
+                    super::arm::unpack(k, &mut keys[t][..d]);
+                    super::arm::unpack(v, &mut values[t][..d]);
+                    continue;
+                }
                 cache.group(
                     page,
                     t,
@@ -108,6 +125,23 @@ pub(super) fn block(
                     let acc = &mut out[i][dest..dest + d];
                     let mut next = *peak;
                     let mut scores = [0f32; PAGE];
+                    #[cfg(target_arch = "aarch64")]
+                    if neon {
+                        let high = super::arm::page_scores(
+                            head,
+                            &keys[..count],
+                            scale,
+                            &mut scores[..count],
+                        )
+                        .ok_or("non-finite tiled attention score")?;
+                        if high > *peak {
+                            rescale(acc, mass, (*peak - high).exp());
+                            *peak = high;
+                        }
+                        *mass += super::arm::weights(&mut scores, count, *peak);
+                        super::arm::accumulate_page(acc, &values, &scores[..count]);
+                        continue;
+                    }
                     for (score, key) in scores[..count].iter_mut().zip(&keys) {
                         #[cfg(target_arch = "x86_64")]
                         let product = if avx {
@@ -116,13 +150,7 @@ pub(super) fn block(
                         } else {
                             dot(head, &key[..d])
                         };
-                        #[cfg(target_arch = "aarch64")]
-                        let product = if neon {
-                            super::arm::dot(head, &key[..d])
-                        } else {
-                            dot(head, &key[..d])
-                        };
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                        #[cfg(not(target_arch = "x86_64"))]
                         let product = dot(head, &key[..d]);
                         *score = product * scale;
                         if !score.is_finite() {
@@ -131,22 +159,8 @@ pub(super) fn block(
                         next = next.max(*score);
                     }
                     if next > *peak {
-                        let rescale = (*peak - next).exp();
-                        for x in acc.iter_mut() {
-                            *x *= rescale;
-                        }
-                        *mass *= rescale;
+                        rescale(acc, mass, (*peak - next).exp());
                         *peak = next;
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    if blocked {
-                        // Reuse the scores buffer once the new peak is known.
-                        for s in &mut scores[..count] {
-                            *s = (*s - next).exp();
-                            *mass += *s;
-                        }
-                        super::arm::accumulate_page(acc, &values, &scores[..count]);
-                        continue;
                     }
                     for (&s, v) in scores[..count].iter().zip(&values) {
                         let weight = (s - next).exp();

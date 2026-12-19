@@ -35,13 +35,14 @@ impl Model {
         gate: &mut [Vec<f32>],
     ) -> Result<()> {
         if z.len() == 1
-            && !self.reader.resident.is_empty()
+            && self.reader.held_rows(g).is_some()
+            && self.reader.held_rows(u).is_some()
             && g.rows == u.rows
             && g.kind == u.kind
             && g.cols == u.cols
             && g.cols == z[0].len()
             && g.stride == u.stride
-            && !self.reader.panels.enabled()
+            && !self.reader.decodes_panels(g.kind)
             && self.pool.config.split_decode
         {
             gate[0].resize(g.rows, 0.);
@@ -54,10 +55,14 @@ impl Model {
 
     fn fused_rows(&mut self, g: Span, u: Span, x: &[f32], out: &mut [f32]) -> Result<()> {
         let start = self.reader.timer.start();
-        let left = self.reader.resident_rows(g)?;
-        let right = self.reader.resident_rows(u)?;
+        let (Some(left), Some(right)) = (self.reader.held_rows(g), self.reader.held_rows(u)) else {
+            return Err("short matrix".into());
+        };
         let threads = self.pool.threads();
-        let chunk = g.rows.div_ceil(threads * 8).next_multiple_of(4);
+        let chunk = g
+            .rows
+            .div_ceil(threads * super::pool::PARTS)
+            .next_multiple_of(4);
         macro_rules! compute {
             ($ty:ty) => {{
                 let a = <$ty>::new(x)?;

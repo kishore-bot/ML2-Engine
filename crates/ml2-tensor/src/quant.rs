@@ -3,16 +3,21 @@ use crate::{cpu::decode_half, gguf::Kind};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arm;
 mod extra;
+pub mod fill;
 mod narrow;
 mod packed;
 mod q4_repack;
 mod q6_repack;
 pub mod repacked;
+mod screen;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 pub use packed::{PackedK, arm_reference};
-pub use q4_repack::{Q4kMatrix, Q4kTokens, q4_repack_enabled, q4_repack_once_enabled};
-pub use q6_repack::{Q6kMatrix, Q6kTokens};
+pub use q4_repack::{
+    Q4kMatrix, Q4kRef, Q4kTokens, q4_repack_enabled, q4_repack_once_enabled, repack_by_default,
+};
+pub use q6_repack::{Q6kMatrix, Q6kRef, Q6kTokens};
+pub use screen::{Q6kScreen, ScreenToken, head_screen_enabled};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
 /// and compatible input shape are still required at each dispatch.
@@ -557,9 +562,55 @@ impl Packed32 {
 pub fn encode_half(v: f32) -> Result<u16, &'static str> {
     Ok(crate::q8::half(v.abs())? | if v.is_sign_negative() { 0x8000 } else { 0 })
 }
+/// `encode_half` of a whole row, to the same bits. On error `out` holds
+/// unspecified values.
+pub fn encode_halves(src: &[f32], out: &mut [u16]) -> Result<(), &'static str> {
+    if src.len() != out.len() {
+        return Err("half row length mismatch");
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let (src, out) = {
+        let (wide, tail) = src.as_chunks::<8>();
+        let (halves, rest) = out.as_chunks_mut::<8>();
+        arm::encode_halves(wide, halves)?;
+        (tail, rest)
+    };
+    for (x, y) in src.iter().zip(out) {
+        *y = encode_half(*x)?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_rows_match_single_values() {
+        // Every half, its neighbours in f32 and the midpoints between halves.
+        let mut x = Vec::new();
+        for bits in 0..0x7bffu16 {
+            let (a, b) = (
+                decode_half(bits.to_le_bytes()),
+                decode_half((bits + 1).to_le_bytes()),
+            );
+            let mid = (a + b) / 2.;
+            x.extend([a, -a, mid, -mid, mid.next_up(), -mid.next_down()]);
+        }
+        x.extend([f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1e-40, 65519.]);
+        let mut out = vec![0; x.len()];
+        encode_halves(&x, &mut out).unwrap();
+        for (x, y) in x.iter().zip(&out) {
+            assert_eq!(*y, encode_half(*x).unwrap(), "{x:e}");
+        }
+        for bad in [65520., f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX] {
+            for at in [0, 7, 12] {
+                let mut x = [1.; 13];
+                x[at] = bad;
+                assert!(encode_halves(&x, &mut [0; 13]).is_err());
+            }
+        }
+        assert!(encode_halves(&[1.; 3], &mut [0; 2]).is_err());
+    }
 
     #[test]
     fn odd_panels_and_head_dispatch_respect_isa_ceiling() {

@@ -2,6 +2,11 @@
 //! a job has retired. No global counter or mutex in the row kernels.
 use crate::gguf::Kind;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Open profiles on any thread. A thread opens its own before it records, so
+/// relaxed order suffices and unprofiled rows skip the thread-local access.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelEntry {
@@ -74,8 +79,10 @@ pub fn profile<T>(run: impl FnOnce() -> T) -> (T, KernelProfile) {
     impl Drop for Restore {
         fn drop(&mut self) {
             ACTIVE.set(self.0.take());
+            OPEN.fetch_sub(1, Ordering::Relaxed);
         }
     }
+    OPEN.fetch_add(1, Ordering::Relaxed);
     let mut previous = Restore(ACTIVE.replace(Some(KernelProfile::default())));
     let value = run();
     let result = ACTIVE.take().unwrap_or_default();
@@ -87,6 +94,9 @@ pub fn profile<T>(run: impl FnOnce() -> T) -> (T, KernelProfile) {
 
 #[inline]
 pub(crate) fn record(kind: Kind, path: &'static str, rows: usize, tokens: usize, stride: usize) {
+    if OPEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     ACTIVE.with_borrow_mut(|active| {
         let Some(counters) = active else { return };
         let format = match kind {

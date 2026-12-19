@@ -5,7 +5,8 @@
 //!
 //! `ML2_SPIN_MS=<n>` (at most 50) keeps idle workers and the joining caller
 //! spinning for that long before they park, only inside a graph guard and only
-//! when every thread can have a core. Unset, they park as before.
+//! when every thread can have a core. Android arm64 defaults to 2, which
+//! decodes 6% faster on SM7635. 0 parks at once, the default elsewhere.
 
 use ml_tensor::{affinity, cpu_settings::CpuSettings, dispatch, topology};
 use std::{
@@ -261,9 +262,15 @@ fn spin_budget(value: Option<&str>) -> usize {
         .min(4096)
 }
 
+const SPIN_MS_DEFAULT: u64 = if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+    2
+} else {
+    0
+};
+
 // ML2_SPIN_MS, in milliseconds.
 fn spin_window(value: Option<&str>) -> Duration {
-    let ms = value.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let ms = value.map_or(SPIN_MS_DEFAULT, |v| v.parse::<u64>().unwrap_or(0));
     Duration::from_millis(ms.min(50))
 }
 
@@ -449,6 +456,9 @@ impl<'a, T> Chunks<'a, T> {
 fn claim_width(count: usize, threads: usize, requested: usize) -> usize {
     requested.min((count / (2 * threads)).max(1))
 }
+/// Parts per thread a matrix is split into. Cores of different speed, whose
+/// clocks change while they work, finish closer together with small parts.
+pub(super) const PARTS: usize = 24;
 pub(super) struct Pool {
     claim_batch: usize,
     fixed: bool,
@@ -534,7 +544,7 @@ impl Pool {
     }
 
     /// Keep workers ready across adjacent projections in this forward pass.
-    /// No extra spin or allocation by default. A worker that has seen no new
+    /// No extra allocation. A worker that has seen no new
     /// work after one bounded window always returns to the condition variable.
     /// Dropping the last guard ends every `ML2_SPIN_MS` window.
     pub(super) fn graph(&self) -> Option<Graph> {
@@ -684,7 +694,7 @@ impl Pool {
         let cache_sizing = cfg!(all(target_arch = "aarch64", target_endian = "little"))
             && std::env::var("ML2_ARM_CACHE")
                 .or_else(|_| std::env::var("ML2_ARM_TILES"))
-                .map_or_else(|_| ml_tensor::snapdragon::is_sm7635(), |v| v == "1");
+                .map_or(cfg!(target_os = "android"), |v| v == "1");
         let l1_bytes = if cache_sizing {
             topology::common_l1_bytes(&affinity::eligible_cpus())
         } else {
@@ -1032,6 +1042,19 @@ impl Pool {
         }
         let error = lock(&job.error).take();
         error.map_or(Ok(()), Err)
+    }
+}
+
+// SAFETY: `dispatch_indices` issues every index once, joins all workers before
+// it returns, and returns the first error.
+unsafe impl ml_tensor::quant::fill::Fill for Pool {
+    fn fill<T: Send>(
+        &mut self,
+        items: &mut [T],
+        chunk: usize,
+        work: impl Fn(usize, &mut [T]) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        self.for_chunks(true, items, chunk, work)
     }
 }
 
@@ -1397,8 +1420,9 @@ mod tests {
     }
 
     #[test]
-    fn spin_window_is_opt_in_and_capped() {
-        for off in [None, Some("0"), Some("-1"), Some("2ms")] {
+    fn spin_window_has_a_default_and_a_cap() {
+        assert_eq!(spin_window(None), Duration::from_millis(SPIN_MS_DEFAULT));
+        for off in [Some("0"), Some("-1"), Some("2ms")] {
             assert_eq!(spin_window(off), Duration::ZERO);
         }
         assert_eq!(spin_window(Some("5")), Duration::from_millis(5));

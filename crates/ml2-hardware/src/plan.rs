@@ -188,7 +188,8 @@ pub fn read_battery() -> (Option<u8>, Option<bool>) {
     let dir = "/sys/class/power_supply/battery/";
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).ok();
     let percent = read("capacity").and_then(|s| s.trim().parse::<u8>().ok());
-    let charging = read("status").map(|s| matches!(s.trim(), "Charging" | "Full"));
+    // "Not charging" is a connected charger that has paused.
+    let charging = read("status").map(|s| matches!(s.trim(), "Charging" | "Full" | "Not charging"));
     (percent, charging)
 }
 

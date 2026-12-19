@@ -3,17 +3,17 @@
 //! Opt in with `ML2_ARM_REPACK=1`. `PackedK::dot_tile` interleaves four rows
 //! on the worker stack, one block at a time, so it holds no extra weight copy.
 //! `Q4kMatrix` keeps eight interleaved rows resident for a caller that owns
-//! verified weights. It costs 1216 bytes per eight blocks, about 106% of the
-//! original Q4_K matrix, plus zero rows padding the last group. With
-//! `ML2_REPACK_ONCE=1` the decoder releases the original bytes, so the net
-//! cost is the 6% of padding and scales. `Q4kMatrix::dot_one` is the
+//! verified weights. Eight blocks take 1152 bytes, as in the file, so
+//! `Q4kMatrix::place` can also convert a matrix where it lies. A copy adds only
+//! zero rows padding the last group. `Q4kMatrix::dot_one` is the
 //! single-token GEMV over the same layout, with the bits of `PackedK::dot`.
 //! Its activations are interleaved once per group of four tokens. A single
-//! token takes `Q4kTokens::single` and an SDOT 8x1 kernel instead, which wastes
+//! token takes `Q4kTokens::single` and a USDOT 8x1 kernel instead, which wastes
 //! no column of the SMMLA tile.
 //!
 //! Integer sums are exact. The float operations per row, token and block are
 //! those of `PackedK::dot`, so scores match it to the bit.
+use super::fill::Fill;
 use super::packed::{Block, PackedK, arm_reference};
 use crate::cpu::decode_half;
 
@@ -43,84 +43,91 @@ const _: () = assert!(size_of::<Group>() == 608);
 
 const WIDE: usize = 8;
 
-/// One 256-column block of eight resident rows.
+/// One 256-column block of eight resident rows, in the bytes the same eight
+/// blocks take in the file, so a matrix can be repacked in place.
 #[repr(C)]
 pub(super) struct Wide {
-    pub(super) d: [f32; WIDE],
-    pub(super) dmin: [f32; WIDE],
+    /// Block scale and offset scale of each row, half precision.
+    pub(super) d: [[u8; 2]; WIDE],
+    pub(super) dmin: [[u8; 2]; WIDE],
+    /// [group][row]: the six-bit scale. Byte `i` also holds, in its top two
+    /// bits, the low bits of minimum `i` in [row][group] order.
     pub(super) scales: [[u8; WIDE]; 8],
-    pub(super) mins: [[u8; WIDE]; 8],
-    /// [plane][eight-column chunk][row], nibbles as in the GGUF block. Two
-    /// adjacent rows fill one SMMLA weight register.
-    pub(super) w: [[[[u8; 8]; WIDE]; 4]; 4],
+    /// The other four bits of minimum `i`: the low nibble of byte `i`, and the
+    /// high nibble of byte `i - 32` for the second half.
+    pub(super) mins: [[u8; 8]; WIDE / 2],
+    /// [group][eight-column chunk][row]. The low nibbles belong to rows 0..4
+    /// and the high nibbles to the same columns of rows 4..8. Both halves of a
+    /// byte meet the same activation, so the kernels take a whole byte and its
+    /// high part instead of shifting. Two adjacent rows fill one register.
+    pub(super) w: [[[[u8; 8]; WIDE / 2]; 4]; 8],
 }
 
-const _: () = assert!(size_of::<Wide>() == 1216);
+const WIDE_BYTES: usize = size_of::<Wide>();
+const _: () = assert!(WIDE_BYTES == WIDE * BLOCK && align_of::<Wide>() == 1);
 
 impl Wide {
     fn pack(rows: [&[u8; BLOCK]; WIDE]) -> Self {
         let mut out = Self {
-            d: [0.; WIDE],
-            dmin: [0.; WIDE],
+            d: rows.map(|b| [b[0], b[1]]),
+            dmin: rows.map(|b| [b[2], b[3]]),
             scales: [[0; WIDE]; 8],
-            mins: [[0; WIDE]; 8],
-            w: [[[[0; 8]; WIDE]; 4]; 4],
+            mins: [[0; 8]; WIDE / 2],
+            w: [[[[0; 8]; WIDE / 2]; 4]; 8],
         };
         for (r, b) in rows.into_iter().enumerate() {
-            out.d[r] = decode_half([b[0], b[1]]);
-            out.dmin[r] = decode_half([b[2], b[3]]);
             for g in 0..8 {
-                (out.scales[g][r], out.mins[g][r]) = super::scale_min(&b[4..16], g);
+                let (scale, min) = super::scale_min(&b[4..16], g);
+                let at = WIDE * r + g;
+                out.scales[g][r] |= scale;
+                out.scales.as_flattened_mut()[at] |= min << 6;
+                out.mins.as_flattened_mut()[at % 32] |= min >> 2 << (4 * (at / 32));
             }
-            for (plane, bytes) in out.w.iter_mut().zip(b[16..].as_chunks::<32>().0) {
-                for (chunk, eight) in plane.iter_mut().zip(bytes.as_chunks::<8>().0) {
-                    chunk[r] = *eight;
-                }
+        }
+        const LOW: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+        for r in 0..WIDE / 2 {
+            let [a, b] = [rows[r], rows[r + WIDE / 2]].map(|b| b[16..].as_chunks::<8>().0);
+            for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                let (a, b) = (u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+                let (plane, chunk) = (i / 4, i % 4);
+                out.w[2 * plane][chunk][r] = (a & LOW | (b & LOW) << 4).to_le_bytes();
+                out.w[2 * plane + 1][chunk][r] = (a >> 4 & LOW | b & !LOW).to_le_bytes();
             }
         }
         out
     }
-}
 
-const WIDE_BYTES: usize = size_of::<Wide>();
-
-impl Wide {
-    fn to_bytes(&self, out: &mut [u8; WIDE_BYTES]) {
-        let mut at = 0;
-        for v in self.d.iter().chain(&self.dmin) {
-            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            at += 4;
+    fn checked(rows: [&[u8; BLOCK]; WIDE]) -> Result<Self, String> {
+        let group = Self::pack(rows);
+        if group.is_finite() {
+            Ok(group)
+        } else {
+            Err("nonfinite Q4_K scale".into())
         }
-        for row in self.scales.iter().chain(&self.mins) {
-            out[at..at + WIDE].copy_from_slice(row);
-            at += WIDE;
-        }
-        for chunk in self.w.iter().flatten().flatten() {
-            out[at..at + 8].copy_from_slice(chunk);
-            at += 8;
-        }
-        debug_assert_eq!(at, WIDE_BYTES);
     }
 
-    fn from_bytes(b: &[u8; WIDE_BYTES]) -> Self {
-        let f = |i: usize| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
-        let mut out = Self {
-            d: std::array::from_fn(f),
-            dmin: std::array::from_fn(|i| f(WIDE + i)),
-            scales: [[0; WIDE]; 8],
-            mins: [[0; WIDE]; 8],
-            w: [[[[0; 8]; WIDE]; 4]; 4],
-        };
-        let mut at = 64;
-        for row in out.scales.iter_mut().chain(out.mins.iter_mut()) {
-            row.copy_from_slice(&b[at..at + WIDE]);
-            at += WIDE;
-        }
-        for chunk in out.w.iter_mut().flatten().flatten() {
-            chunk.copy_from_slice(&b[at..at + 8]);
-            at += 8;
-        }
-        out
+    fn is_finite(&self) -> bool {
+        let mut all = self.d.iter().chain(&self.dmin);
+        all.all(|&v| decode_half(v).is_finite())
+    }
+
+    /// The scale and minimum of group `g` of `row`.
+    fn scale_min(&self, g: usize, row: usize) -> (i32, i32) {
+        let at = WIDE * row + g;
+        let high = self.mins.as_flattened()[at % 32] >> (4 * (at / 32)) & 15;
+        let min = self.scales.as_flattened()[at] >> 6 | high << 2;
+        (i32::from(self.scales[g][row] & 63), i32::from(min))
+    }
+
+    fn slice(data: &[u8]) -> &[Self] {
+        // SAFETY: the struct consists of byte arrays, so it has no padding, any
+        // content is valid and no alignment is needed.
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / WIDE_BYTES) }
+    }
+
+    fn bytes(groups: &[Self]) -> &[u8] {
+        // SAFETY: as in `slice`.
+        unsafe { std::slice::from_raw_parts(groups.as_ptr().cast(), size_of_val(groups)) }
     }
 }
 
@@ -130,8 +137,10 @@ pub(super) struct TokenBlock {
     /// [group][eight-column chunk][token pair]: eight values of the first
     /// token, then eight of the second.
     pub(super) values: [[[[i8; 16]; 2]; 4]; 8],
-    /// [group][token].
-    pub(super) sums: [[i32; TOKENS]; 8],
+    /// [token pair]: the group sums of the first token, then of the second,
+    /// as `low + 128 * high`.
+    pub(super) low: [[i8; 16]; 2],
+    pub(super) high: [[i8; 16]; 2],
     pub(super) scale: [f32; TOKENS],
 }
 
@@ -146,8 +155,16 @@ pub struct Q4kTokens {
 #[repr(C)]
 pub(super) struct OneBlock {
     pub(super) values: [i8; 256],
-    pub(super) sums: [i32; 8],
+    /// The group sums as `low + 128 * high`.
+    pub(super) low: [i8; 8],
+    pub(super) high: [i8; 8],
     pub(super) scale: f32,
+}
+
+/// Two signed bytes of a sum of 32 int8 values, at most 4096 in magnitude:
+/// `low` in 0..128, and `high`, worth 128 each.
+fn split(sum: i32) -> (i8, i8) {
+    ((sum & 127) as i8, (sum >> 7) as i8)
 }
 
 enum Form {
@@ -171,17 +188,26 @@ impl Q4kTokens {
         let blocks = (0..x[0].len())
             .map(|i| {
                 let a = x.map(|x| &x[i]);
+                let parts = a.map(|a| a.sums.map(split));
+                let pairs = |of: fn((i8, i8)) -> i8| {
+                    std::array::from_fn(|pair| {
+                        std::array::from_fn(|j| of(parts[2 * pair + j / 8][j % 8]))
+                    })
+                };
                 TokenBlock {
                     values: std::array::from_fn(|g| {
                         std::array::from_fn(|chunk| {
                             std::array::from_fn(|pair| {
-                                std::array::from_fn(|j| {
-                                    a[2 * pair + j / 8].values[32 * g + 8 * chunk + j % 8]
-                                })
+                                let at = 32 * g + 8 * chunk;
+                                let mut both = [0; 16];
+                                both[..8].copy_from_slice(&a[2 * pair].values[at..][..8]);
+                                both[8..].copy_from_slice(&a[2 * pair + 1].values[at..][..8]);
+                                both
                             })
                         })
                     }),
-                    sums: std::array::from_fn(|g| a.map(|a| a.sums[g])),
+                    low: pairs(|p| p.0),
+                    high: pairs(|p| p.1),
                     scale: a.map(|a| a.scale),
                 }
             })
@@ -193,7 +219,7 @@ impl Q4kTokens {
     }
 
     /// One token made with `PackedK::new`, for `Q4kMatrix::dot_one`. Keeps
-    /// 292 bytes per block instead of the 1168 of the four-token layout.
+    /// 276 bytes per block instead of the 1104 of the four-token layout.
     pub fn single(token: &PackedK) -> Result<Self, &'static str> {
         if token.is_gemm() {
             return Err("invalid repacked activation");
@@ -203,7 +229,8 @@ impl Q4kTokens {
             .iter()
             .map(|a| OneBlock {
                 values: a.values,
-                sums: a.sums,
+                low: a.sums.map(|s| split(s).0),
+                high: a.sums.map(|s| split(s).1),
                 scale: a.scale,
             })
             .collect();
@@ -228,6 +255,12 @@ impl Q4kTokens {
     }
 }
 
+/// The four-bit weight of `row` at column `j` of group `g`.
+fn weight(w: &Wide, r: usize, g: usize, j: usize) -> i32 {
+    let byte = w.w[g][j / 8][r % (WIDE / 2)][j % 8];
+    i32::from(if r < WIDE / 2 { byte & 15 } else { byte >> 4 })
+}
+
 /// Portable form of the 8x1 kernel over the same weight layout.
 fn reference_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
     let mut acc = [0f32; WIDE];
@@ -238,14 +271,15 @@ fn reference_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
             for g in 0..8 {
                 let mut sum = 0i32;
                 for j in 0..32 {
-                    let q = (group.w[g / 2][j / 8][r][j % 8] >> (4 * (g % 2))) & 15;
-                    sum += i32::from(q) * i32::from(a.values[32 * g + j]);
+                    sum += weight(group, r, g, j) * i32::from(a.values[32 * g + j]);
                 }
-                total += i32::from(group.scales[g][r]) * sum;
-                min += i32::from(group.mins[g][r]) * a.sums[g];
+                let (scale, offset) = group.scale_min(g, r);
+                total += scale * sum;
+                min += offset * (i32::from(a.low[g]) + 128 * i32::from(a.high[g]));
             }
-            offset[r] = (group.dmin[r] * a.scale).mul_add(min as f32, offset[r]);
-            acc[r] = (group.d[r] * a.scale).mul_add(total as f32, acc[r]);
+            let [d, dmin] = [group.d[r], group.dmin[r]].map(decode_half);
+            offset[r] = (dmin * a.scale).mul_add(min as f32, offset[r]);
+            acc[r] = (d * a.scale).mul_add(total as f32, acc[r]);
         }
     }
     std::array::from_fn(|r| acc[r] - offset[r])
@@ -253,17 +287,11 @@ fn reference_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
 
 fn kernel_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if dotprod() {
-        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+    if i8mm() {
+        // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::repack::q4_8x1(groups, x) };
     }
     reference_one(groups, x)
-}
-
-fn dotprod() -> bool {
-    cfg!(all(target_arch = "aarch64", target_endian = "little"))
-        && crate::arm_isa::capabilities().neon
-        && crate::arm_isa::capabilities().dotprod
 }
 
 /// Portable form of the 8x4 kernel over the same two layouts.
@@ -277,15 +305,18 @@ fn reference_wide(groups: &[Wide], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
                 for g in 0..8 {
                     let mut sum = 0i32;
                     for j in 0..32 {
-                        let q = (group.w[g / 2][j / 8][r][j % 8] >> (4 * (g % 2))) & 15;
                         let value = a.values[g][j / 8][t / 2][8 * (t % 2) + j % 8];
-                        sum += i32::from(q) * i32::from(value);
+                        sum += weight(group, r, g, j) * i32::from(value);
                     }
-                    total += i32::from(group.scales[g][r]) * sum;
-                    min += i32::from(group.mins[g][r]) * a.sums[g][t];
+                    let (scale, offset) = group.scale_min(g, r);
+                    total += scale * sum;
+                    let at = 8 * (t % 2) + g;
+                    let part = i32::from(a.low[t / 2][at]) + 128 * i32::from(a.high[t / 2][at]);
+                    min += offset * part;
                 }
-                offset[r][t] = (group.dmin[r] * a.scale[t]).mul_add(min as f32, offset[r][t]);
-                acc[r][t] = (group.d[r] * a.scale[t]).mul_add(total as f32, acc[r][t]);
+                let [d, dmin] = [group.d[r], group.dmin[r]].map(decode_half);
+                offset[r][t] = (dmin * a.scale[t]).mul_add(min as f32, offset[r][t]);
+                acc[r][t] = (d * a.scale[t]).mul_add(total as f32, acc[r][t]);
             }
         }
     }
@@ -339,6 +370,15 @@ fn i8mm() -> bool {
 pub fn q4_repack_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("ML2_ARM_REPACK").is_some_and(|v| v == "1"))
+        && i8mm()
+        && !arm_reference()
+}
+
+/// Whether this CPU runs the kernels of the resident eight-row copies, and
+/// nothing asked for another route. `ML2_ARM_REPACK=0` turns them off.
+pub fn repack_by_default() -> bool {
+    cfg!(target_os = "android")
+        && std::env::var_os("ML2_ARM_REPACK").is_none()
         && i8mm()
         && !arm_reference()
 }
@@ -420,35 +460,32 @@ impl Q4kMatrix {
         (bytes <= isize::MAX as usize).then_some(bytes)
     }
 
-    pub fn new(data: &[u8], stride: usize) -> Result<Self, &'static str> {
+    pub fn new(data: &[u8], stride: usize) -> Result<Self, String> {
+        Self::new_with(data, stride, &mut super::fill::Serial)
+    }
+
+    /// `new` with the packing spread by `fill`. The bytes do not depend on it.
+    pub fn new_with(data: &[u8], stride: usize, fill: &mut impl Fill) -> Result<Self, String> {
         if stride == 0 || !data.len().is_multiple_of(stride) {
-            return Err("invalid Q4_K matrix length");
+            return Err("invalid Q4_K matrix length".into());
         }
         let rows = data.len() / stride;
         let bytes = Self::required(rows, stride).ok_or("invalid Q4_K matrix dimensions")?;
         let blocks = stride / BLOCK;
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(bytes / size_of::<Wide>())
-            .map_err(|_| "Q4_K repack allocation failed")?;
-        let zero = [0u8; BLOCK];
-        for first in (0..rows).step_by(WIDE) {
-            for i in 0..blocks {
-                let group = Wide::pack(std::array::from_fn(|r| {
-                    if first + r < rows {
-                        data[(first + r) * stride + i * BLOCK..]
-                            .first_chunk()
-                            .unwrap()
-                    } else {
-                        &zero
-                    }
-                }));
-                if !group.d.iter().chain(&group.dmin).all(|v| v.is_finite()) {
-                    return Err("nonfinite Q4_K scale");
+        let pack = |first: usize, i: usize| {
+            Wide::checked(std::array::from_fn(|r| {
+                if first + r < rows {
+                    data[(first + r) * stride + i * BLOCK..]
+                        .first_chunk()
+                        .unwrap()
+                } else {
+                    &[0u8; BLOCK]
                 }
-                groups.push(group);
-            }
-        }
+            }))
+        };
+        let groups = super::fill::collect(bytes / size_of::<Wide>(), blocks, fill, |at| {
+            pack(at / blocks * WIDE, at % blocks)
+        })?;
         Ok(Self {
             groups,
             rows,
@@ -469,12 +506,7 @@ impl Q4kMatrix {
     /// Write the resident layout, little endian, exactly `required` bytes.
     /// The format does not depend on the host, so a stored copy loads anywhere.
     pub fn write_repacked(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        let mut buf = [0u8; WIDE_BYTES];
-        for g in &self.groups {
-            g.to_bytes(&mut buf);
-            out.write_all(&buf)?;
-        }
-        Ok(())
+        out.write_all(Wide::bytes(&self.groups))
     }
 
     /// Rebuild a copy written by `write_repacked` for a matrix of `rows` rows
@@ -495,8 +527,9 @@ impl Q4kMatrix {
             input
                 .read_exact(&mut buf)
                 .map_err(|_| "short repacked Q4_K data")?;
-            let group = Wide::from_bytes(&buf);
-            if !group.d.iter().chain(&group.dmin).all(|v| v.is_finite()) {
+            // SAFETY: the struct is plain bytes of this size, see `slice`.
+            let group = unsafe { std::mem::transmute::<[u8; WIDE_BYTES], Wide>(buf) };
+            if !group.is_finite() {
                 return Err("nonfinite Q4_K scale");
             }
             groups.push(group);
@@ -505,6 +538,63 @@ impl Q4kMatrix {
             groups,
             rows,
             blocks,
+        })
+    }
+
+    pub fn view(&self) -> Q4kRef<'_> {
+        Q4kRef {
+            groups: &self.groups,
+            rows: self.rows,
+            blocks: self.blocks,
+        }
+    }
+
+    /// Repack `data`, whole rows of `stride` bytes, without a copy. The number
+    /// of rows must be a multiple of `ROWS`. After an error the content is lost.
+    pub fn place(data: &mut [u8], stride: usize, fill: &mut impl Fill) -> Result<(), String> {
+        super::fill::place::<BLOCK, WIDE_BYTES, _>(data, stride, fill, Wide::checked)
+    }
+}
+
+#[cfg(test)]
+impl Q4kMatrix {
+    fn dot_one(
+        &self,
+        x: &Q4kTokens,
+        first: usize,
+        count: usize,
+        consume: impl FnMut(usize, f32),
+    ) -> Result<(), &'static str> {
+        self.view().dot_one(x, first, count, consume)
+    }
+
+    fn dot_rows(
+        &self,
+        tokens: &[Q4kTokens],
+        first: usize,
+        count: usize,
+        consume: impl FnMut(usize, usize, &[f32]),
+    ) -> Result<(), &'static str> {
+        self.view().dot_rows(tokens, first, count, consume)
+    }
+}
+
+/// Eight-row groups of a Q4_K matrix, in a `Q4kMatrix` or repacked in place.
+#[derive(Clone, Copy)]
+pub struct Q4kRef<'a> {
+    groups: &'a [Wide],
+    rows: usize,
+    blocks: usize,
+}
+
+impl<'a> Q4kRef<'a> {
+    /// The bytes `Q4kMatrix::place` left behind.
+    pub fn placed(data: &'a [u8], stride: usize) -> Option<Self> {
+        let whole = stride != 0 && stride.is_multiple_of(BLOCK) && !data.is_empty();
+        (whole && data.len().is_multiple_of(WIDE * stride)).then(|| Self {
+            groups: Wide::slice(data),
+            rows: data.len() / stride,
+            blocks: stride / BLOCK,
         })
     }
 
@@ -535,15 +625,15 @@ impl Q4kMatrix {
             return Err("invalid repacked projection");
         }
         let end = first + count;
-        let path = if dotprod() {
-            "dotprod_sdot_repack"
+        let path = if i8mm() {
+            "i8mm_usdot_repack"
         } else {
             "scalar_repack"
         };
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
             let groups = &self.groups[index * self.blocks..][..self.blocks];
-            crate::dispatch::record(crate::gguf::Kind::Q4K, path, WIDE, 1, self.stride());
+            crate::dispatch::record(crate::gguf::Kind::Q4K, path, WIDE, 1, self.blocks * BLOCK);
             let scores = kernel_one(groups, blocks);
             for (r, score) in scores.into_iter().enumerate() {
                 if base + r < first || base + r >= end {
@@ -653,6 +743,10 @@ mod tests {
 
     #[test]
     fn repacked_layout_matches_scalar_for_odd_shapes_and_ranges() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
         for blocks in [1, 3, 7] {
             let x = tokens(blocks);
             let stride = blocks * BLOCK;
@@ -662,7 +756,7 @@ mod tests {
                 let m = Q4kMatrix::new(&data, stride).unwrap();
                 assert_eq!(
                     Q4kMatrix::required(rows, stride),
-                    Some(rows.div_ceil(8) * blocks * 1216)
+                    Some(rows.div_ceil(8) * blocks * 1152)
                 );
                 for n in 1..=TOKENS {
                     let a = [Q4kTokens::new(&x[..n]).unwrap()];
@@ -702,6 +796,46 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(seen, 6 * rows);
+            }
+        }
+    }
+
+    #[test]
+    fn placed_rows_equal_a_copy_and_odd_shapes_are_refused() {
+        for (rows, blocks) in [(8, 1), (24, 3), (512, 2)] {
+            let stride = blocks * BLOCK;
+            let mut data = weights(rows, blocks);
+            let copy = Q4kMatrix::new(&data, stride).unwrap();
+            let mut written = Vec::new();
+            copy.write_repacked(&mut written).unwrap();
+            let back = Q4kMatrix::read_repacked(&mut &written[..], rows, stride).unwrap();
+            Q4kMatrix::place(&mut data, stride, &mut super::super::fill::Serial).unwrap();
+            let placed = Q4kRef::placed(&data, stride).unwrap();
+            assert_eq!((placed.rows, placed.blocks), (rows, blocks));
+            assert!(data == written && Wide::bytes(&back.groups) == written);
+        }
+        let mut data = weights(9, 1);
+        let mut fill = super::super::fill::Serial;
+        assert!(Q4kMatrix::place(&mut data, BLOCK, &mut fill).is_err());
+        assert!(Q4kMatrix::place(&mut data, 0, &mut fill).is_err());
+        assert!(Q4kMatrix::place(&mut data, 100, &mut fill).is_err());
+        assert!(Q4kRef::placed(&data, BLOCK).is_none());
+        assert!(Q4kRef::placed(&[], BLOCK).is_none());
+        data[1] = 0x7c;
+        assert!(Q4kMatrix::place(&mut data[..8 * BLOCK], BLOCK, &mut fill).is_err());
+    }
+
+    /// Every scale and minimum survives the split into six, two and four bits.
+    #[test]
+    fn scales_and_minimums_are_kept() {
+        let data = weights(8, 1);
+        let rows: [&[u8; BLOCK]; WIDE] = std::array::from_fn(|r| &data.as_chunks().0[r]);
+        let group = Wide::pack(rows);
+        for (r, b) in rows.iter().enumerate() {
+            for g in 0..8 {
+                let (scale, min) = super::super::scale_min(&b[4..16], g);
+                let want = (i32::from(scale), i32::from(min));
+                assert_eq!(group.scale_min(g, r), want);
             }
         }
     }
@@ -774,6 +908,10 @@ mod tests {
 
     #[test]
     fn one_token_gemv_matches_reference_bits_for_odd_shapes_and_ranges() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
         for blocks in [1, 3, 7] {
             let x = tokens(blocks);
             let stride = blocks * BLOCK;
@@ -880,7 +1018,7 @@ mod tests {
                 for g in m.groups.chunks_exact(blocks) {
                     let want = reference_wide(g, wide.batch()).map(|r| r[0].to_bits());
                     assert_eq!(reference_one(g, one_blocks).map(f32::to_bits), want);
-                    // Dispatches to SDOT on a phone, so this is the cross check.
+                    // Dispatches to USDOT on a phone, so this is the cross check.
                     assert_eq!(kernel_one(g, one_blocks).map(f32::to_bits), want);
                 }
             }
@@ -889,8 +1027,8 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
-    fn sdot_one_token_matches_smmla_tile_and_dot() {
-        if !dotprod() || !i8mm() || arm_reference() {
+    fn usdot_one_token_matches_smmla_tile_and_dot() {
+        if !i8mm() || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {

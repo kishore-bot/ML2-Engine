@@ -6,6 +6,8 @@
 use super::{Cache, CpuSettings, RequestContext, Tokenizer, WEIGHT_HEADROOM, available_memory};
 use std::sync::Arc;
 
+mod store;
+
 /// State of a completed request. Consumed by `resume`, whether or not it fits.
 pub struct SavedPrefix {
     // Identifies the loaded model and therefore its weights and vocabulary.

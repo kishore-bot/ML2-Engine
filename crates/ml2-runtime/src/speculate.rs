@@ -1,45 +1,36 @@
-//! Prompt-lookup speculative decoding. Greedy only, opt-in via `ML2_SPEC_NGRAM`.
+//! Prompt-lookup speculative decoding for greedy requests. On by default,
+//! `ML2_SPEC_NGRAM` sets the most drafts per pass and 0 turns it off.
 //! Drafts are copied from earlier text and verified by one multi-token pass.
 //! A draft token is kept only when the pass's own argmax equals it, so the
 //! output is the same as one-token-at-a-time greedy decoding.
+//!
+//! A failed pass costs more than the tokens it was meant to save, so guessing
+//! has to earn its place first. Every step looks up the longest earlier match
+//! of the latest tokens. While the expected gain is too small the predicted
+//! token is only compared with the one the model produces, which costs
+//! nothing, and that record decides when passes begin. The policy reads no
+//! clock, so a prompt always takes the same steps.
 
-/// Most draft tokens per verify pass.
-pub const MAX_DRAFT: usize = 16;
-/// Longest match first, then shorter. The match never needs more than this.
-const MAX_MATCH: usize = 3;
-const MIN_MATCH: usize = 2;
+/// Most draft tokens per verify pass. One more row than this fills four tiles.
+pub const MAX_DRAFT: usize = 15;
+/// Draft length when `ML2_SPEC_NGRAM` is not set.
+const DEFAULT_DRAFT: usize = MAX_DRAFT;
+/// Rows the multi-token kernels compute together. A partial tile costs a full
+/// one.
+const TILE: usize = 4;
+/// Matches are not told apart beyond this length.
+const LONGEST: usize = 16;
+/// Expected speedup a pass must promise.
+const MARGIN: f32 = 1.1;
+/// Weight of the newest outcome in an acceptance estimate.
+const STEP: f32 = 0.15;
 
-/// Draft length from `ML2_SPEC_NGRAM`. Zero, unset or unparsable is off.
+/// Draft length from `ML2_SPEC_NGRAM`. Zero or unparsable is off.
 pub fn parse(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(0, |n| n.min(MAX_DRAFT))
-}
-
-/// Tokens that followed the latest earlier occurrence of the history's final
-/// 3 tokens, else of its final 2. At most `max` are returned. Empty when
-/// nothing matches. The suffix itself never counts as a match.
-pub fn draft(history: &[i32], max: usize) -> Vec<i32> {
-    draft_with(history, max, MIN_MATCH)
-}
-
-/// Like [`draft`], but only matches of at least `min_match` tokens (2 or 3).
-pub fn draft_with(history: &[i32], max: usize, min_match: usize) -> Vec<i32> {
-    for n in (min_match.clamp(MIN_MATCH, MAX_MATCH)..=MAX_MATCH).rev() {
-        if max == 0 || history.len() <= n {
-            continue;
-        }
-        let suffix = &history[history.len() - n..];
-        // Candidate window starts, latest first, all strictly before the suffix.
-        let found = (0..history.len() - n)
-            .rev()
-            .find(|&i| &history[i..i + n] == suffix);
-        if let Some(i) = found {
-            let from = i + n;
-            return history[from..(from + max).min(history.len())].to_vec();
-        }
+    match value {
+        None => DEFAULT_DRAFT,
+        Some(v) => v.trim().parse::<usize>().map_or(0, |n| n.min(MAX_DRAFT)),
     }
-    Vec::new()
 }
 
 /// Number of leading drafts equal to the verify pass's argmax. `predictions`
@@ -53,126 +44,132 @@ pub fn accepted(drafts: &[i32], predictions: &[usize]) -> usize {
         .count()
 }
 
-/// Cost of verifying one extra row, in single-token decode steps. A verify of
-/// `k + 1` rows costs about `1 + VERIFY_ROW_COST * k` steps on the phone.
-/// First guess from phone measurements; tune on the device.
-const VERIFY_ROW_COST: f32 = 0.15;
-/// Longest back-off, in decode steps without drafting.
-const MAX_BACKOFF: usize = 32;
-/// Acceptance estimate never drops below this, so a one-token probe stays
-/// worthwhile (just above [`VERIFY_ROW_COST`]) and repetition can be found again.
-const FLOOR: f32 = 0.2;
-/// Acceptance at or above which bigram matches are trusted.
-const BIGRAM_RATE: f32 = 0.6;
-
-/// What to draft this step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Plan {
-    /// Shortest n-gram match to accept (2 or 3).
-    pub min_match: usize,
-    /// Most draft tokens to take.
-    pub len: usize,
-}
-
-/// Adaptive drafting policy. It never changes which tokens are emitted, only
-/// whether a verify pass is attempted and how long it is.
-#[derive(Clone, Debug)]
-pub struct Controller {
-    /// Moving average of accepted/drafted per verify pass.
-    rate: f32,
-    /// Steps left without drafting.
-    skip: usize,
-    /// Length of the current back-off (0 when the last pass succeeded).
-    backoff: usize,
-    /// Times a back-off started.
-    pub backoffs: usize,
-    /// Steps spent not drafting because of a back-off.
-    pub skipped: usize,
-}
-
-impl Default for Controller {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Controller {
-    pub fn new() -> Self {
-        Self {
-            rate: 0.5,
-            skip: 0,
-            backoff: 0,
-            backoffs: 0,
-            skipped: 0,
-        }
-    }
-
-    /// Current acceptance estimate.
-    pub fn rate(&self) -> f32 {
-        self.rate
-    }
-
-    /// Expected accepted tokens from `k` drafts if each is accepted with
-    /// probability `rate` given its predecessors were (geometric).
-    fn expected(rate: f32, k: usize) -> f32 {
-        let (mut p, mut sum) = (1.0f32, 0.0f32);
-        for _ in 0..k {
-            p *= rate;
-            sum += p;
-        }
-        sum
-    }
-
-    /// Decide for one decode step. `max` is the configured draft length after
-    /// context/limit clipping. `None` means decode one token normally. A back-off
-    /// step is consumed per call, so call once per decode step.
-    pub fn plan(&mut self, max: usize) -> Option<Plan> {
-        if max == 0 {
-            return None;
-        }
-        if self.skip > 0 {
-            self.skip -= 1;
-            self.skipped += 1;
-            return None;
-        }
-        let rate = self.rate.clamp(FLOOR, 1.0);
-        let min_match = if rate >= BIGRAM_RATE { 2 } else { 3 };
-        // Longest useful length for this acceptance, then the best net gain:
-        // expected accepted tokens minus the verify cost of the k extra rows.
-        let want = (((max as f32) * (0.25 + rate)).ceil() as usize).clamp(1, max);
-        let (mut best, mut best_gain) = (0, 0.0f32);
-        for k in 1..=want {
-            let gain = Self::expected(rate, k) - VERIFY_ROW_COST * k as f32;
-            if gain > best_gain {
-                best = k;
-                best_gain = gain;
+/// The longest earlier occurrence of the final tokens, the latest among
+/// equals: the index after it and its length, at most `LONGEST`.
+fn lookup(history: &[i32]) -> Option<(usize, usize)> {
+    let (&last, before) = history.split_last()?;
+    let mut best = (0, 1);
+    for (i, _) in before.iter().enumerate().rev().filter(|&(_, &t)| t == last) {
+        let len = 1 + before[..i]
+            .iter()
+            .rev()
+            .zip(before.iter().rev())
+            .take(LONGEST - 1)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if len > best.1 {
+            best = (i + 1, len);
+            if len == LONGEST {
+                break;
             }
         }
-        (best > 0).then_some(Plan {
-            min_match,
-            len: best,
-        })
+    }
+    (best.1 > 1).then_some(best)
+}
+
+/// Cost of one pass over `rows` tokens, in single-token steps. SM7675 takes 1.8,
+/// 3.2, 4.6 and 6.1 steps for one to four tiles of weights repacked in place.
+fn cost(rows: usize) -> f32 {
+    0.4 + 1.45 * rows.div_ceil(TILE) as f32
+}
+
+/// Match lengths with their own acceptance estimate.
+fn class(len: usize) -> usize {
+    match len {
+        0..=2 => 0,
+        3..=4 => 1,
+        5..=8 => 2,
+        9..LONGEST => 3,
+        _ => 4,
+    }
+}
+
+/// Decides what to draft. It never changes which tokens are emitted, only
+/// whether a verify pass is attempted and how long it is.
+#[derive(Clone, Debug)]
+pub struct Drafter {
+    /// Chance that the token after a match of each class is right.
+    rates: [f32; 5],
+    /// Match length behind the prediction or the drafts in flight.
+    len: usize,
+    /// The next token as predicted without a pass.
+    guess: Option<i32>,
+    /// Predictions checked without a pass, and how many were right.
+    pub watched: usize,
+    pub right: usize,
+}
+
+impl Default for Drafter {
+    fn default() -> Self {
+        Self {
+            rates: [0.25, 0.4, 0.6, 0.8, 0.95],
+            len: 0,
+            guess: None,
+            watched: 0,
+            right: 0,
+        }
+    }
+}
+
+impl Drafter {
+    fn learn(&mut self, len: usize, right: bool) {
+        let rate = &mut self.rates[class(len)];
+        *rate += STEP * (f32::from(u8::from(right)) - *rate);
     }
 
-    /// Report a finished verify pass of `drafted` tokens of which `accepted`
-    /// matched. Passes with nothing drafted must not be reported.
-    pub fn record(&mut self, drafted: usize, accepted: usize) {
-        if drafted == 0 {
-            return;
+    /// Drafts for the step that feeds the last token of `history`, at most
+    /// `max`. Empty means decode one token. Follow it with `observe` or
+    /// `record`.
+    pub fn draft(&mut self, history: &[i32], max: usize) -> Vec<i32> {
+        self.guess = None;
+        let Some((from, len)) = lookup(history) else {
+            return Vec::new();
+        };
+        self.len = len;
+        // Each right token lengthens the match for the one after it.
+        let (mut chance, mut expected, mut best, mut gain) = (1f32, 1f32, 0, MARGIN);
+        for k in 1..=max.min(MAX_DRAFT) {
+            chance *= self.rates[class(len + k - 1)];
+            expected += chance;
+            if (k + 1).is_multiple_of(TILE) || k == max {
+                let speed = expected / cost(k + 1);
+                if speed > gain {
+                    (best, gain) = (k, speed);
+                }
+            }
         }
-        let r = accepted.min(drafted) as f32 / drafted as f32;
-        self.rate = (0.5 * self.rate + 0.5 * r).clamp(FLOOR, 1.0);
-        if accepted == 0 {
-            self.backoff = if self.backoff == 0 {
-                2
-            } else {
-                (self.backoff * 2).min(MAX_BACKOFF)
-            };
-            self.skip = self.backoff;
-            self.backoffs += 1;
-        } else {
-            self.backoff = 0;
-            self.skip = 0;
+        if best == 0 {
+            self.guess = Some(history[from]);
+            return Vec::new();
+        }
+        // Text that repeats with a short period runs into its own drafts.
+        let mut drafts: Vec<i32> = Vec::with_capacity(best);
+        for i in from..from + best {
+            let token = history
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| drafts[i - history.len()]);
+            drafts.push(token);
+        }
+        drafts
+    }
+
+    /// Report the token of a step without drafts.
+    pub fn observe(&mut self, token: i32) {
+        if let Some(guess) = self.guess.take() {
+            self.watched += 1;
+            self.right += usize::from(guess == token);
+            self.learn(self.len, guess == token);
+        }
+    }
+
+    /// Report a verify pass of `drafted` tokens of which `accepted` matched.
+    pub fn record(&mut self, drafted: usize, accepted: usize) {
+        for i in 0..accepted.min(drafted) {
+            self.learn(self.len + i, true);
+        }
+        if accepted < drafted {
+            self.learn(self.len + accepted, false);
         }
     }
 }
@@ -183,7 +180,7 @@ mod tests {
 
     #[test]
     fn parse_switch() {
-        assert_eq!(parse(None), 0);
+        assert_eq!(parse(None), MAX_DRAFT);
         assert_eq!(parse(Some("0")), 0);
         assert_eq!(parse(Some("x")), 0);
         assert_eq!(parse(Some(" 4 ")), 4);
@@ -191,28 +188,39 @@ mod tests {
     }
 
     #[test]
-    fn latest_longest_match_wins() {
-        // suffix [1,2,3]: occurs at 0 (then 9,9) and 4 (then 7,8)
-        let h = [1, 2, 3, 9, 1, 2, 3, 7, 8, 5, 1, 2, 3];
-        assert_eq!(draft(&h, 2), vec![7, 8]);
-        assert_eq!(draft(&h, 5), vec![7, 8, 5, 1, 2]);
-        assert_eq!(draft(&h, 0), Vec::<i32>::new());
+    fn the_longest_then_latest_match_wins() {
+        // [1,2,3] occurs at 0 and at 4, [2,3] also at 8.
+        let h = [1, 2, 3, 9, 1, 2, 3, 7, 2, 3, 5, 1, 2, 3];
+        assert_eq!(lookup(&h), Some((7, 3)));
+        assert_eq!(lookup(&[4, 5, 6, 7, 3, 4, 5]), Some((2, 2)));
+        assert_eq!(lookup(&[1, 2, 3, 4, 5]), None);
+        // One equal token is no match, and the suffix never matches itself.
+        assert_eq!(lookup(&[1, 7, 2, 7]), None);
+        assert_eq!(lookup(&[7]), None);
+        assert_eq!(lookup(&[]), None);
+        let long: Vec<i32> = (0..40).chain(0..40).collect();
+        assert_eq!(lookup(&long), Some((40, LONGEST)));
+        assert_eq!(lookup(&[3; 30]), Some((29, LONGEST)));
     }
 
     #[test]
-    fn falls_back_to_bigram_and_handles_no_match() {
-        // suffix [4,5]: trigram [3,4,5] has no earlier match, bigram does.
-        let h = [4, 5, 6, 7, 3, 4, 5];
-        assert_eq!(draft(&h, 3), vec![6, 7, 3]);
-        assert!(draft(&[1, 2, 3, 4, 5], 4).is_empty());
-        assert!(draft(&[1, 2], 4).is_empty());
-        assert!(draft(&[], 4).is_empty());
-    }
-
-    #[test]
-    fn draft_is_clipped_at_history_end() {
-        let h = [1, 2, 1, 2];
-        assert_eq!(draft(&h, 8), vec![1, 2]);
+    fn repeating_text_fills_whole_tiles_and_runs_into_its_drafts() {
+        let mut d = Drafter::default();
+        let h: Vec<i32> = [5, 6, 7].repeat(8);
+        let drafts = d.draft(&h, MAX_DRAFT);
+        assert!((drafts.len() + 1).is_multiple_of(TILE));
+        // Passes get longer while they succeed.
+        for _ in 0..20 {
+            let n = d.draft(&h, MAX_DRAFT).len();
+            d.record(n, n);
+        }
+        let drafts = d.draft(&h, MAX_DRAFT);
+        assert_eq!(drafts.len(), MAX_DRAFT);
+        let want: Vec<i32> = [5, 6, 7].into_iter().cycle().take(drafts.len()).collect();
+        assert_eq!(drafts, want);
+        // Never more than asked for.
+        assert!(d.draft(&h, 5).len() <= 5);
+        assert!(d.draft(&h, 0).is_empty());
     }
 
     #[test]
@@ -222,6 +230,52 @@ mod tests {
         assert_eq!(accepted(&[5, 6, 7], &[4, 6, 7, 9]), 0);
         assert_eq!(accepted(&[], &[4]), 0);
         assert_eq!(accepted(&[-1], &[0]), 0);
+    }
+
+    #[test]
+    fn short_matches_are_watched_until_they_prove_right() {
+        // A pair and a longer run, always followed by the same tokens.
+        let mut d = Drafter::default();
+        let h = [1, 2, 3, 4, 8, 9, 1, 2];
+        let mut steps = 0;
+        while d.draft(&h, MAX_DRAFT).is_empty() {
+            assert_eq!(d.guess, Some(3));
+            d.observe(3);
+            let n = d.draft(&[1, 2, 3, 4, 5, 9, 1, 2, 3, 4], MAX_DRAFT).len();
+            if n == 0 {
+                d.observe(5);
+            } else {
+                d.record(n, n);
+            }
+            steps += 1;
+            assert!(steps < 40);
+        }
+        assert!(steps > 2);
+        assert!(d.watched >= steps && d.right == d.watched);
+        // Wrong guesses never lead to a pass.
+        let mut d = Drafter::default();
+        for _ in 0..200 {
+            assert!(d.draft(&h, MAX_DRAFT).is_empty());
+            d.observe(7);
+        }
+        assert_eq!((d.watched, d.right), (200, 0));
+    }
+
+    #[test]
+    fn failed_passes_stop_drafting() {
+        let mut d = Drafter::default();
+        let h: Vec<i32> = (0..20).chain(0..20).collect();
+        let mut passes = 0;
+        loop {
+            let drafts = d.draft(&h, MAX_DRAFT);
+            if drafts.is_empty() {
+                break;
+            }
+            d.record(drafts.len(), 0);
+            passes += 1;
+            assert!(passes < 10);
+        }
+        assert!(passes >= 1);
     }
 
     /// Fake model: next token is a function of the last two tokens, so text
@@ -236,189 +290,65 @@ mod tests {
         (a * 7 + b * 3 + (a ^ b)) % 11 % 5
     }
 
-    fn plain(prompt: &[i32], limit: usize) -> Vec<i32> {
-        let mut h = prompt.to_vec();
-        for _ in 0..limit {
-            h.push(next(&h) as i32);
-        }
-        h[prompt.len()..].to_vec()
-    }
-
-    /// Mirrors the decode loop: the first token comes from a normal pass, then
-    /// each step verifies [pending, drafts...] and emits predictions[..=m].
-    /// `adaptive` routes drafting through a [`Controller`], as `decode` does.
-    /// Returns (output, forward passes, passes that verified drafts).
-    fn speculative(
-        model: fn(&[i32]) -> usize,
+    /// Returns the output and the cost in single-token steps.
+    fn run(
         prompt: &[i32],
         limit: usize,
-        k: usize,
-        adaptive: bool,
-    ) -> (Vec<i32>, usize, usize) {
+        max: usize,
+        next: impl Fn(&[i32]) -> usize,
+    ) -> (Vec<i32>, f32) {
         let mut h = prompt.to_vec();
-        let mut out = Vec::new();
-        let (mut passes, mut verifies) = (0, 0);
-        let mut ctl = Controller::new();
-        h.push(model(&h) as i32);
-        out.push(*h.last().unwrap());
-        while out.len() < limit {
-            let room = limit - out.len() - 1;
-            let max = k.min(room);
-            let drafts = if adaptive {
-                match ctl.plan(max) {
-                    Some(p) => draft_with(&h, p.len, p.min_match),
-                    None => Vec::new(),
-                }
-            } else {
-                draft(&h, max)
-            };
-            // One pass over [pending, drafts]: prediction i follows fed token i.
+        let mut d = Drafter::default();
+        let mut spent = 0.;
+        while h.len() < prompt.len() + limit {
+            let room = prompt.len() + limit - h.len() - 1;
+            let drafts = d.draft(&h, max.min(room));
+            if drafts.is_empty() {
+                let t = next(&h) as i32;
+                d.observe(t);
+                h.push(t);
+                spent += 1.;
+                continue;
+            }
+            spent += cost(drafts.len() + 1);
             let mut fed = h.clone();
-            let mut preds = vec![model(&fed)];
-            for &d in &drafts {
-                fed.push(d);
-                preds.push(model(&fed));
+            let mut predictions = vec![next(&fed)];
+            for &t in &drafts {
+                fed.push(t);
+                predictions.push(next(&fed));
             }
-            passes += 1;
-            let m = accepted(&drafts, &preds);
-            if !drafts.is_empty() {
-                verifies += 1;
-                ctl.record(drafts.len(), m);
-            }
-            for &p in &preds[..=m] {
-                h.push(p as i32);
-                out.push(p as i32);
+            let m = accepted(&drafts, &predictions);
+            d.record(drafts.len(), m);
+            h.extend(predictions[..=m].iter().map(|&t| t as i32));
+        }
+        (h[prompt.len()..].to_vec(), spent)
+    }
+
+    #[test]
+    fn drafting_never_changes_the_output() {
+        for prompt in [vec![1, 2], vec![3, 1, 4, 1], vec![2, 2, 2], vec![0]] {
+            let plain = run(&prompt, 120, 0, next).0;
+            for max in 1..=MAX_DRAFT {
+                let (got, spent) = run(&prompt, 120, max, next);
+                assert_eq!(got, plain, "{prompt:?} {max}");
+                assert!(spent <= 121., "{spent}");
             }
         }
-        (out, passes, verifies)
-    }
-
-    /// Never repeats: hashes the history length and the last token.
-    fn free_text(h: &[i32]) -> usize {
-        let x = (h.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (*h.last().unwrap() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        ((x >> 33) % 40) as usize
     }
 
     #[test]
-    fn controller_backoff_doubles_caps_and_resets() {
-        let mut c = Controller::new();
-        let mut lens = Vec::new();
-        for _ in 0..8 {
-            c.record(4, 0);
-            lens.push(c.skip);
-            c.skip = 0;
-        }
-        assert_eq!(lens, vec![2, 4, 8, 16, 32, 32, 32, 32]);
-        c.record(4, 2);
-        assert_eq!(c.skip, 0);
-        c.record(4, 0);
-        assert_eq!(c.skip, 2, "back-off restarts after a success");
-    }
-
-    #[test]
-    fn controller_skips_exact_steps() {
-        let mut c = Controller::new();
-        c.record(3, 0);
-        assert_eq!(c.plan(8), None);
-        assert_eq!(c.plan(8), None);
-        assert!(c.plan(8).is_some());
-        assert_eq!(c.skipped, 2);
-        assert_eq!(c.backoffs, 1);
-    }
-
-    #[test]
-    fn controller_requires_longer_matches_when_unsure() {
-        let mut c = Controller::new();
-        assert_eq!(c.plan(8).unwrap().min_match, 3);
-        for _ in 0..4 {
-            c.record(4, 4);
-        }
-        let p = c.plan(8).unwrap();
-        assert_eq!(p.min_match, 2);
-        assert_eq!(p.len, 8, "high acceptance uses the configured length");
-    }
-
-    #[test]
-    fn controller_shortens_drafts_and_applies_gain_threshold() {
-        let mut c = Controller::new();
-        for _ in 0..6 {
-            c.record(4, 0);
-            c.skip = 0;
-        }
-        // At the floor only a one-token probe has positive expected gain.
-        assert_eq!(c.plan(8).unwrap().len, 1);
-        assert!(Controller::expected(0.2, 1) > VERIFY_ROW_COST);
-        assert!(Controller::expected(0.2, 2) < 2.0 * VERIFY_ROW_COST);
-        assert_eq!(c.plan(0), None);
-        c.record(1, 1);
-        c.record(1, 1);
-        assert!(c.plan(8).unwrap().len > 1);
-    }
-
-    #[test]
-    fn controller_is_deterministic() {
-        let run = || {
-            let mut c = Controller::new();
-            let mut log = Vec::new();
-            for i in 0..200usize {
-                let p = c.plan(8);
-                log.push(p);
-                if let Some(p) = p {
-                    c.record(p.len, (i * 7 + p.len) % 3 % p.len);
-                }
-            }
-            log
+    fn text_without_repetition_costs_about_the_same() {
+        // Random tokens from a small set: many short matches, no prediction.
+        let noise = |h: &[i32]| {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (h.len() as u64).wrapping_mul(0x2545_f491);
+            x ^= x >> 12;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            ((x >> 33) % 12) as usize
         };
-        assert_eq!(run(), run());
-    }
-
-    #[test]
-    fn speculative_equals_plain_greedy() {
-        for prompt in [
-            vec![1, 2, 3],
-            vec![4],
-            vec![0, 0, 0, 0],
-            vec![3, 1, 4, 1, 5, 9],
-        ] {
-            for limit in [1, 2, 7, 40, 200] {
-                let want = plain(&prompt, limit);
-                for k in 0..=8 {
-                    for adaptive in [false, true] {
-                        let (got, ..) = speculative(next, &prompt, limit, k, adaptive);
-                        assert_eq!(got, want, "prompt={prompt:?} limit={limit} k={k}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn repetitive_text_needs_fewer_passes() {
-        let (fixed_out, fixed, _) = speculative(next, &[1, 2, 3], 200, 6, false);
-        let (out, adaptive, _) = speculative(next, &[1, 2, 3], 200, 6, true);
-        assert_eq!(out.len(), 200);
-        assert_eq!(out, fixed_out);
-        assert!(fixed < 199, "fixed={fixed}");
-        // The controller keeps most of the benefit.
-        assert!(adaptive < 199, "adaptive={adaptive}");
-        assert!(
-            adaptive <= fixed + fixed / 4 + 2,
-            "fixed={fixed} adaptive={adaptive}"
-        );
-    }
-
-    #[test]
-    fn free_text_rarely_verifies() {
-        let prompt = [5, 9, 17, 3, 22, 8, 31];
-        for limit in [200usize, 400] {
-            let (got, _, verifies) = speculative(free_text, &prompt, limit, 8, true);
-            let mut h = prompt.to_vec();
-            for _ in 0..limit {
-                h.push(free_text(&h) as i32);
-            }
-            assert_eq!(got, h[prompt.len()..]);
-            assert!(verifies * 10 < limit, "verifies={verifies} limit={limit}");
-        }
+        let (_, spent) = run(&[1, 2, 3], 600, MAX_DRAFT, noise);
+        assert!(spent < 615., "{spent}");
+        // And text that repeats gains.
+        let (_, spent) = run(&[1, 2, 3], 600, MAX_DRAFT, |h| h.len() % 40);
+        assert!(spent < 420., "{spent}");
     }
 }

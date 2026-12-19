@@ -1,5 +1,5 @@
 use crate::Error;
-use ml2_hardware::thermal::Monitor;
+use ml2_hardware::thermal::{Monitor, Pace, level};
 use ml2_policy::{Budget, Governor, available_memory};
 use std::time::{Duration, Instant};
 
@@ -7,12 +7,15 @@ use std::time::{Duration, Instant};
 pub(crate) struct Control {
     monitor: Monitor,
     governor: Governor,
+    reserve: u64,
     last: Option<(Instant, Result<Budget, &'static str>)>,
     pub progress: bool,
     qualify: bool,
     fixed: Option<Budget>,
     status: Option<i32>,
     forecast: Option<f32>,
+    pace: Pace,
+    threads: usize,
     available: Option<u64>,
 }
 
@@ -22,16 +25,24 @@ impl Control {
         Self {
             monitor: Monitor::default(),
             governor: Governor::new(base, reserve),
+            reserve,
             last: None,
             progress: std::env::var("ML2_PROGRESS").as_deref() == Ok("1"),
             qualify: matches!(policy.as_deref(), Ok("adaptive" | "fixed")),
             fixed: (policy.as_deref() == Ok("fixed")).then_some(base),
             status: None,
             forecast: None,
+            pace: Pace::default(),
+            threads: base.threads,
             available: None,
         }
     }
     pub fn budget(&mut self) -> Result<Budget, Error> {
+        self.budget_or(|_| false)
+    }
+    /// Offer the missing bytes to `release` before stopping for memory. It
+    /// returns whether it freed anything, which takes a new reading.
+    pub fn budget_or(&mut self, release: impl FnOnce(u64) -> bool) -> Result<Budget, Error> {
         if let Some((when, decision)) = self.last
             && when.elapsed() < Duration::from_secs(1)
         {
@@ -39,10 +50,16 @@ impl Control {
         }
         self.status = self.monitor.status();
         self.forecast = self.monitor.forecast();
+        self.pace = self.pace.next(self.forecast);
         self.available = available_memory();
+        if let Some(missing) = self.available.and_then(|n| shortfall(n, self.reserve))
+            && release(missing)
+        {
+            self.available = available_memory();
+        }
         let decision = self
             .governor
-            .observe(anticipate(self.status, self.forecast), self.available)
+            .observe(level(self.status, self.forecast), self.available)
             .and_then(|budget| {
                 if self.qualify && (self.status.is_none() || self.available.is_none()) {
                     Err("missing qualification telemetry")
@@ -59,6 +76,11 @@ impl Control {
             });
         self.last = Some((Instant::now(), decision));
         decision.map_err(Error::Stopped)
+    }
+
+    /// Narrow a budget that is close to the severe limit, where work stops.
+    pub fn paced(&self, budget: usize, decode: bool) -> usize {
+        budget.min(self.pace.ceiling(self.threads, decode))
     }
 
     pub fn unrestricted(&self) -> bool {
@@ -82,17 +104,12 @@ impl Control {
     }
 }
 
-// Only escalate a known reading. Missing samples must not clear an existing
-// stop. A forecast of 1 represents the severe threshold on Android.
-fn anticipate(status: Option<i32>, forecast: Option<f32>) -> Option<i32> {
-    status.map(|actual| {
-        if forecast.is_some_and(|h| h >= 1.) {
-            actual.max(2)
-        } else {
-            actual
-        }
-    })
+/// Bytes to free when the reserve is breached, up to the point where the
+/// governor lifts every memory limit again.
+fn shortfall(available: u64, reserve: u64) -> Option<u64> {
+    (available < reserve).then(|| (reserve - available).saturating_add(256 << 20))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,10 +133,9 @@ mod tests {
     }
 
     #[test]
-    fn forecast_never_relaxes_a_stop() {
-        assert_eq!(anticipate(None, Some(1.2)), None);
-        assert_eq!(anticipate(Some(0), Some(1.)), Some(2));
-        assert_eq!(anticipate(Some(3), Some(1.)), Some(3));
-        assert_eq!(anticipate(Some(1), None), Some(1));
+    fn weights_go_before_the_reply_stops() {
+        assert_eq!(shortfall(512 << 20, 512 << 20), None);
+        assert_eq!(shortfall(500 << 20, 512 << 20), Some(268 << 20));
+        assert_eq!(shortfall(0, u64::MAX), Some(u64::MAX));
     }
 }

@@ -98,6 +98,8 @@ private object Native {
                       thermal: Int, saver: Int): Long
     external fun calibrate(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun setCondition(handle: Long, thermal: Int, saver: Int): Int
+    external fun preparePrefix(handle: Long, id: Long, mode: Int, text: ByteArray,
+                               path: ByteArray): Int
     external fun setPrefixReuse(handle: Long, enabled: Boolean): Int
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
@@ -190,6 +192,22 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
         val id = lastId + 1
         checkStatus(Native.calibrate(handle, id, mode.code, limit, prompt.encodeToByteArray()))
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /**
+     * Make a shared prompt start ready, such as a system prompt, so later prompts
+     * that begin with it skip it. The state is read from [path] or computed and
+     * written there. It contains the text, so keep it in the app's private files.
+     * Ends like a request. `Finished.promptTokens` is what later prompts can skip.
+     */
+    @Synchronized fun preparePrefix(shared: String, path: String, mode: Mode = Mode.CHAT): Long {
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        checkStatus(Native.preparePrefix(handle, id, mode.code, shared.encodeToByteArray(),
+                                         path.encodeToByteArray()))
         lastId = id
         ready = false
         return id

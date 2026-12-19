@@ -1,26 +1,19 @@
-//! Q6_K rows interleaved eight at a time for SMMLA and SDOT kernels.
+//! Q6_K rows interleaved eight at a time for USMMLA and USDOT kernels.
 //!
 //! Opt in with `ML2_ARM_REPACK=1`, the switch of the Q4_K copies in
 //! `q4_repack`, which shares its budget and `ML2_REPACK_ONCE`. A `Wide6` is
-//! one 256-column block of eight rows: sixteen int8 sub-block scales and an
-//! f32 block scale per row, the 128 low and 64 high bytes of each GGUF block
-//! split into eight-column chunks and interleaved by row. Every matrix row
-//! pair then fills one 16-byte register per chunk. It costs 1696 bytes per
-//! eight blocks, 100.95% of the original 1680 bytes (the block scale grows
-//! from f16 to f32), plus zero rows padding the last group. With
-//! `ML2_REPACK_ONCE=1` the decoder releases the original bytes.
+//! one 256-column block of eight rows: sixteen int8 sub-block scales and a
+//! half precision block scale per row, the 128 low and 64 high bytes of each
+//! GGUF block split into eight-column chunks and interleaved by row. Every
+//! matrix row pair then fills one 16-byte register per chunk. Eight blocks
+//! take 1680 bytes, as in the file, so `Q6kMatrix::place` can also convert a
+//! matrix where it lies. A copy adds only zero rows padding the last group.
 //!
-//! The current Q6_K kernels keep eight integer lanes per block: lane
-//! `4 * (sub-block % 2) + column / 4` of 16-column sub-blocks, each scaled by
-//! its int8 scale, minus 32 times the scaled sub-block sums on lane
-//! `sub-block / 2`. Every lane is converted and fused into its own f32
-//! accumulator before the fixed pairwise reduction of `finish`. SMMLA would
-//! merge two adjacent four-column lanes, so the batch kernel multiplies
-//! activations that are masked to four of every eight columns: each SMMLA
-//! still produces the exact four-product lane sums. The single-token kernel
-//! uses SDOT, whose lanes are four columns wide. Integer sums are exact and
-//! the float steps are those of `PackedK::dot`, so scores match it to the bit.
-use super::packed::{Block, PackedK, arm_reference, finish};
+//! Integer sums are exact and the float steps are those of `PackedK::dot`
+//! (see `fuse_q6`), so scores match it to the bit. On ARM64 that is one
+//! rounding step per block, which lets USMMLA merge columns.
+use super::fill::Fill;
+use super::packed::{Block, PackedK, arm_reference, finish, fuse_q6};
 use crate::cpu::decode_half;
 
 const WIDE: usize = 8;
@@ -30,9 +23,10 @@ const BLOCK: usize = 210;
 /// One 256-column block of eight resident rows.
 #[repr(C)]
 pub(super) struct Wide6 {
-    pub(super) d: [f32; WIDE],
-    /// [row pair][sub-block][row of the pair]: signed int8 scales.
-    pub(super) scales: [[[i8; 2]; 16]; WIDE / 2],
+    /// Block scale of each row, half precision.
+    pub(super) d: [[u8; 2]; WIDE],
+    /// [sub-block][row]: signed int8 scales.
+    pub(super) scales: [[i8; WIDE]; 16],
     /// [128-column tile][eight-column chunk][low-nibble file][row]: the
     /// 32-byte file of the GGUF block holds columns of groups 0 and 2, the
     /// next one groups 1 and 3, as in the GGUF block. Two adjacent rows fill
@@ -42,20 +36,20 @@ pub(super) struct Wide6 {
     pub(super) qh: [[[[u8; 8]; WIDE]; 4]; 2],
 }
 
-const _: () = assert!(size_of::<Wide6>() == 1696);
+const WIDE_BYTES: usize = size_of::<Wide6>();
+const _: () = assert!(WIDE_BYTES == WIDE * BLOCK && align_of::<Wide6>() == 1);
 
 impl Wide6 {
     fn pack(rows: [&[u8; BLOCK]; WIDE]) -> Self {
         let mut out = Self {
-            d: [0.; WIDE],
-            scales: [[[0; 2]; 16]; WIDE / 2],
+            d: rows.map(|b| [b[208], b[209]]),
+            scales: [[0; WIDE]; 16],
             ql: [[[[[0; 8]; WIDE]; 2]; 4]; 2],
             qh: [[[[0; 8]; WIDE]; 4]; 2],
         };
         for (r, b) in rows.into_iter().enumerate() {
-            out.d[r] = decode_half([b[208], b[209]]);
             for s in 0..16 {
-                out.scales[r / 2][s][r % 2] = b[192 + s] as i8;
+                out.scales[s][r] = b[192 + s] as i8;
             }
             for tile in 0..2 {
                 for chunk in 0..4 {
@@ -69,17 +63,44 @@ impl Wide6 {
         }
         out
     }
+
+    fn checked(rows: [&[u8; BLOCK]; WIDE]) -> Result<Self, String> {
+        let group = Self::pack(rows);
+        if group.d.iter().all(|&v| decode_half(v).is_finite()) {
+            Ok(group)
+        } else {
+            Err("nonfinite Q6_K scale".into())
+        }
+    }
+
+    fn slice(data: &[u8]) -> &[Self] {
+        // SAFETY: the struct consists of byte arrays, so it has no padding, any
+        // content is valid and no alignment is needed.
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / WIDE_BYTES) }
+    }
+
+    #[cfg(test)]
+    fn bytes(groups: &[Self]) -> &[u8] {
+        // SAFETY: as in `slice`.
+        unsafe { std::slice::from_raw_parts(groups.as_ptr().cast(), size_of_val(groups)) }
+    }
+}
+
+/// What a sub-block adds to a sum of `4 * weight * activation` to center the
+/// weights at zero.
+fn bias(half: i16) -> i32 {
+    -128 * i32::from(half)
 }
 
 /// One activation block of up to four tokens for the SMMLA kernel.
 #[repr(C)]
 pub(super) struct BatchBlock {
-    /// [eight-column chunk][token pair][mask]: eight values of the first
-    /// token, then eight of the second. Mask 0 keeps the first four columns
-    /// of each eight and zeroes the rest, mask 1 the last four.
-    pub(super) act: [[[[i8; 16]; 2]; 2]; 32],
-    /// Sums of 16 adjacent values, for the centering.
-    pub(super) halves: [[i16; 16]; TOKENS],
+    /// [eight-column chunk][token pair]: eight values of the first token,
+    /// then eight of the second.
+    pub(super) act: [[[i8; 16]; 2]; 32],
+    /// [sub-block][token pair]: the `bias` of both tokens, twice, in the lanes
+    /// of a USMMLA result.
+    pub(super) bias: [[[i32; 4]; 2]; 16],
     pub(super) scale: [f32; TOKENS],
 }
 
@@ -88,7 +109,8 @@ pub(super) struct BatchBlock {
 pub(super) struct OneBlock {
     /// [eight-column chunk]: the eight values twice.
     pub(super) act: [[i8; 16]; 32],
-    pub(super) halves: [i16; 16],
+    /// [sub-block]: the `bias` in the first of the two lanes of each row.
+    pub(super) bias: [[i32; 4]; 16],
     pub(super) scale: f32,
 }
 
@@ -132,19 +154,17 @@ impl Q6kTokens {
                 BatchBlock {
                     act: std::array::from_fn(|chunk| {
                         std::array::from_fn(|pair| {
-                            std::array::from_fn(|mask| {
-                                std::array::from_fn(|j| {
-                                    let (token, k) = (2 * pair + j / 8, j % 8);
-                                    if k / 4 == mask {
-                                        a[token].values[8 * chunk + k]
-                                    } else {
-                                        0
-                                    }
-                                })
-                            })
+                            let mut both = [0; 16];
+                            both[..8].copy_from_slice(&a[2 * pair].values[8 * chunk..][..8]);
+                            both[8..].copy_from_slice(&a[2 * pair + 1].values[8 * chunk..][..8]);
+                            both
                         })
                     }),
-                    halves: a.map(|a| a.halves),
+                    bias: std::array::from_fn(|s| {
+                        std::array::from_fn(|pair| {
+                            std::array::from_fn(|j| bias(a[2 * pair + j % 2].halves[s]))
+                        })
+                    }),
                     scale: a.map(|a| a.scale),
                 }
             })
@@ -165,7 +185,7 @@ impl Q6kTokens {
                 act: std::array::from_fn(|chunk| {
                     std::array::from_fn(|j| a.values[8 * chunk + j % 8])
                 }),
-                halves: a.halves,
+                bias: a.halves.map(|h| [bias(h), 0, bias(h), 0]),
                 scale: a.scale,
             })
             .collect();
@@ -196,15 +216,20 @@ fn weight(w: &Wide6, r: usize, col: usize) -> i32 {
 /// The eight integer lanes of one row and token over a block. Each product
 /// goes to lane `4 * (sub-block % 2) + column / 4`, the centering of
 /// sub-block `s` to lane `s / 2`, as in the scalar `PackedK` kernel.
-fn lane_sums(w: &Wide6, r: usize, x: impl Fn(usize) -> i32, halves: &[i16; 16]) -> [i32; 8] {
+fn lane_sums(
+    w: &Wide6,
+    r: usize,
+    x: impl Fn(usize) -> i32,
+    bias: impl Fn(usize) -> i32,
+) -> [i32; 8] {
     let mut sums = [0i32; 8];
     for s in 0..16 {
-        let scale = i32::from(w.scales[r / 2][s][r % 2]);
+        let scale = i32::from(w.scales[s][r]);
         for j in 0..16 {
             let col = 16 * s + j;
             sums[4 * (s % 2) + j / 4] += scale * weight(w, r, col) * x(col);
         }
-        sums[s / 2] -= 32 * scale * i32::from(halves[s]);
+        sums[s / 2] += scale * bias(s) / 4;
     }
     sums
 }
@@ -215,14 +240,9 @@ fn reference_batch(groups: &[Wide6], x: &[BatchBlock]) -> [[f32; TOKENS]; WIDE] 
     for (w, a) in groups.iter().zip(x) {
         for r in 0..WIDE {
             for t in 0..TOKENS {
-                let value = |col: usize| {
-                    i32::from(a.act[col / 8][t / 2][col % 8 / 4][8 * (t % 2) + col % 8])
-                };
-                let lanes = lane_sums(w, r, value, &a.halves[t]);
-                let scale = w.d[r] * a.scale[t];
-                for (acc, lane) in acc[r][t].iter_mut().zip(lanes) {
-                    *acc = scale.mul_add(lane as f32, *acc);
-                }
+                let value = |col: usize| i32::from(a.act[col / 8][t / 2][8 * (t % 2) + col % 8]);
+                let lanes = lane_sums(w, r, value, |s| a.bias[s][t / 2][t % 2]);
+                fuse_q6(&mut acc[r][t], lanes, decode_half(w.d[r]) * a.scale[t]);
             }
         }
     }
@@ -234,11 +254,9 @@ fn reference_one(groups: &[Wide6], x: &[OneBlock]) -> [f32; WIDE] {
     let mut acc = [[0f32; 8]; WIDE];
     for (w, a) in groups.iter().zip(x) {
         for r in 0..WIDE {
-            let lanes = lane_sums(w, r, |col| i32::from(a.act[col / 8][col % 8]), &a.halves);
-            let scale = w.d[r] * a.scale;
-            for (acc, lane) in acc[r].iter_mut().zip(lanes) {
-                *acc = scale.mul_add(lane as f32, *acc);
-            }
+            let value = |col: usize| i32::from(a.act[col / 8][col % 8]);
+            let lanes = lane_sums(w, r, value, |s| a.bias[s][0]);
+            fuse_q6(&mut acc[r], lanes, decode_half(w.d[r]) * a.scale);
         }
     }
     acc.map(|lanes| finish(lanes, 0.))
@@ -255,8 +273,8 @@ fn kernel_batch(groups: &[Wide6], x: &[BatchBlock]) -> [[f32; TOKENS]; WIDE] {
 
 fn kernel_one(groups: &[Wide6], x: &[OneBlock]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if dotprod() {
-        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+    if i8mm() {
+        // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::q6_repack::q6_8x1(groups, x) };
     }
     reference_one(groups, x)
@@ -266,12 +284,6 @@ fn i8mm() -> bool {
     cfg!(all(target_arch = "aarch64", target_endian = "little"))
         && crate::arm_isa::capabilities().neon
         && crate::arm_isa::capabilities().i8mm
-}
-
-fn dotprod() -> bool {
-    cfg!(all(target_arch = "aarch64", target_endian = "little"))
-        && crate::arm_isa::capabilities().neon
-        && crate::arm_isa::capabilities().dotprod
 }
 
 /// A resident interleaved copy of one Q6_K matrix.
@@ -297,39 +309,93 @@ impl Q6kMatrix {
         (bytes <= isize::MAX as usize).then_some(bytes)
     }
 
-    pub fn new(data: &[u8], stride: usize) -> Result<Self, &'static str> {
+    pub fn new(data: &[u8], stride: usize) -> Result<Self, String> {
+        Self::new_with(data, stride, &mut super::fill::Serial)
+    }
+
+    /// `new` with the packing spread by `fill`. The bytes do not depend on it.
+    pub fn new_with(data: &[u8], stride: usize, fill: &mut impl Fill) -> Result<Self, String> {
         if stride == 0 || !data.len().is_multiple_of(stride) {
-            return Err("invalid Q6_K matrix length");
+            return Err("invalid Q6_K matrix length".into());
         }
         let rows = data.len() / stride;
         let bytes = Self::required(rows, stride).ok_or("invalid Q6_K matrix dimensions")?;
         let blocks = stride / BLOCK;
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(bytes / size_of::<Wide6>())
-            .map_err(|_| "Q6_K repack allocation failed")?;
-        let zero = [0u8; BLOCK];
-        for first in (0..rows).step_by(WIDE) {
-            for i in 0..blocks {
-                let group = Wide6::pack(std::array::from_fn(|r| {
-                    if first + r < rows {
-                        data[(first + r) * stride + i * BLOCK..]
-                            .first_chunk()
-                            .unwrap()
-                    } else {
-                        &zero
-                    }
-                }));
-                if !group.d.iter().all(|v| v.is_finite()) {
-                    return Err("nonfinite Q6_K scale");
+        let pack = |first: usize, i: usize| {
+            Wide6::checked(std::array::from_fn(|r| {
+                if first + r < rows {
+                    data[(first + r) * stride + i * BLOCK..]
+                        .first_chunk()
+                        .unwrap()
+                } else {
+                    &[0u8; BLOCK]
                 }
-                groups.push(group);
-            }
-        }
+            }))
+        };
+        let groups = super::fill::collect(bytes / size_of::<Wide6>(), blocks, fill, |at| {
+            pack(at / blocks * WIDE, at % blocks)
+        })?;
         Ok(Self {
             groups,
             rows,
             blocks,
+        })
+    }
+
+    pub fn view(&self) -> Q6kRef<'_> {
+        Q6kRef {
+            groups: &self.groups,
+            rows: self.rows,
+            blocks: self.blocks,
+        }
+    }
+
+    /// Repack `data`, whole rows of `stride` bytes, without a copy. The number
+    /// of rows must be a multiple of `ROWS`. After an error the content is lost.
+    pub fn place(data: &mut [u8], stride: usize, fill: &mut impl Fill) -> Result<(), String> {
+        super::fill::place::<BLOCK, WIDE_BYTES, _>(data, stride, fill, Wide6::checked)
+    }
+}
+
+#[cfg(test)]
+impl Q6kMatrix {
+    fn dot_one(
+        &self,
+        x: &Q6kTokens,
+        first: usize,
+        count: usize,
+        consume: impl FnMut(usize, f32),
+    ) -> Result<(), &'static str> {
+        self.view().dot_one(x, first, count, consume)
+    }
+
+    fn dot_rows(
+        &self,
+        tokens: &[Q6kTokens],
+        first: usize,
+        count: usize,
+        consume: impl FnMut(usize, usize, &[f32]),
+    ) -> Result<(), &'static str> {
+        self.view().dot_rows(tokens, first, count, consume)
+    }
+}
+
+/// Eight-row groups of a Q6_K matrix, in a `Q6kMatrix` or repacked in place.
+#[derive(Clone, Copy)]
+pub struct Q6kRef<'a> {
+    groups: &'a [Wide6],
+    rows: usize,
+    blocks: usize,
+}
+
+impl<'a> Q6kRef<'a> {
+    /// The bytes `Q6kMatrix::place` left behind.
+    pub fn placed(data: &'a [u8], stride: usize) -> Option<Self> {
+        let whole = stride != 0 && stride.is_multiple_of(BLOCK) && !data.is_empty();
+        (whole && data.len().is_multiple_of(WIDE * stride)).then(|| Self {
+            groups: Wide6::slice(data),
+            rows: data.len() / stride,
+            blocks: stride / BLOCK,
         })
     }
 
@@ -357,8 +423,8 @@ impl Q6kMatrix {
             return Ok(());
         }
         let end = first + count;
-        let path = if dotprod() {
-            "sdot_repack_q6"
+        let path = if i8mm() {
+            "i8mm_usdot_repack_q6"
         } else {
             "scalar_repack_q6"
         };
@@ -511,15 +577,31 @@ mod tests {
     }
 
     #[test]
+    fn placed_rows_equal_a_copy_and_odd_shapes_are_refused() {
+        let mut fill = super::super::fill::Serial;
+        for (rows, blocks) in [(8, 1), (24, 3), (256, 2)] {
+            let mut data = weights(rows, blocks);
+            let copy = Q6kMatrix::new(&data, blocks * BLOCK).unwrap();
+            Q6kMatrix::place(&mut data, blocks * BLOCK, &mut fill).unwrap();
+            assert!(data == Wide6::bytes(&copy.groups));
+            let placed = Q6kRef::placed(&data, blocks * BLOCK).unwrap();
+            assert_eq!((placed.rows, placed.blocks), (rows, blocks));
+        }
+        let mut data = weights(9, 1);
+        assert!(Q6kMatrix::place(&mut data, BLOCK, &mut fill).is_err());
+        assert!(Q6kRef::placed(&data, BLOCK).is_none());
+    }
+
+    #[test]
     fn layout_is_a_lossless_permutation_of_the_gguf_block() {
         let data = weights(8, 2);
         let m = Q6kMatrix::new(&data, 2 * BLOCK).unwrap();
         for (i, w) in m.groups.iter().enumerate() {
             for r in 0..WIDE {
                 let b = &data[r * 2 * BLOCK + i * BLOCK..][..BLOCK];
-                assert_eq!(w.d[r], decode_half([b[208], b[209]]));
+                assert_eq!(w.d[r], [b[208], b[209]]);
                 for s in 0..16 {
-                    assert_eq!(w.scales[r / 2][s][r % 2], b[192 + s] as i8);
+                    assert_eq!(w.scales[s][r], b[192 + s] as i8);
                 }
                 // Rebuild every quant from the scalar kernel's indexing.
                 for group in 0..16 {
@@ -535,17 +617,20 @@ mod tests {
                 }
             }
         }
-        assert_eq!(size_of::<Wide6>(), 1696);
         assert_eq!(
             Q6kMatrix::required(9, 2 * BLOCK),
             Some(2 * 2 * size_of::<Wide6>())
         );
-        // Whole groups cost 1696 bytes per eight blocks of 210.
-        assert_eq!(Q6kMatrix::required(8, BLOCK), Some(1696));
+        // Whole groups cost 1680 bytes per eight blocks of 210.
+        assert_eq!(Q6kMatrix::required(8, BLOCK), Some(1680));
     }
 
     #[test]
     fn batch_matches_scalar_bits_for_odd_shapes_extremes_and_ranges() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
         for blocks in [1, 3] {
             for x in [tokens(blocks), extreme_tokens(blocks)] {
                 let stride = blocks * BLOCK;
@@ -599,6 +684,10 @@ mod tests {
 
     #[test]
     fn every_row_range_matches_for_a_ragged_matrix() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
         let (blocks, rows) = (2, 11);
         let x = tokens(blocks);
         let stride = blocks * BLOCK;
@@ -624,6 +713,10 @@ mod tests {
 
     #[test]
     fn one_token_gemv_matches_scalar_bits_for_odd_shapes_extremes_and_ranges() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
         for blocks in [1, 3] {
             for x in [tokens(blocks), extreme_tokens(blocks)] {
                 let stride = blocks * BLOCK;
@@ -708,8 +801,8 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
-    fn sdot_8x1_matches_reference_and_the_current_decode_path() {
-        if !dotprod() || arm_reference() {
+    fn usdot_8x1_matches_reference_and_the_current_decode_path() {
+        if !i8mm() || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {

@@ -99,6 +99,18 @@ JNI_METHOD(jint, calibrate)(JNIEnv* env, jobject, jlong handle, jlong id, jint m
     return ml2_calibrate_v1(handle, &request, input.data(), input.size());
 }
 
+JNI_METHOD(jint, preparePrefix)(JNIEnv* env, jobject, jlong handle, jlong id, jint mode,
+                                jbyteArray text, jbyteArray path) noexcept {
+    Bytes input(env, text);
+    if (!input.data() || id <= 0) return ML2_INVALID;
+    Bytes file(env, path);
+    if (!file.data()) return ML2_INVALID;
+    const ml2_request request{sizeof(ml2_request), ML2_ABI_VERSION,
+                              static_cast<uint32_t>(mode), 1, static_cast<uint64_t>(id)};
+    return ml2_prepare_prefix_v1(handle, &request, input.data(), input.size(),
+                                 file.data(), file.size());
+}
+
 JNI_METHOD(jint, setCondition)(JNIEnv*, jobject, jlong handle, jint thermal,
                                jint saver) noexcept {
     if (saver < 0) return ML2_INVALID;

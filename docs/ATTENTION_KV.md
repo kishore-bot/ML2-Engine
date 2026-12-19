@@ -1,15 +1,18 @@
 # Tiled attention and compressed KV
 
-Both are experimental CPU paths. Defaults retain the original grouped attention and FP16 KV storage. The runtime reads these switches once per process. Start a fresh process for each comparison.
+Tiled attention is the default on ARM64 and opt-in elsewhere. `ML2_ATTN_TILED=0` or `ML2_ARM_REFERENCE=1` restores the original grouped attention. Compressed KV is experimental and off by default. The runtime reads these switches once per process. Start a fresh process for each comparison.
 
 | Setting | Attention | KV history |
 |---|---|---|
-| No switches | Existing grouped online recurrence | FP16 |
+| No switches, ARM64 | Tiled online FP32 | FP16 |
+| No switches, other CPUs, or ML2_ATTN_TILED=0 | Grouped online recurrence | FP16 |
 | ML2_ATTN_TILED=1 | Tiled online FP32 | FP16 |
 | ML2_KV_BITS=4 | Tiled online FP32 | Asymmetric 4-bit plus FP16 residual |
 | ML2_KV_BITS=2 | FP16 recurrence while warm, then tiled FP32 | Asymmetric 2-bit plus 256-position FP16 residual |
 
 ML2_KV_BITS=16 selects uncompressed storage. Compressed storage requires tiled attention, which takes precedence over ML2_ATTN_FP32. Invalid bit widths fail admission. Each mode uses the existing worker pool, including group partitioning for split decode.
+
+On SM7635 (Qwen3 1.7B Q4_K_M, 881-token prompt) the tiled NEON kernel took attention from 5.2 s to 1.7 s and the first token from 14.3 s to 10.9 s. Scores were identical with one decode thread and batch 8. Against the grouped path, the top token changed in 11 of 336 forced steps, all with a margin under 0.4. The tiled path and the streaming FP32 path, which differ in the order of additions and in the exponential function, changed 15 of 336. Small arithmetic differences are amplified this much by the quantized model. Against llama.cpp 0.1.161 (llama-cpp-sys-2) on the same phone, forced to its default tokens, the tiled path changed 12 of 336 top tokens (largest margin 0.94) and the grouped path 6 (0.37). Inside llama.cpp, turning weight repacking off changed 7 (0.45) and turning flash attention off changed 14 (0.81). The tiled path therefore exceeds the repack-only spread and is comparable to the spread between the two attention paths of llama.cpp. It is not closer to either one than the grouped path. To repeat the comparison use `crates/ml2-runtime/tests/scores.rs` with `experiments/reference/scores.cpp`, which share one file format.
 
 ## Computation and memory
 

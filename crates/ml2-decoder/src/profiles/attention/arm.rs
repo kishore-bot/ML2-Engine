@@ -89,18 +89,92 @@ pub(super) fn update_block<const RESCALE: bool>(
     Ok(())
 }
 
-/// Keep 16 channels of an FP32 query head in NEON registers for a whole
+/// Scores of one query head against a page of keys, two keys per pass. Each
+/// score has the reduction order of `dot`. Returns the highest score, or None
+/// if any is not finite.
+#[inline]
+pub(super) fn page_scores(
+    head: &[f32],
+    keys: &[[f32; 128]],
+    scale: f32,
+    out: &mut [f32],
+) -> Option<f32> {
+    let d = head.len();
+    assert_eq!(keys.len(), out.len());
+    let (pairs, tail) = out.as_chunks_mut::<2>();
+    for (pair, key) in pairs.iter_mut().zip(keys.as_chunks::<2>().0) {
+        *pair = dot_shared(head, &key[0][..d], &key[1][..d]);
+    }
+    if let ([last], Some(key)) = (tail, keys.last()) {
+        *last = dot_ordered::<32, 8>(head, &key[..d]);
+    }
+    let (mut peak, mut finite) = (f32::NEG_INFINITY, true);
+    for s in out.iter_mut() {
+        *s *= scale;
+        finite &= s.is_finite();
+        peak = peak.max(*s);
+    }
+    finite.then_some(peak)
+}
+
+/// Replace scores by exp(score - peak) and return their sum. Every query sees
+/// the same lanes whatever else its batch holds, so results do not depend on
+/// batching. Below e^-86 a weight is zero.
+#[inline]
+pub(super) fn weights(scores: &mut [f32; 16], count: usize, peak: f32) -> f32 {
+    scores[count..].fill(f32::NEG_INFINITY);
+    // SAFETY: The array holds four complete vectors. ARM64 has NEON.
+    unsafe {
+        let mut sum = vdupq_n_f32(0.);
+        for lane in scores.as_chunks_mut::<4>().0 {
+            let y = exp(vsubq_f32(vld1q_f32(lane.as_ptr()), vdupq_n_f32(peak)));
+            sum = vaddq_f32(sum, y);
+            vst1q_f32(lane.as_mut_ptr(), y);
+        }
+        vaddvq_f32(sum)
+    }
+}
+
+/// Same polynomial as `gate_exp`, for inputs of at most zero.
+#[inline(always)]
+unsafe fn exp(x: float32x4_t) -> float32x4_t {
+    // SAFETY: the caller runs on ARM64, which has NEON.
+    unsafe {
+        let c = |bits: u32| vdupq_n_f32(f32::from_bits(bits));
+        let tiny = vcltq_f32(x, vdupq_n_f32(-86.));
+        let x = vmaxq_f32(x, vdupq_n_f32(-86.));
+        let n = vrndnq_f32(vmulq_n_f32(x, std::f32::consts::LOG2_E));
+        let r = vfmsq_f32(x, n, c(0x3f317200));
+        let r = vfmsq_f32(r, n, c(0x35bfbe8e));
+        let power = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(
+            vcvtq_s32_f32(n),
+            vdupq_n_s32(127),
+        )));
+        let square = vmulq_f32(r, r);
+        let high = vfmaq_f32(c(0x3d2b9f17), c(0x3c072010), r);
+        let middle = vfmaq_f32(c(0x3efffedb), c(0x3e2aaf33), r);
+        let poly = vfmaq_f32(
+            vmulq_f32(r, c(0x3f7ffff6)),
+            vfmaq_f32(middle, high, square),
+            square,
+        );
+        let y = vfmaq_f32(power, power, poly);
+        vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(y), tiny))
+    }
+}
+
+/// Keep 32 channels of an FP32 query head in NEON registers for a whole
 /// visible page. Iterate weights in chronological order, including tails.
 #[inline]
 pub(super) fn accumulate_page(row: &mut [f32], values: &[[f32; 128]], weights: &[f32]) {
     assert!(matches!(row.len(), 64 | 128) && weights.len() <= values.len());
-    // SAFETY: A 64/128-channel row is a multiple of 16. Each source spans
+    // SAFETY: A 64/128-channel row is a multiple of 32. Each source spans
     // 128 elements, so each channel block is within the source and destination.
     unsafe {
-        for (j, dst) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let mut acc: [_; 4] = std::array::from_fn(|i| vld1q_f32(dst.as_ptr().add(i * 4)));
+        for (j, dst) in row.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let mut acc: [_; 8] = std::array::from_fn(|i| vld1q_f32(dst.as_ptr().add(i * 4)));
             for (v, &weight) in values.iter().zip(weights) {
-                let p = v.as_ptr().add(j * 16);
+                let p = v.as_ptr().add(j * 32);
                 for (i, a) in acc.iter_mut().enumerate() {
                     *a = vfmaq_n_f32(*a, vld1q_f32(p.add(i * 4)), weight);
                 }
@@ -160,8 +234,16 @@ pub(super) fn paired_scores() -> bool {
 /// and the original reduction tree so their softmax histories stay exact.
 #[inline]
 pub(super) fn dot_pair(queries: &[f32], key: &[f32]) -> [f32; 2] {
-    assert!(matches!(key.len(), 64 | 128) && queries.len() == 2 * key.len());
+    assert_eq!(queries.len(), 2 * key.len());
     let (left, right) = queries.split_at(key.len());
+    dot_shared(key, left, right)
+}
+
+/// `dot` of one vector with two others, loading the shared one once.
+#[inline(always)]
+fn dot_shared(key: &[f32], left: &[f32], right: &[f32]) -> [f32; 2] {
+    let d = key.len();
+    assert!(matches!(d, 64 | 128) && left.len() == d && right.len() == d);
     // SAFETY: slices have equal length, a multiple of 32. Every vector
     // loads four elements within one 32-element chunk. ARM64 has NEON.
     unsafe {
@@ -266,6 +348,54 @@ mod tests {
                     expected.map(f32::to_bits)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn page_scores_and_weights_match_wide_math() {
+        for d in [64, 128] {
+            let head: Vec<f32> = (0..d).map(|i| ((i * 7) as f32 * 0.31).sin()).collect();
+            let keys: [[f32; 128]; 16] =
+                std::array::from_fn(|r| std::array::from_fn(|j| ((r * 37 + j) as f32).cos()));
+            for count in 1..=16 {
+                let mut scores = [f32::NAN; 16];
+                let peak = page_scores(&head, &keys[..count], 0.125, &mut scores[..count]).unwrap();
+                for (s, key) in scores[..count].iter().zip(&keys) {
+                    let expected = dot_ordered::<32, 8>(&head, &key[..d]) * 0.125;
+                    assert_eq!(s.to_bits(), expected.to_bits());
+                    assert!(*s <= peak);
+                }
+                let before = scores;
+                let sum = weights(&mut scores, count, peak);
+                let mut wide = 0f64;
+                for (i, w) in scores.iter().enumerate() {
+                    if i < count {
+                        let y = f64::from(before[i] - peak).exp();
+                        assert!((f64::from(*w) - y).abs() <= y * 2.5e-7, "{w} {y}");
+                        wide += y;
+                    } else {
+                        assert_eq!(*w, 0.);
+                    }
+                }
+                assert!((f64::from(sum) - wide).abs() < wide * 1e-6);
+            }
+        }
+        // The whole range, both ends included.
+        for i in 0..=8600 {
+            let x = -(i as f32) / 100.;
+            let mut s = [x; 16];
+            weights(&mut s, 16, 0.);
+            let y = f64::from(x).exp();
+            assert!((f64::from(s[0]) - y).abs() <= y * 2.5e-7, "{x}");
+        }
+        let mut s = [f32::NEG_INFINITY; 16];
+        (s[0], s[1], s[2]) = (0., -86.5, -1e30);
+        assert_eq!(weights(&mut s, 16, 0.), 1.);
+        assert_eq!(s[..3], [1., 0., 0.]);
+        for bad in [f32::INFINITY, f32::NAN] {
+            let mut head = [0.5; 64];
+            head[63] = bad;
+            assert!(page_scores(&head, &[[1.; 128]; 3], 1., &mut [0.; 3]).is_none());
         }
     }
 
