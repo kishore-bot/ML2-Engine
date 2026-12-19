@@ -191,6 +191,11 @@ pub(super) struct PagedKv {
     refine: bool,
     keep_pages: usize,
     width: usize,
+    /// Channels whose rows lie together in a page. For each such part come its
+    /// sixteen keys by column, `[channel][row]`, and then its values by row. With
+    /// the whole width it is one row after the other, a key and its value, the
+    /// only order that can be compressed or read by `iter`.
+    part: usize,
     limit: usize,
     len: usize,
 }
@@ -259,9 +264,77 @@ impl PagedKv {
                 keep(batch, bits)
             },
             width,
+            part: width,
             limit,
             len: 0,
         })
+    }
+    /// Store the rows of each head of `d` channels together. Attention reads
+    /// one head at a time, and over a long text waits for nothing but memory.
+    pub fn by_head(mut self, d: usize) -> Self {
+        if !self.compressed()
+            && self.len == 0
+            && d != 0
+            && d < self.width.min(129)
+            && self.width.is_multiple_of(d)
+        {
+            self.part = d;
+        }
+        self
+    }
+    pub fn split(&self) -> bool {
+        self.part != self.width
+    }
+    /// Where one channel of the key of `row` lies in a page.
+    fn key_at(&self, row: usize, channel: usize) -> usize {
+        let within = channel % self.part;
+        if self.split() {
+            2 * PAGE * (channel - within) + PAGE * within + row
+        } else {
+            2 * row * self.width + channel
+        }
+    }
+    /// The same for its value. The channels of a part follow each other.
+    fn value_at(&self, row: usize, channel: usize) -> usize {
+        let within = channel % self.part;
+        if self.split() {
+            2 * PAGE * (channel - within) + (PAGE + row) * self.part + within
+        } else {
+            (2 * row + 1) * self.width + channel
+        }
+    }
+    /// Copy one row between a page split by head and its plain form, a key and
+    /// then a value.
+    fn gather(&self, page: &[u16], row: usize, plain: &mut [u16]) {
+        let (key, value) = plain.split_at_mut(self.width);
+        for (c, (k, v)) in key.iter_mut().zip(value).enumerate() {
+            (*k, *v) = (page[self.key_at(row, c)], page[self.value_at(row, c)]);
+        }
+    }
+    fn scatter(&self, page: &mut [u16], row: usize, plain: &[u16]) {
+        let (key, value) = plain.split_at(self.width);
+        for (c, (&k, &v)) in key.iter().zip(value).enumerate() {
+            page[self.key_at(row, c)] = k;
+            page[self.value_at(row, c)] = v;
+        }
+    }
+    /// The page with `row`, if the row is there and `start..start + d` lies in
+    /// one part.
+    fn find(&self, page: usize, row: usize, start: usize, d: usize) -> Option<&[u16]> {
+        let together = start % self.part + d <= self.part;
+        let there = row < PAGE && page * PAGE + row < self.len;
+        let data = self.pages.get(page)?;
+        (together && there && self.value_at(row, start) + d <= data.len()).then_some(data)
+    }
+    /// The sixteen keys of one head by column, and its values by row. The rows
+    /// after the last one hold anything finite or not.
+    #[cfg(target_arch = "aarch64")]
+    pub fn head(&self, page: usize, start: usize) -> Result<[&[u16]; 2]> {
+        let (d, data) = (self.part, self.find(page, 0, start, self.part));
+        match data.and_then(|data| data.get(2 * PAGE * start..2 * PAGE * (start + d))) {
+            Some(data) if self.split() => Ok(data.split_at(PAGE * d).into()),
+            _ => Err("expired FP16 KV page".into()),
+        }
     }
     pub fn len(&self) -> usize {
         self.len
@@ -319,7 +392,9 @@ impl PagedKv {
         for page in spare {
             page.clear();
         }
-        if let Some(tail) = active.last_mut() {
+        if let Some(tail) = active.last_mut()
+            && self.part == self.width
+        {
             tail.truncate(((len - 1) % PAGE + 1) * 2 * self.width);
         }
         self.len = len;
@@ -344,16 +419,33 @@ impl PagedKv {
         self.width
     }
 
-    /// The FP16 rows of the first `len` positions, page by page.
-    pub fn rows(&self, len: usize) -> Option<impl Iterator<Item = &[u16]>> {
-        (!self.compressed() && len <= self.len).then(|| {
-            let row = 2 * self.width;
-            self.pages
-                .iter()
-                .take(len.div_ceil(PAGE))
-                .enumerate()
-                .map(move |(i, page)| &page[..PAGE.min(len - i * PAGE) * row])
-        })
+    /// Give the FP16 rows of the first `len` positions to `each` in order, some
+    /// at a time. A row is a key and then a value, whatever the order here.
+    pub fn rows<E>(
+        &self,
+        len: usize,
+        mut each: impl FnMut(&[u16]) -> std::result::Result<(), E>,
+    ) -> Option<std::result::Result<(), E>> {
+        if self.compressed() || len > self.len {
+            return None;
+        }
+        let mut plain = vec![0; if self.split() { 2 * self.width } else { 0 }];
+        for (i, page) in self.pages.iter().take(len.div_ceil(PAGE)).enumerate() {
+            let count = PAGE.min(len - i * PAGE);
+            if !self.split() {
+                if let Err(e) = each(&page[..count * 2 * self.width]) {
+                    return Some(Err(e));
+                }
+                continue;
+            }
+            for row in 0..count {
+                self.gather(page, row, &mut plain);
+                if let Err(e) = each(&plain) {
+                    return Some(Err(e));
+                }
+            }
+        }
+        Some(Ok(()))
     }
     /// Fill an empty cache with `len` rows from `read`, as `rows` gave them.
     pub fn restore(
@@ -372,6 +464,14 @@ impl PagedKv {
             // Every exponent bit set is infinity or not a number.
             if page.iter().any(|&v| v & 0x7c00 == 0x7c00) {
                 return Err("nonfinite KV row".into());
+            }
+            if self.split() {
+                let mut split = reserved(2 * PAGE * self.width)?;
+                split.resize(2 * PAGE * self.width, 0);
+                for (row, plain) in page.chunks_exact(2 * self.width).enumerate() {
+                    self.scatter(&mut split, row, plain);
+                }
+                page = split;
             }
             self.pages.push(page);
         }
@@ -393,6 +493,24 @@ impl PagedKv {
                 reserved(2 * PAGE * self.width)?
             };
             self.pages.push(page);
+        }
+        if self.split() {
+            // A row only counts once `len` covers it.
+            let (row, part) = (self.len % PAGE, self.part);
+            let page = &mut self.pages[index];
+            page.resize(2 * PAGE * self.width, 0);
+            let parts = key.chunks(part).zip(value.chunks(part));
+            for (place, (key, value)) in page.chunks_mut(2 * PAGE * part).zip(parts) {
+                let (keys, values) = place.split_at_mut(PAGE * part);
+                let mut half = [0; 128];
+                encode_halves(key, &mut half[..part])?;
+                for (column, &k) in keys.as_chunks_mut::<PAGE>().0.iter_mut().zip(&half) {
+                    column[row] = k;
+                }
+                encode_halves(value, &mut values[row * part..][..part])?;
+            }
+            self.len += 1;
+            return Ok(());
         }
         let page = &mut self.pages[index];
         let start = page.len();
@@ -429,34 +547,32 @@ impl PagedKv {
         if compressed {
             self.packed[page].group(self.bits, self.width, row, start, k, v);
         } else {
-            let base = row * 2 * self.width + start;
-            let data = &self.pages[page];
-            if data.len() < base + self.width + v.len() {
+            let Some(data) = self.find(page, row, start, k.len()) else {
                 return Err("expired FP16 KV row".into());
-            }
+            };
             for (i, (key, val)) in k.iter_mut().zip(v.iter_mut()).enumerate() {
-                *key = unpack(data[base + i]);
-                *val = unpack(data[base + self.width + i]);
+                *key = unpack(data[self.key_at(row, start + i)]);
+                *val = unpack(data[self.value_at(row, start + i)]);
             }
         }
         Ok(())
     }
-    /// FP16 key and value channels of one retained row.
+    /// FP16 key and value channels of one retained row of a page that is not
+    /// split by head.
     #[cfg(target_arch = "aarch64")]
     pub fn half_row(&self, page: usize, row: usize, start: usize, d: usize) -> Result<[&[u16]; 2]> {
-        let base = row * 2 * self.width + start;
-        let data = &self.pages[page];
-        match (
-            data.get(base..base + d),
-            data.get(base + self.width..base + self.width + d),
-        ) {
-            (Some(k), Some(v)) => Ok([k, v]),
+        match self.find(page, row, start, d) {
+            Some(data) if !self.split() => {
+                let [k, v] = [self.key_at(row, start), self.value_at(row, start)];
+                Ok([&data[k..k + d], &data[v..v + d]])
+            }
             _ => Err("expired FP16 KV row".into()),
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = (&[u16], &[u16])> {
         // Never silently skip recycled pages when a caller requests a stale prefix.
         debug_assert!(self.has_first_page() || self.len == 0);
+        assert!(!self.split(), "the rows of a head lie together");
         let width = self.width;
         self.pages[..self.len.div_ceil(PAGE)]
             .iter()
@@ -508,6 +624,81 @@ mod tests {
         }
         let mut packed = PagedKv::with_bits(32, 64, 4, 8).unwrap();
         assert!(packed.rewind(0).is_err());
+    }
+
+    #[test]
+    fn rows_split_by_head_read_and_save_like_plain_ones() {
+        let (d, width) = (4, 12);
+        let row = |t: usize, shift: usize| -> Vec<f32> {
+            (0..width)
+                .map(|i| (t * 100 + i * 2 + shift) as f32)
+                .collect()
+        };
+        let saved = |kv: &PagedKv, len: usize| {
+            let mut all = Vec::new();
+            let each = |rows: &[u16]| -> Result<()> {
+                all.extend_from_slice(rows);
+                Ok(())
+            };
+            kv.rows(len, each).unwrap().unwrap();
+            all
+        };
+        for len in [1, 15, 16, 17, 40] {
+            let mut plain = PagedKv::with_bits(width, 48, 16, 8).unwrap();
+            let mut split = PagedKv::with_bits(width, 48, 16, 8).unwrap().by_head(d);
+            assert!(split.split() && !plain.split());
+            for kv in [&mut plain, &mut split] {
+                for t in 0..len {
+                    kv.push(&row(t, 0), &row(t, 1)).unwrap();
+                }
+                // Neither a refused row nor one taken back leaves a trace.
+                assert!(kv.push(&row(0, 0), &vec![1e9; width]).is_err());
+                assert_eq!(kv.len(), len);
+                kv.push(&row(9, 0), &row(9, 0)).unwrap();
+                kv.rewind(len - 1).unwrap();
+                kv.push(&row(len - 1, 0), &row(len - 1, 1)).unwrap();
+                assert!(kv.allocated() <= PagedKv::estimate(width, 48, 16, 8).unwrap());
+            }
+            let want = saved(&plain, len);
+            assert!(
+                saved(&split, len) == want && split.rows(len + 1, |_| Ok::<_, ()>(())).is_none()
+            );
+            let mut rest = want.as_slice();
+            let mut back = PagedKv::with_bits(width, 48, 16, 8).unwrap().by_head(d);
+            back.restore(len, |rows| {
+                let (now, later) = rest.split_at(rows.len());
+                rows.copy_from_slice(now);
+                rest = later;
+                Ok(())
+            })
+            .unwrap();
+            back.push(&row(len, 0), &row(len, 1)).unwrap();
+            assert_eq!(saved(&back, len), want);
+            for t in 0..len {
+                for start in (0..width).step_by(d) {
+                    let [mut a, mut b, mut k, mut v] = [[0.; 4]; 4];
+                    plain
+                        .group(t / PAGE, t % PAGE, false, start, &mut a, &mut b)
+                        .unwrap();
+                    for kv in [&split, &back] {
+                        kv.group(t / PAGE, t % PAGE, false, start, &mut k, &mut v)
+                            .unwrap();
+                        assert_eq!((a, b), (k, v));
+                    }
+                }
+            }
+            let [mut k, mut v] = [[0.; 4]; 2];
+            assert!(split.group(0, 0, false, 2, &mut k, &mut v).is_err());
+            if len % PAGE != 0 {
+                assert!(
+                    split
+                        .group(len / PAGE, len % PAGE, false, 0, &mut k, &mut v)
+                        .is_err()
+                );
+            }
+        }
+        let packed = PagedKv::with_bits(64, 64, 4, 8).unwrap().by_head(32);
+        assert!(!packed.split());
     }
 
     #[test]

@@ -950,7 +950,8 @@ impl Model {
                         Cache::Convolution(vec![0.; self.width], vec![0.; self.width])
                     }
                     Mixer::Attention(a) => {
-                        Cache::Attention(kv::PagedKv::new(a.key.rows, positions, batch)?)
+                        let cache = kv::PagedKv::new(a.key.rows, positions, batch)?;
+                        Cache::Attention(attention::arrange(cache, self.head))
                     }
                 })
             })

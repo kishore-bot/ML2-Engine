@@ -247,9 +247,9 @@ impl SavedPrefix {
         body.put(&self.record.history, f32::to_le_bytes)?;
         for state in &self.states {
             if let Cache::Attention(cache) = state {
-                for rows in cache.rows(tokens).ok_or(io::ErrorKind::InvalidData)? {
-                    body.put(rows, u16::to_le_bytes)?;
-                }
+                cache
+                    .rows(tokens, |rows| body.put(rows, u16::to_le_bytes))
+                    .ok_or(io::ErrorKind::InvalidData)??;
             }
         }
         let shape = [
