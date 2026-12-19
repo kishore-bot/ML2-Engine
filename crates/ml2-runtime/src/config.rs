@@ -14,7 +14,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             context: 2048,
-            batch: 32,
+            // Cancellation waits for the current batch.
+            batch: 48,
             threads: ml2_hardware::recommend_threads(),
             reserve_bytes: 512 << 20,
             tile_bytes: 1 << 20,

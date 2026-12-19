@@ -38,6 +38,136 @@ pub(super) fn read(
     )
 }
 
+/// Zeroed bytes straight from the system, which hands out clean pages anyway.
+#[cfg(unix)]
+fn zeroed(size: usize) -> Option<Vec<u8>> {
+    let layout = std::alloc::Layout::array::<u8>(size).ok()?;
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    // SAFETY: the layout is not empty. A non-null result is an initialized
+    // allocation of `size` bytes with the layout `Vec` frees it with.
+    unsafe {
+        let data = std::alloc::alloc_zeroed(layout);
+        (!data.is_null()).then(|| Vec::from_raw_parts(data, size, size))
+    }
+}
+
+/// Build the tokenizer from the start of the file while the rest is read. The
+/// caller compares the returned bytes with the verified ones. `None` leaves
+/// the work, and any error message, to the ordinary path.
+#[cfg(unix)]
+pub(super) fn early_tokenizer(
+    file: &std::fs::File,
+    size: usize,
+) -> Option<(Vec<u8>, crate::tokenizer::Tokenizer)> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = Vec::new();
+    for limit in [8 << 20, super::loading::HEADER] {
+        let (held, wanted) = (bytes.len(), limit.min(size));
+        bytes.resize(wanted, 0);
+        file.read_exact_at(&mut bytes[held..], held as u64).ok()?;
+        if let Ok(header) = ml_tensor::gguf::Header::parse(&bytes) {
+            let tokenizer = crate::tokenizer::Tokenizer::load(&header).ok()?;
+            return Some((bytes, tokenizer));
+        }
+        if wanted == size {
+            break;
+        }
+    }
+    None
+}
+
+/// How much of a file of `size` bytes the system may keep cached while the
+/// weights are also held in memory. Caching more than fits makes a phone swap
+/// out the weights that were just read.
+#[cfg(unix)]
+pub(super) fn cached(size: usize, available: Option<u64>) -> usize {
+    let Some(available) = available else {
+        return size;
+    };
+    let spare = available.saturating_sub(crate::resources::WEIGHT_HEADROOM);
+    usize::try_from(spare.saturating_sub(size as u64)).map_or(size, |n| n.min(size))
+}
+
+/// Read and hash blocks of the file on `threads` threads, straight into the
+/// final allocation. Whichever thread is free takes the next block, so slower
+/// cores only take fewer of them. The system's cached copy is dropped from
+/// byte `cached` on.
+#[cfg(unix)]
+pub(super) fn read_blocks(
+    file: &std::fs::File,
+    size: usize,
+    cached: usize,
+    prefix: &mut Vec<u8>,
+    threads: usize,
+    cancel: &AtomicBool,
+    profile: &mut LoadProfile,
+) -> Result<Pages> {
+    use std::os::unix::fs::FileExt;
+    if !prefix.is_empty() || prefix.capacity() < size {
+        return Err("checkpoint storage was not reserved".into());
+    }
+    let mut pages: Pages = Vec::new();
+    pages
+        .try_reserve_exact(size.div_ceil(PAGE))
+        .map_err(|e| e.to_string())?;
+    pages.resize(size.div_ceil(PAGE), [0; 32]);
+    // The reservation above was only a promise of memory, not touched yet.
+    *prefix = Vec::new();
+    let mut data = zeroed(size).ok_or("checkpoint storage was not reserved")?;
+    let blocks = data
+        .chunks_mut(BLOCK)
+        .zip(pages.chunks_mut(BLOCK / PAGE))
+        .enumerate();
+    let next = std::sync::Mutex::new(blocks);
+    let work = || -> Result<[std::time::Duration; 2]> {
+        let mut spent = [std::time::Duration::ZERO; 2];
+        loop {
+            let claim = next.lock().map_err(|_| "load thread panicked")?.next();
+            let Some((i, (block, digests))) = claim else {
+                return Ok(spent);
+            };
+            check_cancel(cancel)?;
+            let started = Instant::now();
+            file.read_exact_at(block, (i * BLOCK) as u64)
+                .map_err(|e| e.to_string())?;
+            let read = Instant::now();
+            for (page, out) in block.chunks(PAGE).zip(digests) {
+                *out = digest(page);
+            }
+            spent[0] += read - started;
+            spent[1] += read.elapsed();
+            if i * BLOCK >= cached {
+                ml2_hardware::memory::drop_cached(file, i * BLOCK, block.len());
+            }
+        }
+    };
+    thread::scope(|scope| -> Result<()> {
+        let workers = (1..threads.max(1))
+            .map(|_| {
+                thread::Builder::new()
+                    .name("ml2-load".into())
+                    .spawn_scoped(scope, work)
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut first = work();
+        for worker in workers {
+            let other = worker
+                .join()
+                .unwrap_or_else(|_| Err("load thread panicked".into()));
+            first = first.and_then(|a| other.map(|b| [a[0] + b[0], a[1] + b[1]]));
+        }
+        [profile.read, profile.page_hash] = first?;
+        Ok(())
+    })?;
+    check_cancel(cancel)?;
+    *prefix = data;
+    profile.bytes_read = size as u64;
+    Ok(pages)
+}
+
 struct Mode {
     threads: usize,
     direct: bool,
@@ -256,6 +386,18 @@ fn read_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_stays_cached_only_where_it_fits_beside_the_weights() {
+        let head = crate::resources::WEIGHT_HEADROOM;
+        assert_eq!(cached(100, None), 100);
+        assert_eq!(cached(100, Some(head + 200)), 100);
+        assert_eq!(cached(100, Some(head + 130)), 30);
+        assert_eq!(cached(100, Some(head + 100)), 0);
+        assert_eq!(cached(100, Some(0)), 0);
+    }
+
     fn run(
         file: &mut impl Read,
         size: usize,
@@ -279,6 +421,47 @@ mod tests {
         )?;
         assert_eq!(profile.bytes_read, size as u64);
         Ok(output)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_on_several_threads_keep_file_and_page_order() {
+        let path = std::env::temp_dir().join(format!("ml2-blocks-{}", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        for size in [1, PAGE, BLOCK, 5 * BLOCK + 3 * PAGE + 17] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let want: Pages = data.chunks(PAGE).map(digest).collect();
+            for threads in [1, 3, 8] {
+                let mut prefix = Vec::with_capacity(size);
+                let mut profile = LoadProfile::default();
+                let pages = read_blocks(
+                    &file,
+                    size,
+                    size / 2,
+                    &mut prefix,
+                    threads,
+                    &cancel,
+                    &mut profile,
+                )
+                .unwrap();
+                assert!(prefix == data && pages == want);
+                assert_eq!(profile.bytes_read, size as u64);
+            }
+            let read = |size, capacity, stop| {
+                let mut prefix = Vec::with_capacity(capacity);
+                let cancel = AtomicBool::new(stop);
+                let profile = &mut LoadProfile::default();
+                let result = read_blocks(&file, size, size, &mut prefix, 3, &cancel, profile);
+                assert!(prefix.is_empty());
+                result.err().unwrap()
+            };
+            assert_eq!(read(size, size, true), "cancelled");
+            read(size + 1, size + 1, false);
+            read(size, 0, false);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

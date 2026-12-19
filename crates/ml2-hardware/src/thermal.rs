@@ -31,7 +31,66 @@ fn valid_status(raw: i32) -> Option<i32> {
     (0..=6).contains(&raw).then_some(raw)
 }
 
+/// About one degree of skin temperature below severe. [`Pace`] narrows further
+/// from here. A lower value costs a quarter of the prompt speed on a phone that
+/// is merely warm.
+const CLOSE_TO_SEVERE: f32 = 0.97;
+
+/// The status that limits should act on. A forecast of 1 is the severe
+/// threshold, so it counts as moderate early. Moderate heat with a forecast
+/// well below severe means the phone is cooling down and the status has yet to
+/// follow, so it counts as light. Stops are never relaxed,
+/// a missing status stays missing, and without a forecast nothing changes.
+pub fn level(status: Option<i32>, forecast: Option<f32>) -> Option<i32> {
+    status.map(|actual| match forecast {
+        Some(h) if h >= 1. => actual.max(2),
+        Some(h) if h < CLOSE_TO_SEVERE && actual == 2 => 1,
+        _ => actual,
+    })
+}
+
+/// How far a request should narrow to stay below severe, where it would stop.
+/// On SM7635 moderate and severe are one degree apart. Three decode threads
+/// kept warming there, two held the temperature for 5% of the decode speed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pace {
+    #[default]
+    Full,
+    /// Half the threads for decode.
+    Decode,
+    /// Half the threads for prompts as well.
+    All,
+}
+
+impl Pace {
+    /// Tighten at once, relax only after some cooling. A missing forecast
+    /// keeps the current pace.
+    pub fn next(self, forecast: Option<f32>) -> Self {
+        match forecast {
+            None => self,
+            Some(h) if h >= 0.99 => Self::All,
+            Some(h) if h >= 0.98 => self.max(Self::Decode),
+            Some(h) if h >= 0.97 => self.min(Self::Decode),
+            Some(_) => Self::Full,
+        }
+    }
+
+    /// Thread ceiling for a phase of a request allowed `threads` in total.
+    pub fn ceiling(self, threads: usize, decode: bool) -> usize {
+        if self == Self::All || (decode && self == Self::Decode) {
+            threads.div_ceil(2)
+        } else {
+            threads
+        }
+    }
+}
+
 impl Monitor {
+    /// Fresh status adjusted by the forecast, see [`level`].
+    pub fn level(&mut self) -> Option<i32> {
+        level(self.status(), self.forecast())
+    }
+
     /// Ten-second forecast. Older Android versions and unavailable sensors return None.
     pub fn forecast(&self) -> Option<f32> {
         #[cfg(target_os = "android")]
@@ -93,5 +152,50 @@ mod tests {
         }
         #[cfg(not(target_os = "android"))]
         assert_eq!(Monitor::default().status(), None);
+    }
+
+    #[test]
+    fn forecast_never_relaxes_a_stop() {
+        assert_eq!(level(None, Some(1.2)), None);
+        assert_eq!(level(Some(0), Some(1.)), Some(2));
+        assert_eq!(level(Some(3), Some(1.)), Some(3));
+        assert_eq!(level(Some(1), None), Some(1));
+    }
+
+    #[test]
+    fn moderate_heat_keeps_its_width_while_severe_is_far() {
+        assert_eq!(level(Some(2), Some(0.9)), Some(1));
+        assert_eq!(level(Some(2), Some(0.96)), Some(1));
+        assert_eq!(level(Some(2), Some(0.97)), Some(2));
+        assert_eq!(level(Some(2), Some(1.1)), Some(2));
+        assert_eq!(level(Some(2), None), Some(2));
+        for stop in 3..=6 {
+            assert_eq!(level(Some(stop), Some(0.1)), Some(stop));
+        }
+    }
+
+    #[test]
+    fn pace_tightens_at_once_and_relaxes_after_cooling() {
+        let mut pace = Pace::default();
+        for (forecast, want) in [
+            (Some(0.975), Pace::Full),
+            (Some(0.98), Pace::Decode),
+            (Some(0.973), Pace::Decode),
+            (None, Pace::Decode),
+            (Some(0.99), Pace::All),
+            (Some(0.985), Pace::All),
+            (Some(0.975), Pace::Decode),
+            (Some(0.96), Pace::Full),
+            (Some(1.2), Pace::All),
+            (None, Pace::All),
+        ] {
+            pace = pace.next(forecast);
+            assert_eq!(pace, want, "{forecast:?}");
+        }
+        assert_eq!(Pace::Full.ceiling(4, true), 4);
+        assert_eq!(Pace::Decode.ceiling(4, true), 2);
+        assert_eq!(Pace::Decode.ceiling(4, false), 4);
+        assert_eq!(Pace::All.ceiling(4, false), 2);
+        assert_eq!(Pace::All.ceiling(1, true), 1);
     }
 }

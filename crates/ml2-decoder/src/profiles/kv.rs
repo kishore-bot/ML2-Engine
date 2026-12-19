@@ -1,6 +1,6 @@
 //! Request-local paged KV. Only complete expired pages can be quantized.
 use super::{MAX_BATCH, Result, unpack};
-use ml_tensor::quant::encode_half;
+use ml_tensor::quant::encode_halves;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -344,6 +344,41 @@ impl PagedKv {
         self.width
     }
 
+    /// The FP16 rows of the first `len` positions, page by page.
+    pub fn rows(&self, len: usize) -> Option<impl Iterator<Item = &[u16]>> {
+        (!self.compressed() && len <= self.len).then(|| {
+            let row = 2 * self.width;
+            self.pages
+                .iter()
+                .take(len.div_ceil(PAGE))
+                .enumerate()
+                .map(move |(i, page)| &page[..PAGE.min(len - i * PAGE) * row])
+        })
+    }
+    /// Fill an empty cache with `len` rows from `read`, as `rows` gave them.
+    pub fn restore(
+        &mut self,
+        len: usize,
+        mut read: impl FnMut(&mut [u16]) -> Result<()>,
+    ) -> Result<()> {
+        if self.compressed() || self.len != 0 || len > self.limit {
+            return Err("cannot restore this KV state".into());
+        }
+        self.pages.clear();
+        for first in (0..len).step_by(PAGE) {
+            let mut page = reserved(2 * PAGE * self.width)?;
+            page.resize(PAGE.min(len - first) * 2 * self.width, 0);
+            read(&mut page)?;
+            // Every exponent bit set is infinity or not a number.
+            if page.iter().any(|&v| v & 0x7c00 == 0x7c00) {
+                return Err("nonfinite KV row".into());
+            }
+            self.pages.push(page);
+        }
+        self.len = len;
+        Ok(())
+    }
+
     pub fn push(&mut self, key: &[f32], value: &[f32]) -> Result<()> {
         if self.len >= self.limit || key.len() != self.width || value.len() != self.width {
             return Err("KV capacity or row shape mismatch".into());
@@ -361,14 +396,11 @@ impl PagedKv {
         }
         let page = &mut self.pages[index];
         let start = page.len();
-        for &x in key.iter().chain(value) {
-            match encode_half(x) {
-                Ok(bits) => page.push(bits),
-                Err(e) => {
-                    page.truncate(start);
-                    return Err(e.into());
-                }
-            }
+        page.resize(start + 2 * self.width, 0);
+        let (k, v) = page[start..].split_at_mut(self.width);
+        if let Err(e) = encode_halves(key, k).and_then(|()| encode_halves(value, v)) {
+            page.truncate(start);
+            return Err(e.into());
         }
         if self.visible_packed(self.len + 1) > self.packed.len() {
             let source = &self.pages[self.packed.len()];
@@ -409,6 +441,19 @@ impl PagedKv {
         }
         Ok(())
     }
+    /// FP16 key and value channels of one retained row.
+    #[cfg(target_arch = "aarch64")]
+    pub fn half_row(&self, page: usize, row: usize, start: usize, d: usize) -> Result<[&[u16]; 2]> {
+        let base = row * 2 * self.width + start;
+        let data = &self.pages[page];
+        match (
+            data.get(base..base + d),
+            data.get(base + self.width..base + self.width + d),
+        ) {
+            (Some(k), Some(v)) => Ok([k, v]),
+            _ => Err("expired FP16 KV row".into()),
+        }
+    }
     pub fn iter(&self) -> impl Iterator<Item = (&[u16], &[u16])> {
         // Never silently skip recycled pages when a caller requests a stale prefix.
         debug_assert!(self.has_first_page() || self.len == 0);
@@ -423,6 +468,7 @@ impl PagedKv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_tensor::quant::encode_half;
 
     #[test]
     fn prefix_replay_reuses_only_one_batch_and_never_exposes_old_values() {
@@ -605,7 +651,7 @@ mod compressed_tests {
                 } else {
                     ((i + t * 3) % 19) as f32 / 7.
                 };
-                rows.push(encode_half(x).unwrap());
+                rows.push(ml_tensor::quant::encode_half(x).unwrap());
             }
         }
         for bits in [2, 4] {

@@ -8,7 +8,7 @@ use std::{
     thread::JoinHandle,
 };
 mod worker;
-use worker::{HostCondition, Job, Shared};
+use worker::{HostCondition, Job, Shared, Task};
 
 const OK: i32 = 0;
 const AGAIN: i32 = 1;
@@ -372,7 +372,7 @@ pub unsafe extern "C" fn ml2_submit_v1(
     text: *const u8,
     length: u32,
 ) -> i32 {
-    boundary(|| unsafe { submit(handle, request, text, length, false) })
+    boundary(|| unsafe { submit(handle, request, text, length, Task::Generate) })
 }
 
 /// Opt in to kernel calibration on a representative prompt. It runs on the
@@ -387,7 +387,32 @@ pub unsafe extern "C" fn ml2_calibrate_v1(
     text: *const u8,
     length: u32,
 ) -> i32 {
-    boundary(|| unsafe { submit(handle, request, text, length, true) })
+    boundary(|| unsafe { submit(handle, request, text, length, Task::Calibrate) })
+}
+
+/// Make the shared start of later prompts ready, such as a system prompt, from
+/// the file at `path` or by evaluating `text` and writing that file. It turns
+/// prompt-prefix reuse on, occupies the session like a request and ends with
+/// FINISHED, CANCELLED or ERROR. FINISHED has the tokens later requests can
+/// skip in prompt_tokens, 0 if none, and `ended` 1 if the file held them.
+/// # Safety
+/// As ml2_submit_v1, with the same rules for the path bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_prepare_prefix_v1(
+    handle: u64,
+    request: *const Request,
+    text: *const u8,
+    length: u32,
+    path: *const u8,
+    path_length: u32,
+) -> i32 {
+    boundary(|| unsafe {
+        let path = copy_text(path, path_length, 4096)?;
+        if path.is_empty() || path.contains('\0') {
+            return Err(INVALID);
+        }
+        submit(handle, request, text, length, Task::Prefix(path))
+    })
 }
 
 unsafe fn submit(
@@ -395,7 +420,7 @@ unsafe fn submit(
     request: *const Request,
     text: *const u8,
     length: u32,
-    calibrate: bool,
+    task: Task,
 ) -> Result<(), i32> {
     let shared = find(handle)?;
     unsafe {
@@ -405,7 +430,7 @@ unsafe fn submit(
     if r.mode > 1 || r.limit == 0 || r.limit as usize >= shared.context || r.request_id == 0 {
         return Err(INVALID);
     }
-    if calibrate && !(2..=32).contains(&r.limit) {
+    if matches!(task, Task::Calibrate) && !(2..=32).contains(&r.limit) {
         return Err(INVALID);
     }
     let text = unsafe { copy_text(text, length, 1 << 20)? };
@@ -417,7 +442,7 @@ unsafe fn submit(
         mode: r.mode,
         limit: r.limit as usize,
         text,
-        calibrate,
+        task,
     })
 }
 

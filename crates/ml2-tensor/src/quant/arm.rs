@@ -3,6 +3,7 @@
 pub(super) mod q5;
 pub(super) mod q6_repack;
 pub(super) mod repack;
+pub(super) mod screen;
 use super::packed::{Block, arm_reference, reference_affine};
 use crate::cpu::{decode_half, decode_half_pair_hw};
 use std::arch::{aarch64::*, asm};
@@ -339,6 +340,7 @@ pub(super) unsafe fn affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32
     }
 }
 
+pub(super) mod pack;
 pub(super) mod tile;
 
 #[inline(always)]
@@ -417,6 +419,30 @@ pub(super) unsafe fn q4k_tokens<const N: usize>(
         }
     }
     (acc, offset)
+}
+
+/// Binary16 with ties to even. Fails for values that do not fit, like
+/// `encode_half`.
+pub(super) fn encode_halves(src: &[[f32; 8]], out: &mut [[u16; 8]]) -> Result<(), &'static str> {
+    // SAFETY: loads and stores cover whole arrays. NEON and FCVTN are part of
+    // the baseline of this target. The default FPCR rounds ties to even.
+    let top = unsafe {
+        let mut top = vdupq_n_u16(0);
+        for (x, y) in src.iter().zip(out) {
+            let (low, high) = (vld1q_f32(x.as_ptr()), vld1q_f32(x.as_ptr().add(4)));
+            let bits: uint16x8_t;
+            std::arch::asm!("fcvtn {h:v}.4h, {a:v}.4s", "fcvtn2 {h:v}.8h, {b:v}.4s",
+                 h = out(vreg) bits, a = in(vreg) low, b = in(vreg) high,
+                 options(pure, nomem, nostack, preserves_flags));
+            vst1q_u16(y.as_mut_ptr(), bits);
+            top = vmaxq_u16(top, vandq_u16(bits, vdupq_n_u16(0x7fff)));
+        }
+        vmaxvq_u16(top)
+    };
+    if top >= 0x7c00 {
+        return Err("half overflow");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

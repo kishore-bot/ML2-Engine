@@ -35,7 +35,7 @@ The explicit HTP command fails on missing or incompatible artifacts. It skips th
 | Control | Implementation | Admission |
 |---|---|---|
 | ML2_TMAC=1 | Q4_K single-token bit-plane lookup, 32-row tiles and 2 KiB activation tables reused across each tile | Preserves the Q4_K integer group sums, FP32 scale and offset order. Optional CPU route. |
-| ML2_ATTN_TILED=1 | Tiled online attention on the CPU | Opt-in. Reordered accumulation can change logits. |
+| ML2_ATTN_TILED=1 | Tiled online attention on the CPU | Default on ARM64, opt-in elsewhere; 0 turns it off. Reordered accumulation can change logits. |
 | ML2_KV_BITS=4 or 2 | Per-channel keys and per-token values with recent FP16 history | Lossy. The 2-bit path changed the LFM smoke result. |
 | scripts/awq.py | Offline grouped weight scaling, quantization and held-out MSE check | Original FP32 projections only. The exported layer format is separate from runtime GGUF. |
 

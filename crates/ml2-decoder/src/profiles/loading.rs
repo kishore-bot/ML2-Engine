@@ -1,14 +1,17 @@
 //! Admission precedes identity verification. A matching length authorizes only
-//! a bounded allocation. The whole-file SHA-256 still gates all GGUF parsing.
+//! a bounded allocation. Every byte is covered by a SHA-256 page digest, and
+//! the digest of those names the file. Only files that may be on the older
+//! whole-file lists are hashed a second time, in one piece.
 use super::{Model, Result, stream::PAGE};
 use crate::resources::WEIGHT_HEADROOM;
+use sha2::{Digest, Sha256};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-/// Elapsed times for the initial load. Hashing pages on a worker can overlap
-/// reading and hashing the whole file. Use `total` for end-to-end wall time.
+/// Elapsed times for the initial load. Threads that read and hash pages report
+/// the sum of their times. Use `total` for end-to-end wall time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoadProfile {
     pub file_open: Duration,
@@ -28,7 +31,8 @@ pub struct LoadProfile {
 
 pub(super) const HEADER: usize = 16 << 20;
 const MIB: u64 = 1 << 20;
-pub(super) const MAX_SIZE: u64 = 2_497_280_256;
+/// Memory admission decides what is kept. This only bounds the page table.
+pub(super) const MAX_SIZE: u64 = 8 << 30;
 
 /// Largest sequence and batch expected by this session and the number of
 /// bytes reserved for other uses. Actual requests are independently checked.
@@ -56,6 +60,8 @@ impl SessionLimits {
 
 struct Checkpoint {
     digest: &'static str,
+    /// `page_identity` of the same file.
+    pages: &'static str,
     size: u64,
     arch: &'static str,
     // Upper bound on total KV row width over all layers. Count even the
@@ -66,29 +72,72 @@ struct Checkpoint {
 const KNOWN: &[Checkpoint] = &[
     Checkpoint {
         digest: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+        pages: "a6b7c8bd68625c6ba7aea1878c1fd20bde7b01ccb63cef6ae40cac1b3643bcc3",
         size: 1_107_409_472,
         arch: "qwen3",
         kv_rows: 28 * 1024,
     },
     Checkpoint {
         digest: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
-        size: MAX_SIZE,
+        pages: "f03c831fbf64d3dbf2675cf7ac539380ac160002deb5561305a40c2e5e3ac5e1",
+        size: 2_497_280_256,
         arch: "qwen3",
         kv_rows: 36 * 1024,
     },
     Checkpoint {
         digest: "b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5",
+        pages: "7efc12d4b93d2335d46ff198af1af85e3cdb8651edd5ba7324e7164cd33ec4d5",
         size: 730_895_168,
         arch: "lfm2",
         kv_rows: 16 * 320,
     },
     Checkpoint {
         digest: "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+        pages: "8db162c41697e178d3ba4e287a35172f0d1c326569b32d0375f30a98b309d0ad",
         size: 105_454_432,
         arch: "llama",
         kv_rows: 30 * 192,
     },
 ];
+
+pub(super) fn hex(hash: impl AsRef<[u8]>) -> String {
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Threads for the load itself. Nothing else runs yet, and free cores take
+/// blocks as they can, so the slower ones help too.
+#[cfg(unix)]
+pub(super) fn threads(session: usize) -> usize {
+    std::thread::available_parallelism().map_or(session, |n| n.get().clamp(session, 8.max(session)))
+}
+
+/// SHA-256 of the page digests in file order, so it covers every byte and the
+/// pages can be hashed on several threads.
+pub(super) fn page_identity(pages: &[[u8; 32]]) -> String {
+    hex(Sha256::digest(pages.as_flattened()))
+}
+
+/// The name of a verified file: the SHA-256 of a listed one, otherwise its
+/// `page_identity`. `whole` is only asked for a file that could be listed by
+/// its SHA-256 alone.
+pub(super) fn name(
+    pages: &[[u8; 32]],
+    size: u64,
+    arch: Option<&str>,
+    whole: impl FnOnce() -> String,
+) -> String {
+    let identity = page_identity(pages);
+    if let Some(known) = KNOWN.iter().find(|c| c.pages == identity && c.size == size) {
+        return known.digest.into();
+    }
+    if known_size(size) || matches!(arch, Some("lfm2" | "llama")) {
+        let whole = whole();
+        if matches!(identify(&whole, size), Ok(Some(_)) | Err(_)) {
+            return whole;
+        }
+    }
+    identity
+}
 
 pub(super) fn identify(digest: &str, size: u64) -> Result<Option<&'static str>> {
     if let Some(checkpoint) = KNOWN.iter().find(|c| c.digest == digest) {
@@ -263,11 +312,45 @@ mod tests {
             open(Path::new("missing.gguf"), true).err().as_deref(),
             Some("cancelled")
         );
-        let wrong_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        // Written here: the source tree is not there when tests run on a phone.
+        let wrong_file = std::env::temp_dir().join(format!("ml2-wrong-{}", std::process::id()));
+        std::fs::write(&wrong_file, "[package]\nname = \"not a model\"\n").unwrap();
+        let result = open(&wrong_file, false);
+        std::fs::remove_file(&wrong_file).unwrap();
         assert_eq!(
-            open(&wrong_file, false).err().as_deref(),
+            result.err().as_deref(),
             Some("unverified streaming checkpoint")
         );
+    }
+
+    #[test]
+    fn only_a_possible_list_entry_is_hashed_in_one_piece() {
+        let pages = [[7; 32], [9; 32]];
+        let identity = page_identity(&pages);
+        assert_eq!(identity.len(), 64);
+        assert_ne!(identity, page_identity(&[[9; 32], [7; 32]]));
+        let never = || -> String { panic!("hashed twice") };
+        assert_eq!(name(&pages, 12345, Some("qwen3"), never), identity);
+        assert_eq!(name(&pages, 12345, None, never), identity);
+        // A known length or an architecture with older lists asks for it, and
+        // an unlisted answer keeps the page identity.
+        for (size, arch) in [(KNOWN[0].size, None), (12345, Some("llama"))] {
+            let asked = std::cell::Cell::new(false);
+            let whole = || {
+                asked.set(true);
+                "0".repeat(64)
+            };
+            assert_eq!(name(&pages, size, arch, whole), identity);
+            assert!(asked.get());
+        }
+        let listed = KNOWN[3].digest;
+        assert_eq!(
+            name(&pages, KNOWN[3].size, Some("llama"), || listed.into()),
+            listed
+        );
+        for c in KNOWN {
+            assert!(c.pages.len() == 64 && c.pages != c.digest);
+        }
     }
 
     #[test]

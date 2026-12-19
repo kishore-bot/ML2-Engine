@@ -4,6 +4,13 @@
 //! matrices which fit stable across scans and evict on pressure instead.
 use super::{Result, Span};
 use ml_tensor::gguf::Kind;
+use std::time::{Duration, Instant};
+
+/// A memory sample can be 250 ms old. Growth waits until every copy made so
+/// far is visible in it.
+const SETTLE: Duration = Duration::from_millis(300);
+/// Another app took memory: do not compete for it right away.
+const BACK_OFF: Duration = Duration::from_secs(5);
 
 struct Entry {
     offset: usize,
@@ -15,13 +22,19 @@ pub(super) struct Residency {
     pub(super) ceiling: usize,
     limit: usize,
     floor: u64,
+    /// Memory the running request may still allocate for KV and scratch.
+    work: u64,
     entries: Vec<Entry>,
     payload: usize,
+    /// Earliest time at which the running request may raise the limit.
+    wait: Option<Instant>,
 }
 impl Residency {
-    pub(super) fn configure(&mut self, mib: Option<&str>) -> Result<()> {
+    /// `auto` is the ceiling without an explicit setting. Admission still
+    /// bounds it by the memory which is actually free.
+    pub(super) fn configure(&mut self, mib: Option<&str>, auto: &str) -> Result<()> {
         let size = mib
-            .unwrap_or("0")
+            .unwrap_or(auto)
             .parse::<usize>()
             .ok()
             .filter(|&n| n <= 4096)
@@ -38,23 +51,71 @@ impl Residency {
         self.payload = 0;
         self.limit = 0;
     }
+    /// Set the pressure floor and the workspace of the next request.
+    pub(super) fn arm(&mut self, reserve: u64, work: u64) {
+        self.floor = reserve.saturating_add(128 << 20);
+        self.work = work;
+        self.wait = None;
+    }
     pub(super) fn admit(&mut self, available: u64, needed: u64, reserve: u64) {
         // Available already excludes our existing allocations. An upcoming
         // request must still have space for its own workspace and reserve.
-        self.floor = reserve.saturating_add(128 << 20);
-        let room = available.saturating_sub(needed.max(crate::resources::WEIGHT_HEADROOM));
+        self.arm(reserve, self.work);
+        let needed = needed.max(crate::resources::WEIGHT_HEADROOM);
+        self.release(needed.saturating_sub(available));
+        let room = available.saturating_sub(needed);
         self.limit = self.ceiling.min(
             self.bytes()
                 .saturating_add(usize::try_from(room).unwrap_or(usize::MAX)),
         );
-        if self.limit < self.bytes() {
-            self.clear();
+        self.shed(self.limit);
+    }
+    /// Free at least `bytes`, or everything. The remaining matrices stay useful: dropping them all
+    /// would make every following token read the whole file.
+    pub(super) fn release(&mut self, bytes: u64) {
+        if bytes != 0 {
+            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+            self.shed(self.bytes().saturating_sub(bytes));
+            self.limit = self.limit.min(self.bytes());
         }
     }
-    pub(super) fn pressure(&mut self, available: Option<usize>) {
-        if self.limit != 0 && available.is_none_or(|free| (free as u64) < self.floor) {
-            // Stay cold until the next request's admission. Do not thrash.
-            self.clear();
+    fn shed(&mut self, goal: usize) {
+        while self.bytes() > goal {
+            let Some(entry) = self.entries.pop() else {
+                return self.clear();
+            };
+            self.payload -= entry.data.capacity();
+        }
+        if self.payload == 0 {
+            self.entries = Vec::new();
+        }
+    }
+    /// Follow the free memory while a request runs. `grow` allows filling
+    /// memory which became free, for a request without the full copy.
+    pub(super) fn pressure(&mut self, available: Option<usize>, grow: bool) {
+        if self.ceiling == 0 || self.floor == 0 {
+            return;
+        }
+        let Some(free) = available.map(|n| n as u64) else {
+            return self.clear();
+        };
+        if free < self.floor {
+            if self.payload != 0 {
+                // Return to where the governor lifts its memory limit.
+                self.release(self.floor - free + (128 << 20));
+                self.wait = Some(Instant::now() + BACK_OFF);
+            }
+            return;
+        }
+        // KV pages appear as the context fills, so keep all of it spare.
+        let keep = self
+            .floor
+            .saturating_add(self.work)
+            .saturating_add(192 << 20);
+        let spare = free.saturating_sub(keep);
+        if grow && spare != 0 && self.wait.is_none_or(|t| Instant::now() >= t) {
+            let spare = usize::try_from(spare).unwrap_or(usize::MAX);
+            self.limit = self.ceiling.min(self.bytes().saturating_add(spare));
         }
     }
     pub(super) fn lookup(&self, span: Span) -> Option<&[u8]> {
@@ -100,6 +161,7 @@ impl Residency {
         }
         if let Err(i) = self.entries.binary_search_by_key(&span.start, |e| e.offset) {
             self.payload += data.capacity();
+            self.wait = Some(Instant::now() + SETTLE);
             self.entries.insert(
                 i,
                 Entry {
@@ -108,5 +170,9 @@ impl Residency {
                 },
             );
         }
+    }
+    #[cfg(test)]
+    pub(super) fn skip_wait(&mut self) {
+        self.wait = None;
     }
 }

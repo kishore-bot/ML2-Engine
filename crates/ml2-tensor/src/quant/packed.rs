@@ -119,17 +119,26 @@ impl PackedK {
     }
 
     pub fn new(x: &[f32]) -> Result<Self, &'static str> {
-        let chunks = Self::input_blocks(x)?;
-        let count = chunks.len();
-        // Each 256-float source block is larger than its packed form.
-        let nlines = (count * size_of::<Block>()).div_ceil(size_of::<CacheLine>());
-        let mut lines = vec![CacheLine([0; 64]); nlines].into_boxed_slice();
-        // SAFETY: the exclusive borrow spans only full blocks inside this
-        // aligned allocation. Zeros are valid for every Block field and a
-        // Block assignment preserves the initialization of all line bytes.
-        let blocks =
-            unsafe { std::slice::from_raw_parts_mut::<Block>(lines.as_mut_ptr().cast(), count) };
-        for (block, chunk) in blocks.iter_mut().zip(chunks) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::arm_isa::capabilities().neon {
+            let (chunks, tail) = x.as_chunks::<256>();
+            if chunks.is_empty() || !tail.is_empty() {
+                return Err("invalid Q8_K input");
+            }
+            return Self::fill(chunks, |block, chunk| {
+                // SAFETY: NEON was detected.
+                if unsafe { super::arm::pack::quantize(chunk, block) } {
+                    Ok(())
+                } else {
+                    Err("invalid Q8_K input")
+                }
+            });
+        }
+        Self::portable(x)
+    }
+
+    fn portable(x: &[f32]) -> Result<Self, &'static str> {
+        Self::fill(Self::input_blocks(x)?, |block, chunk| {
             let (values, scale) = Self::quantize_block(chunk)?;
             // At most 16 * 127 in magnitude.
             let halves: [i16; 16] = std::array::from_fn(|g| {
@@ -143,6 +152,25 @@ impl PackedK {
                 sums,
                 halves,
             };
+            Ok(())
+        })
+    }
+
+    fn fill(
+        chunks: &[[f32; 256]],
+        mut quantize: impl FnMut(&mut Block, &[f32; 256]) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
+        let count = chunks.len();
+        // Each 256-float source block is larger than its packed form.
+        let nlines = (count * size_of::<Block>()).div_ceil(size_of::<CacheLine>());
+        let mut lines = vec![CacheLine([0; 64]); nlines].into_boxed_slice();
+        // SAFETY: the exclusive borrow spans only full blocks inside this
+        // aligned allocation. Zeros are valid for every Block field and a
+        // Block assignment preserves the initialization of all line bytes.
+        let blocks =
+            unsafe { std::slice::from_raw_parts_mut::<Block>(lines.as_mut_ptr().cast(), count) };
+        for (block, chunk) in blocks.iter_mut().zip(chunks) {
+            quantize(block, chunk)?;
         }
         Ok(Self {
             lines,
@@ -436,7 +464,7 @@ impl PackedK {
             };
             crate::dispatch::record(kind, path, 1, 1, row.len());
             // Dispatch once per row. For Q6_K the shared kernel consumes the
-            // activation's precomputed half sums and keeps all eight lanes live.
+            // activation's precomputed half sums and rounds once per block.
             // SAFETY: row width and NEON verified. SDOT has an additional guard.
             let score = unsafe {
                 match kind {
@@ -543,9 +571,7 @@ impl PackedK {
                 acc[0] = (d * sums.iter().sum::<i32>() as f32).mul_add(x.scale, acc[0]);
                 continue;
             }
-            for (a, s) in acc.iter_mut().zip(sums) {
-                *a = (d * x.scale).mul_add(s as f32, *a);
-            }
+            fuse_q6(&mut acc, sums, d * x.scale);
         }
         let result = finish(acc, offset);
         if result.is_finite() {
@@ -553,6 +579,19 @@ impl PackedK {
         } else {
             Err("nonfinite K dot")
         }
+    }
+}
+/// Add one Q6_K block. ARM64 reduces the integers of the block first and
+/// rounds once, as its Q4_K kernels and the NEON kernels of ggml do, so SMMLA
+/// can merge columns. x86 keeps the eight lanes of the AVX2 kernels of ggml.
+/// Every kernel of an architecture follows its rule, to the bit.
+pub(super) fn fuse_q6(acc: &mut [f32; 8], sums: [i32; 8], scale: f32) {
+    if cfg!(target_arch = "aarch64") {
+        acc[0] = scale.mul_add(sums.iter().sum::<i32>() as f32, acc[0]);
+        return;
+    }
+    for (a, s) in acc.iter_mut().zip(sums) {
+        *a = scale.mul_add(s as f32, *a);
     }
 }
 // Fixed pairwise reduction across four-column integer lanes.
@@ -563,6 +602,54 @@ pub(super) fn finish(acc: [f32; 8], offset: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activations_match_the_portable_path_to_the_bit() {
+        let bits = |p: &PackedK| -> Vec<_> {
+            p.blocks()
+                .iter()
+                .map(|b| (b.values, b.scale.to_bits(), b.sums, b.halves))
+                .collect()
+        };
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for round in 0..200 {
+            let size = [1e-30, 0.03, 1., 4e4, 1e30][round % 5];
+            let mut x: Vec<f32> = (0..768)
+                .map(|_| (next() as f32 / 8388608. - 1.) * size)
+                .collect();
+            match round % 8 {
+                // Ties for the largest magnitude, in both orders.
+                0 => (x[40], x[300], x[7]) = (9. * size, 9. * size, -9. * size),
+                1 => (x[40], x[200]) = (9. * size, -9. * size),
+                2 => x[..256].fill(0.),
+                3 => x[..256].fill(-0.),
+                // Halves after scaling, which round to even.
+                4 => {
+                    for (i, v) in x.iter_mut().enumerate() {
+                        *v = (i % 255) as f32 / 2. - 63.5;
+                    }
+                }
+                _ => {}
+            }
+            let want = PackedK::portable(&x).unwrap();
+            assert_eq!(bits(&PackedK::new(&x).unwrap()), bits(&want), "{round}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-45] {
+            for at in [0, 3, 100, 255] {
+                let mut x = vec![0.; 256];
+                x[at] = bad;
+                assert!(PackedK::portable(&x).is_err());
+                assert!(PackedK::new(&x).is_err());
+            }
+        }
+        assert!(PackedK::new(&[]).is_err());
+        assert!(PackedK::new(&[0.; 255]).is_err());
+    }
+
     #[test]
     fn baseline_neon_k_reference_keeps_distinct_block_rounding() {
         // Independent fmaf fixtures. A change to either rounding point is
@@ -574,7 +661,7 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
-    fn q6_matrix_preserves_lane_groups_and_signed_extrema() {
+    fn q6_matrix_matches_scalar_bits_at_signed_extrema() {
         if arm_reference()
             || !crate::arm_isa::capabilities().i8mm
             || !crate::arm_isa::capabilities().neon

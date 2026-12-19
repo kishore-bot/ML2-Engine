@@ -6,15 +6,20 @@
 use super::repack_cache::RepackCache;
 use ml_tensor::{
     gguf::{Kind, Span},
-    quant::{Q4kMatrix, Q6kMatrix, repacked::Matrix},
+    quant::{Q4kMatrix, Q6kMatrix, fill::Fill, repacked::Matrix},
 };
 use std::collections::HashMap;
 
-/// Threshold `ML2_REPACK_MIN_TOKENS=auto` stands for. A first guess to tune on
-/// the phone: the break-even where the 0.5-0.9 s build is repaid by prefill.
-pub(super) const AUTO_MIN_TOKENS: usize = 48;
+/// Threshold `ML2_REPACK_MIN_TOKENS=auto` stands for. On SM7635 with a 1.7B
+/// model, building the copies costs as much as they save at 67 tokens.
+pub(super) const AUTO_MIN_TOKENS: usize = 80;
 
-/// Unset, empty, `0` or garbage mean 0 (repack for every request).
+/// Without any setting, long prompts use copies of up to this size, if this
+/// much memory is still free beside them.
+const AUTO_BUDGET: usize = 2 << 30;
+const AUTO_KEEP: u64 = 3 << 29;
+
+/// Empty, `0` or garbage mean 0 (repack for every request).
 pub(super) fn parse_min_tokens(value: Option<&str>) -> usize {
     match value.map(str::trim) {
         Some("auto") => AUTO_MIN_TOKENS,
@@ -23,8 +28,10 @@ pub(super) fn parse_min_tokens(value: Option<&str>) -> usize {
     }
 }
 
-pub(super) fn min_tokens_from_env() -> usize {
-    parse_min_tokens(std::env::var("ML2_REPACK_MIN_TOKENS").ok().as_deref())
+/// `auto` applies when the variable is unset.
+pub(super) fn min_tokens_from_env(auto: bool) -> usize {
+    let value = std::env::var("ML2_REPACK_MIN_TOKENS").ok();
+    parse_min_tokens(value.as_deref().or(auto.then_some("auto")))
 }
 
 enum Entry {
@@ -41,6 +48,10 @@ pub(super) struct Panels {
     limit: usize,
     bytes: usize,
     floor: u64,
+    /// Memory new copies must leave free.
+    keep: u64,
+    /// Memory above the floor when the request began.
+    room: usize,
     /// `ML2_REPACK_CACHE`: stored Q4_K copies, loaded instead of repacking.
     cache: Option<RepackCache>,
     dirty: bool,
@@ -50,8 +61,25 @@ impl Panels {
     pub fn enabled(&self) -> bool {
         self.budget != 0
     }
+    /// Q5_0 decode panels need an explicit budget.
+    pub fn decode_enabled(&self) -> bool {
+        self.enabled() && self.keep == 0
+    }
+    /// Whether the default budget is in force.
+    pub fn automatic(&self) -> bool {
+        self.keep != 0
+    }
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+    /// Memory the request asked to leave free, 0 before the first one.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+    /// The default budget. Copies made under it give way to other uses.
+    pub fn configure_auto(&mut self) {
+        self.configure(AUTO_BUDGET);
+        self.keep = AUTO_KEEP;
     }
 
     /// Whether a repacked copy of the matrix at this file offset is held.
@@ -61,15 +89,20 @@ impl Panels {
 
     pub fn configure(&mut self, bytes: usize) {
         if bytes != self.budget {
-            self.clear();
+            // Copies that still fit stay. They may replace released originals.
+            if bytes < self.bytes || bytes == 0 {
+                self.clear();
+            }
             self.budget = bytes;
         }
+        self.keep = 0;
     }
 
     pub fn clear(&mut self) {
         self.entries = HashMap::new();
         self.bytes = 0;
         self.limit = 0;
+        self.room = 0;
     }
 
     pub fn begin(&mut self, available: Option<u64>, needed: u64) {
@@ -81,11 +114,34 @@ impl Panels {
             self.clear();
             return;
         }
-        let spare = available.unwrap_or_default().saturating_sub(self.floor);
+        let free = available.unwrap_or_default();
+        self.room = usize::try_from(free - self.floor).unwrap_or(usize::MAX);
+        let spare = free.saturating_sub(self.floor.max(self.keep));
         self.limit = self.budget.min(
             self.bytes
                 .saturating_add(usize::try_from(spare).unwrap_or(usize::MAX)),
         );
+    }
+
+    /// Whether `missing` more bytes of copies exceed the default budget, so the
+    /// originals should go as the copies are built. That needs room for one
+    /// matrix at a time, not `keep` bytes beside a second copy of the model.
+    /// With `prefer` they go even when both fit.
+    pub fn single_copy(&mut self, missing: usize, prefer: bool) -> bool {
+        let fits = self.bytes.saturating_add(missing) <= self.limit;
+        if self.room == 0 || self.keep == 0 || (fits && !prefer) {
+            return false;
+        }
+        self.limit = self.limit.max(self.bytes.saturating_add(self.room));
+        true
+    }
+
+    /// Originals returned to the system make room for more copies. An explicit
+    /// budget counts the copies alone.
+    pub fn freed(&mut self, bytes: usize) {
+        if self.keep != 0 {
+            self.limit = self.limit.saturating_add(bytes);
+        }
     }
 
     pub fn pressure(&mut self, free: Option<usize>) {
@@ -110,7 +166,8 @@ impl Panels {
 
     /// `data` holds exactly the bytes of `s`, or nothing when they were released.
     /// With a cache, a stored copy replaces the repack when it validates.
-    pub fn get_q4k(&mut self, s: Span, data: &[u8]) -> Option<&Q4kMatrix> {
+    /// `fill` spreads a repack over threads.
+    pub fn get_q4k(&mut self, s: Span, data: &[u8], fill: &mut impl Fill) -> Option<&Q4kMatrix> {
         if s.kind != Kind::Q4K {
             return None;
         }
@@ -126,7 +183,9 @@ impl Panels {
                     return Some(Entry::Q4k(m));
                 }
                 built = true;
-                Q4kMatrix::new(rows, s.stride).ok().map(Entry::Q4k)
+                Q4kMatrix::new_with(rows, s.stride, fill)
+                    .ok()
+                    .map(Entry::Q4k)
             })
             .is_some();
         self.cache = cache;
@@ -141,13 +200,16 @@ impl Panels {
     }
 
     /// `data` holds exactly the bytes of `s`, or nothing when they were released.
-    pub fn get_q6k(&mut self, s: Span, data: &[u8]) -> Option<&Q6kMatrix> {
+    /// `fill` spreads a repack over threads.
+    pub fn get_q6k(&mut self, s: Span, data: &[u8], fill: &mut impl Fill) -> Option<&Q6kMatrix> {
         if s.kind != Kind::Q6K {
             return None;
         }
         let bytes = Q6kMatrix::required(s.rows, s.stride);
         match self.entry(s, data, bytes, |rows| {
-            Q6kMatrix::new(rows, s.stride).ok().map(Entry::Q6k)
+            Q6kMatrix::new_with(rows, s.stride, fill)
+                .ok()
+                .map(Entry::Q6k)
         })? {
             Entry::Q6k(matrix) => Some(matrix),
             Entry::Q5(_) | Entry::Q4k(_) => None,
@@ -210,6 +272,7 @@ impl Panels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_tensor::quant::fill::Serial;
 
     #[test]
     fn min_tokens_parse_unset_zero_number_auto_and_garbage() {
@@ -218,7 +281,7 @@ mod tests {
         assert_eq!(parse_min_tokens(Some("32")), 32);
         assert_eq!(parse_min_tokens(Some(" 7 ")), 7);
         assert_eq!(parse_min_tokens(Some("auto")), AUTO_MIN_TOKENS);
-        assert_eq!(AUTO_MIN_TOKENS, 48);
+        assert_eq!(AUTO_MIN_TOKENS, 80);
         for bad in ["", "-3", "many", "1.5", "AUTO"] {
             assert_eq!(parse_min_tokens(Some(bad)), 0, "{bad}");
         }
@@ -247,7 +310,7 @@ mod tests {
             p.configure(1 << 20);
             p.begin(Some(u64::MAX), 0);
             let mut out = Vec::new();
-            p.get_q4k(s, source)
+            p.get_q4k(s, source, &mut Serial)
                 .unwrap()
                 .write_repacked(&mut out)
                 .unwrap();

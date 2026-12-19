@@ -165,8 +165,27 @@ impl Model {
         )?
         .ok_or("unverified streaming checkpoint")?;
         let mib = std::env::var("ML2_RESIDENT_MIB").ok();
-        model.reader.partial.configure(mib.as_deref())?;
+        // Without room for the whole file, keep what fits. Reading every
+        // matrix again for each token is many times slower. An explicitly
+        // streamed session keeps nothing unless asked to.
+        let auto = if stream { "0" } else { "4096" };
+        model.reader.partial.configure(mib.as_deref(), auto)?;
+        model.reader.repack_by_default();
+        check_cancel(cancel)?;
+        let started = Instant::now();
+        model.place_weights()?;
+        model.load_profile.retention += started.elapsed();
+        model.load_profile.total += started.elapsed();
         Ok(model)
+    }
+
+    /// Give a complete copy of the weights the layout of the fast kernels.
+    fn place_weights(&mut self) -> Result<()> {
+        if self.weights_resident() {
+            let spans = self.plan.projection_spans();
+            self.reader.place(&spans, &mut self.pool)?;
+        }
+        Ok(())
     }
 
     /// Select the instruction template for each digest-pinned checkpoint.
@@ -236,9 +255,32 @@ impl Model {
     }
 
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.reader.resident.capacity() as u64
+        self.reader.resident_bytes() as u64
             + self.reader.partial.bytes() as u64
             + self.reader.panels.bytes() as u64
+            + self.reader.screen_bytes() as u64
+    }
+
+    /// Announce how many prompt tokens the next request will evaluate. Long
+    /// prompts then build repacked copies before the first batch, and short
+    /// ones never do.
+    pub fn expect_prompt(&mut self, tokens: usize) {
+        self.reader.expected = Some(tokens);
+    }
+
+    /// Free at least `bytes` of weight copies, which the file can replace.
+    /// The full copy only goes as a whole. False when nothing was held.
+    pub fn relieve(&mut self, bytes: u64) -> bool {
+        if self.reclaimable_bytes() == 0 {
+            return false;
+        }
+        if self.weights_resident() || self.reader.panels.bytes() != 0 {
+            self.reader.discard_resident();
+        } else {
+            self.reader.drop_screen();
+            self.reader.partial.release(bytes);
+        }
+        true
     }
 
     pub fn set_repack_budget(&mut self, bytes: usize) {
@@ -311,17 +353,17 @@ impl Model {
         self.reader.begin_request()?;
         let reload_time = self.prepare_request_weights(workspace, reserve_bytes, cancel)?;
         check_cancel(cancel)?;
+        self.place_weights()?;
         if self.weights_resident() && self.reader.panels.enabled() {
             self.reader.panels.begin(
                 available_memory(),
                 workspace.saturating_add(reserve_bytes.max(WEIGHT_HEADROOM)),
             );
-            // With ML2_REPACK_ONCE, the original Q4_K bytes of each matrix
-            // whose repacked copy the budget admits are released here.
+            // A model too large for both forms keeps only the repacked one.
             self.reader.sync_release();
             if self.reader.repack_open {
                 let spans = self.plan.projection_spans();
-                self.reader.release_q4k(&spans)?;
+                self.reader.release_q4k(&spans, &mut self.pool)?;
             }
         }
         let states = self.fresh_state(context, batch)?;
@@ -367,7 +409,12 @@ impl Model {
         let mut available = available_memory();
         let resident_floor = workspace.saturating_add(reserve.max(WEIGHT_HEADROOM));
         if self.reclaimable_bytes() != 0 && available.is_none_or(|bytes| bytes < resident_floor) {
-            self.reader.discard_resident();
+            match available {
+                Some(bytes) if !self.weights_resident() && self.reader.panels.bytes() == 0 => {
+                    self.reader.partial.release(resident_floor - bytes);
+                }
+                _ => self.reader.discard_resident(),
+            }
             available = available_memory();
         }
         let Some(available) = available else {
@@ -388,6 +435,7 @@ impl Model {
                 reload_time = started.elapsed();
             }
         }
+        self.reader.partial.arm(reserve, workspace);
         if !self.weights_resident() && self.reader.partial.ceiling != 0 {
             self.reader
                 .partial
@@ -521,7 +569,8 @@ impl RequestContext<'_> {
         let counted = tokens > 1 || self.position == 0;
         if self.model.reader.admit_prefill(tokens, counted) {
             let spans = self.model.plan.projection_spans();
-            self.model.reader.release_q4k(&spans)?;
+            let model = &mut *self.model;
+            model.reader.release_q4k(&spans, &mut model.pool)?;
         }
         Ok(())
     }
@@ -600,6 +649,11 @@ impl RequestContext<'_> {
 
     pub fn take_dispatch(&mut self) -> ml_tensor::dispatch::KernelProfile {
         self.model.pool.take_dispatch()
+    }
+
+    /// See `Model::relieve`.
+    pub fn relieve(&mut self, bytes: u64) -> bool {
+        self.model.relieve(bytes)
     }
 
     pub fn release_reclaimable_weights(&mut self) {

@@ -1,6 +1,6 @@
 //! ARM output tiles work directly on pairs of GGUF rows. Interleave
 //! in registers so a model does not need a second resident weight copy.
-use super::super::{packed::finish, scale_min};
+use super::super::scale_min;
 use super::{
     Block, DOT, NEON, NO_PF, Prefetch, affine_add, min_dot, prefetch, prefetch_lines, scale_min_all,
 };
@@ -196,95 +196,81 @@ unsafe fn q6_values(w: &[u8; 210], group: usize, half: usize) -> uint8x16_t {
     }
 }
 
+/// The sixteen signed sub-block scales of a block, widened.
 #[inline(always)]
-unsafe fn centered(lanes: int32x4_t, scales: int16x8_t, token: &Block, half: usize) -> int32x4_t {
-    // SAFETY: halves holds 16 signed activation sums, half is 0 or 1.
+unsafe fn q6_scales(w: &[u8; 210]) -> [int16x8_t; 2] {
+    // SAFETY: the scales are bytes 192..208 of the block.
     unsafe {
-        let h = vld1q_s16(token.halves.as_ptr().add(half * 8));
-        let pairs = vpaddq_s32(
-            vmull_s16(vget_low_s16(scales), vget_low_s16(h)),
-            vmull_high_s16(scales, h),
-        );
-        vmlsq_n_s32(lanes, pairs, 32)
+        let scales = vld1q_s8(w.as_ptr().add(192).cast());
+        [vmovl_s8(vget_low_s8(scales)), vmovl_high_s8(scales)]
     }
 }
 
-/// Two Q6_K rows by four tokens. SMMLA normally merges adjacent
-/// four-product lanes BEFORE scaling to FP32. Keep the lanes separate by
-/// masking the two halves of each weight octet, sharing masks across
-/// both activation pairs. Accumulate over all groups before transposing.
-/// This is an opt-in experiment because masking adds work.
+/// Scaled activation sums, in four partial sums. Thirty-two times their total
+/// is the signed zero point of the block.
+#[inline(always)]
+pub(super) unsafe fn q6_offset(scales: [int16x8_t; 2], halves: &[i16; 16]) -> int32x4_t {
+    // SAFETY: halves holds 16 values.
+    unsafe {
+        let h = [
+            vld1q_s16(halves.as_ptr()),
+            vld1q_s16(halves.as_ptr().add(8)),
+        ];
+        let sum = vmull_s16(vget_low_s16(scales[0]), vget_low_s16(h[0]));
+        let sum = vmlal_high_s16(sum, scales[0], h[0]);
+        let sum = vmlal_s16(sum, vget_low_s16(scales[1]), vget_low_s16(h[1]));
+        vmlal_high_s16(sum, scales[1], h[1])
+    }
+}
+
+/// Two Q6_K rows by four tokens. Each SMMLA contributes eight columns in
+/// [r0t0,r0t1,r1t0,r1t1] order. The integers of a block are reduced before
+/// the one rounding step, as in the scalar kernel.
 #[target_feature(enable = "neon,i8mm")]
 pub(in crate::quant) unsafe fn q6_gemm(rows: [&[[u8; 210]]; 2], x: [&[Block]; 4]) -> [[f32; 4]; 2] {
-    let mut acc = [[[vdupq_n_f32(0.); 2]; 4]; 2];
+    let mut acc = [vdupq_n_f32(0.); 2];
     // SAFETY: every call checks the complete block counts and I8MM support.
-    // Every sub-block contains 16 bytes. The largest i32 lane magnitude
-    // including centering is bounded by 32*(63+32)*128*128.
+    // Every sub-block contains 16 bytes. The magnitude of a total including
+    // centering is bounded by 256*(63+32)*128*128.
     unsafe {
-        let mask = vreinterpretq_s8_u64(vdupq_n_u64(0xffff_ffff));
         for i in 0..rows[0].len() {
             let b = rows.map(|row| &row[i]);
             let tokens = x.map(|v| &v[i]);
-            for half in 0..2 {
-                let mut sums = [[vdupq_n_s32(0); 4]; 2];
-                for group in 0..8 {
+            let mut sums = [vdupq_n_s32(0); 2];
+            for group in 0..8 {
+                for half in 0..2 {
                     let q0 = vreinterpretq_s8_u8(q6_values(b[0], group, half));
                     let q1 = vreinterpretq_s8_u8(q6_values(b[1], group, half));
                     let scale =
                         |r: usize| vdup_n_s32(i32::from(b[r][192 + group * 2 + half] as i8));
                     let scales = vcombine_s32(scale(0), scale(1));
-                    let w = pair(q0, q1).map(|q| [vandq_s8(q, mask), vbicq_s8(q, mask)]);
+                    let w = pair(q0, q1);
                     let load =
                         |t: usize| vld1q_s8(tokens[t].values.as_ptr().add(group * 32 + half * 16));
-                    for (p, lanes) in sums.iter_mut().enumerate() {
+                    for (p, sum) in sums.iter_mut().enumerate() {
                         let acts = pair(load(2 * p), load(2 * p + 1));
-                        for k in 0..4 {
-                            let dot = mmla(vdupq_n_s32(0), w[k / 2][k % 2], acts[k / 2]);
-                            lanes[k] = vmlaq_s32(lanes[k], dot, scales);
-                        }
-                    }
-                }
-                // [four adjacent channels][r0t0,r0t1,r1t0,r1t1]
-                // becomes [row][token][four adjacent channels].
-                for (p, [a, b0, c, d]) in sums.into_iter().enumerate() {
-                    let ab = [vtrn1q_s32(a, b0), vtrn2q_s32(a, b0)];
-                    let cd = [vtrn1q_s32(c, d), vtrn2q_s32(c, d)];
-                    for r in 0..2 {
-                        let scales = vld1q_s8(b[r].as_ptr().add(192).cast());
-                        let wide = if half == 0 {
-                            vmovl_s8(vget_low_s8(scales))
-                        } else {
-                            vmovl_high_s8(scales)
-                        };
-                        let weight = decode_half_hw(&b[r][208..]);
-                        for t in 0..2 {
-                            let select = |v| {
-                                if r == 0 {
-                                    vget_low_s32(v)
-                                } else {
-                                    vget_high_s32(v)
-                                }
-                            };
-                            let lanes = vcombine_s32(select(ab[t]), select(cd[t]));
-                            let j = 2 * p + t;
-                            let sum = centered(lanes, wide, tokens[j], half);
-                            acc[r][j][half] = vfmaq_n_f32(
-                                acc[r][j][half],
-                                vcvtq_f32_s32(sum),
-                                weight * tokens[j].scale,
-                            );
-                        }
+                        let dot = mmla(mmla(vdupq_n_s32(0), w[0], acts[0]), w[1], acts[1]);
+                        *sum = vmlaq_s32(*sum, dot, scales);
                     }
                 }
             }
+            let totals = [
+                vcombine_s32(vget_low_s32(sums[0]), vget_low_s32(sums[1])),
+                vcombine_s32(vget_high_s32(sums[0]), vget_high_s32(sums[1])),
+            ];
+            let scale = tokens.map(|t| t.scale);
+            for r in 0..2 {
+                let scales = q6_scales(b[r]);
+                let offset = tokens.map(|t| vaddvq_s32(q6_offset(scales, &t.halves)));
+                let total = vmlsq_n_s32(totals[r], vld1q_s32(offset.as_ptr()), 32);
+                let d = vmulq_n_f32(vld1q_f32(scale.as_ptr()), decode_half_hw(&b[r][208..]));
+                acc[r] = vfmaq_f32(acc[r], vcvtq_f32_s32(total), d);
+            }
         }
-        acc.map(|row| {
-            row.map(|[lo, hi]| {
-                let mut lanes = [0.; 8];
-                vst1q_f32(lanes.as_mut_ptr(), lo);
-                vst1q_f32(lanes.as_mut_ptr().add(4), hi);
-                finish(lanes, 0.)
-            })
+        acc.map(|v| {
+            let mut out = [0.; 4];
+            vst1q_f32(out.as_mut_ptr(), v);
+            out
         })
     }
 }
@@ -313,7 +299,7 @@ unsafe fn q6_group<const MODE: u8, const R: usize, const N: usize, const G: usiz
     }
 }
 
-/// Dot-product fallback preserves eight independent accumulators.
+/// Dot-product kernel. Reduces each block before its one rounding step.
 #[inline(always)]
 unsafe fn q6<const MODE: u8, const R: usize, const N: usize, const PF: bool>(
     rows: [&[[u8; 210]]; R],
@@ -321,8 +307,7 @@ unsafe fn q6<const MODE: u8, const R: usize, const N: usize, const PF: bool>(
     pf: Prefetch,
 ) -> [[f32; N]; R] {
     unsafe {
-        let baseline = super::arm_reference();
-        let mut acc = [[[vdupq_n_f32(0.); 2]; N]; R];
+        let mut acc = [[0f32; N]; R];
         for i in 0..x[0].len() {
             let b = rows.map(|r| &r[i]);
             if PF {
@@ -346,38 +331,19 @@ unsafe fn q6<const MODE: u8, const R: usize, const N: usize, const PF: bool>(
             q6_group::<MODE, R, N, 7>(&b, &tokens, &mut sums);
             for (r, w) in b.iter().enumerate() {
                 let d = decode_half_hw(&w[208..]);
-                let scales = vld1q_s8(w.as_ptr().add(192).cast());
-                let wide = [vmovl_s8(vget_low_s8(scales)), vmovl_high_s8(scales)];
+                let scales = q6_scales(w);
                 for ((acc, lanes), token) in acc[r].iter_mut().zip(sums[r]).zip(tokens) {
-                    let mut total = 0i32;
-                    for half in 0..2 {
-                        // Subtract the signed zero point in the same lanes as
-                        // the scalar reduction, using precomputed half sums.
-                        let sum = centered(lanes[half], wide[half], token, half);
-                        if baseline {
-                            total += vaddvq_s32(sum);
-                        } else {
-                            acc[half] = vfmaq_n_f32(acc[half], vcvtq_f32_s32(sum), d * token.scale);
-                        }
-                    }
-                    if baseline {
-                        // All 256 signed products, including centering, fit
-                        // i32. Round once per block into a single FP32 lane.
-                        let next =
-                            (d * token.scale).mul_add(total as f32, vgetq_lane_f32::<0>(acc[0]));
-                        acc[0] = vsetq_lane_f32::<0>(next, acc[0]);
-                    }
+                    // All 256 signed products, including centering, fit i32.
+                    let sum = vmlsq_n_s32(
+                        vaddq_s32(lanes[0], lanes[1]),
+                        q6_offset(scales, &token.halves),
+                        32,
+                    );
+                    *acc = (d * token.scale).mul_add(vaddvq_s32(sum) as f32, *acc);
                 }
             }
         }
-        acc.map(|values| {
-            values.map(|[low, high]| {
-                let mut lanes = [0.; 8];
-                vst1q_f32(lanes.as_mut_ptr(), low);
-                vst1q_f32(lanes.as_mut_ptr().add(4), high);
-                finish(lanes, 0.)
-            })
-        })
+        acc
     }
 }
 

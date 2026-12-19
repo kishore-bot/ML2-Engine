@@ -361,3 +361,58 @@ fn ngram_speculation_matches_plain_greedy() {
     }
     unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
 }
+
+/// A shared prompt start from a file gives the reply of a cold request. Also
+/// prints the times, so it doubles as the measurement on a phone.
+#[test]
+#[ignore = "needs ML2_PREFIX_MODEL, a GGUF file"]
+fn a_prepared_prefix_gives_the_reply_of_a_cold_request() {
+    let model = std::env::var_os("ML2_PREFIX_MODEL").unwrap();
+    let file = std::env::temp_dir().join(format!("ml2-prepared-{}.bin", std::process::id()));
+    let system = "You are the assistant of a small library. Answer politely and in short \
+        sentences. Give the shelf number when a book is available, and offer to reserve it when \
+        it is not. Never invent a title. When a question is not about books, opening hours or \
+        membership, say that you can only help with the library. The library opens at nine and \
+        closes at six, and is closed on Sunday. Members may borrow six books for three weeks. "
+        .repeat(2);
+    let prompt = format!("{system}Question: When does the library open on Monday? Answer:");
+    let live = AtomicBool::new(false);
+    let open = || {
+        let mut session = Session::open(&model, Config::default()).unwrap();
+        session.set_prefix_reuse(true);
+        session
+    };
+    let run = |session: &mut Session| {
+        let mut out = Vec::new();
+        let m = session
+            .generate(Input::Completion(&prompt), 24, &live, |piece| {
+                out.extend_from_slice(piece);
+                true
+            })
+            .unwrap();
+        (out, m.first_token.unwrap(), session.reused_tokens())
+    };
+    let cold = run(&mut open());
+    assert_eq!(cold.2, 0);
+    println!("cold first_token={:?}", cold.1);
+    for (round, loaded) in [(0, false), (1, true), (2, true)] {
+        let mut session = open();
+        let start = std::time::Instant::now();
+        let ready = session
+            .prepare_prefix(Input::Completion(&system), &file, &live)
+            .unwrap();
+        let spent = start.elapsed();
+        assert_eq!((ready.loaded, ready.stored), (loaded, !loaded));
+        let warm = run(&mut session);
+        println!(
+            "round {round} loaded={} tokens={} prepare={spent:?} first_token={:?} file={}",
+            ready.loaded,
+            ready.tokens,
+            warm.1,
+            std::fs::metadata(&file).unwrap().len()
+        );
+        assert_eq!(warm.0, cold.0);
+        assert!(ready.tokens > 0 && warm.2 == ready.tokens);
+    }
+    std::fs::remove_file(&file).unwrap();
+}

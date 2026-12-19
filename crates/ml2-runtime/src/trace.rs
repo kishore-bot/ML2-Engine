@@ -78,9 +78,11 @@ impl Session {
                 return Err(Error::Cancelled);
             }
             let mut next = self.control.budget()?;
-            next.threads = next
-                .threads
-                .min(self.phase_threads[usize::from(pending.is_some())]);
+            let decode = pending.is_some();
+            next.threads = self
+                .control
+                .paced(next.threads, decode)
+                .min(self.phase_threads[usize::from(decode)]);
             if next.threads != budget.threads {
                 ctx.set_threads(next.threads)
             }

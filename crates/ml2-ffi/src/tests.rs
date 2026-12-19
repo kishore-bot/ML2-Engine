@@ -281,3 +281,48 @@ fn prefix_reuse_matches_cold_requests() {
     assert_eq!(run(5), cold);
     assert_eq!(ml2_close_v1(h), OK);
 }
+
+#[test]
+#[ignore = "requires ML2_SMOL"]
+fn a_prepared_prefix_is_kept_across_sessions() {
+    let text = "The sun is bright and the sky is blue. ".repeat(8);
+    let path = std::env::temp_dir().join(format!("ml2-ffi-prefix-{}.bin", std::process::id()));
+    let file = path.to_str().unwrap().as_bytes();
+    let request = |id| Request {
+        size: size_of::<Request>() as u32,
+        version: 1,
+        mode: 0,
+        limit: 1,
+        request_id: id,
+    };
+    let prepare = |h, id, file: &[u8]| unsafe {
+        ml2_prepare_prefix_v1(
+            h,
+            &request(id),
+            text.as_ptr(),
+            text.len() as u32,
+            file.as_ptr(),
+            file.len() as u32,
+        )
+    };
+    let mut ready = 0;
+    for kept in [0, 1] {
+        let h = open(&std::env::var("ML2_SMOL").unwrap());
+        assert_eq!(next(h).kind, READY);
+        assert_eq!(prepare(h, 1, b""), INVALID);
+        assert_eq!(prepare(h, 1, b"a\0b"), INVALID);
+        assert_eq!(prepare(h, 1, file), OK);
+        let event = next(h);
+        assert_eq!(
+            (event.kind, event.ended, event.generated),
+            (FINISHED, kept, 0)
+        );
+        assert!(event.prompt_tokens > 0);
+        assert!(ready == 0 || ready == event.prompt_tokens);
+        ready = event.prompt_tokens;
+        assert_eq!(submit(h, 2, text.as_bytes(), 2), OK);
+        while next(h).kind == PIECE {}
+        assert_eq!(ml2_close_v1(h), OK);
+    }
+    std::fs::remove_file(&path).unwrap();
+}

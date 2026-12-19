@@ -88,7 +88,8 @@ pub struct Kernels {
 }
 
 impl Kernels {
-    /// Use the measured split/multi path on SM7635. Explicit kernels override it.
+    /// Use every thread for decode and the multi-token kernels where the CPU
+    /// has them. Measured on SM7635. Explicit kernels override it.
     pub fn for_host(threads: usize) -> Self {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2")
@@ -102,9 +103,7 @@ impl Kernels {
             };
         }
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        if ml2_hardware::snapdragon::is_sm7635()
-            && std::arch::is_aarch64_feature_detected!("dotprod")
-        {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
             return Self {
                 split_decode: threads > 1,
                 multi_token: true,
@@ -115,6 +114,17 @@ impl Kernels {
         Self::default()
     }
 }
+/// Result of `Session::prepare_prefix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedPrefix {
+    /// Leading prompt tokens that later requests can skip.
+    pub tokens: usize,
+    /// Whether the file already held them.
+    pub loaded: bool,
+    /// Whether this call wrote the file.
+    pub stored: bool,
+}
+
 pub struct Session {
     model: Model,
     vocab: RequestVocabulary,
@@ -246,6 +256,52 @@ impl Session {
         if !enabled {
             self.prefix = None;
         }
+    }
+    /// Make the shared start of later prompts ready, such as a system prompt.
+    /// `input` is that text in the form later prompts have. Its whole prompt
+    /// batches come from the file at `path` if it holds them for this model
+    /// and these settings. Otherwise they are evaluated now and stored there.
+    /// Needs `set_prefix_reuse`. A failed write is reported, and the state is
+    /// still ready. The file holds the tokens of `input`, so pass only text
+    /// that may stay on the device.
+    pub fn prepare_prefix(
+        &mut self,
+        input: Input<'_>,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedPrefix, Error> {
+        if !self.prefix_reuse {
+            return Err(Error::Invalid("prompt reuse is off"));
+        }
+        let ids = self.prompt_ids(input, 1)?;
+        let (context, batch) = (self.config.context, self.config.batch);
+        let tokens = (ids.len() - 1) / batch * batch;
+        let mut out = PreparedPrefix {
+            tokens,
+            loaded: false,
+            stored: false,
+        };
+        if tokens == 0 {
+            return Ok(out);
+        }
+        self.prefix = None;
+        if let Some(saved) = self.model.load_prefix(path, &ids[..tokens], context, batch) {
+            self.prefix = Some(saved);
+            out.loaded = true;
+            return Ok(out);
+        }
+        self.generate(input, 1, cancel, |_| true)?;
+        // Heat or short memory can shorten the batches. That state serves this
+        // session at most, so it is not kept for the next one.
+        let saved = self.prefix.as_ref();
+        match saved.filter(|s| s.reusable(&ids, context, batch) == tokens) {
+            Some(saved) => match saved.store(&self.model, path) {
+                Ok(()) => out.stored = true,
+                Err(e) => eprintln!("ml2: {e}"),
+            },
+            None => out.tokens = 0,
+        }
+        Ok(out)
     }
     /// Prompt tokens the last request took from the one before it.
     pub fn reused_tokens(&self) -> usize {
@@ -395,7 +451,7 @@ impl Session {
         });
         // Charge only the positions reachable by this request.
         let positions = ids.len() + limit;
-        let mut budget = self.control.budget()?;
+        let mut budget = self.control.budget_or(|n| self.model.relieve(n))?;
         budget.threads = budget.threads.min(self.phase_threads[0]);
         let admitted = self.admission(positions, ids.len(), budget.batch)?;
         let batch = admitted.batch;
@@ -438,6 +494,10 @@ impl Session {
             );
         }
         let setup = profile.as_ref().map(|_| Instant::now());
+        let reused = saved
+            .as_ref()
+            .map_or(0, |s| s.reusable(&ids, context, batch));
+        self.model.expect_prompt(ids.len().saturating_sub(reused));
         let mut ctx = self
             .model
             .open_request_cancellable(context, batch, budget.threads, cfg.reserve_bytes, cancel)
@@ -462,7 +522,10 @@ impl Session {
         };
         let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
-        let mut controller = speculate::Controller::new();
+        let mut drafter = speculate::Drafter::default();
+        let stats = spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some());
+        // Time and number of plain steps, then of passes by tiles of four rows.
+        let mut spent = [(Duration::ZERO, 0u32); 5];
         let mut pending = None;
         if record {
             ctx.record_prefix();
@@ -475,16 +538,18 @@ impl Session {
         let mut prefill = None;
         while generated < limit {
             check()?;
-            let mut next = match self.control.budget() {
+            let mut next = match self.control.budget_or(|n| ctx.relieve(n)) {
                 Ok(b) => b,
                 Err(e) => {
                     ctx.release_reclaimable_weights();
                     return Err(e);
                 }
             };
-            next.threads = next
-                .threads
-                .min(self.phase_threads[usize::from(pending.is_some())]);
+            let decode = pending.is_some();
+            next.threads = self
+                .control
+                .paced(next.threads, decode)
+                .min(self.phase_threads[usize::from(decode)]);
             if next.threads != budget.threads {
                 hint = None;
                 tried_hint = false;
@@ -520,14 +585,12 @@ impl Session {
             let drafts = match token {
                 Some(_) if spec > 0 => {
                     let room = ctx.room().saturating_sub(1).min(limit - generated - 1);
-                    match controller.plan(spec.min(room)) {
-                        Some(p) => speculate::draft_with(&hist, p.len, p.min_match),
-                        None => Vec::new(),
-                    }
+                    drafter.draft(&hist, spec.min(room))
                 }
                 _ => Vec::new(),
             };
             let base = ctx.position();
+            let step_start = (stats && token.is_some()).then(Instant::now);
             let mut verified: Vec<usize> = Vec::new();
             let mut step = || -> Result<Option<usize>, Error> {
                 if let Some(id) = token {
@@ -567,6 +630,15 @@ impl Session {
             } else {
                 step()?
             };
+            if let Some(begin) = step_start {
+                let tiles = if drafts.is_empty() {
+                    0
+                } else {
+                    (drafts.len() + 1).div_ceil(4)
+                };
+                spent[tiles].0 += begin.elapsed();
+                spent[tiles].1 += 1;
+            }
             offset = end;
             let Some(id) = prediction else { continue };
             if let (Some(start), Some(active)) = (decode_start, hint.as_mut())
@@ -588,11 +660,15 @@ impl Session {
                 passes += 1;
                 drafted += drafts.len();
                 kept += m;
-                controller.record(drafts.len(), m);
+                drafter.record(drafts.len(), m);
                 emitted = verified[..=m].to_vec();
                 if m < drafts.len() {
                     ctx.rewind(base + m + 1)?;
                 }
+            } else if spec > 0
+                && let Ok(id) = i32::try_from(id)
+            {
+                drafter.observe(id);
             }
             for id in emitted {
                 check()?;
@@ -626,13 +702,14 @@ impl Session {
                 break;
             }
         }
-        if spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some()) {
+        if stats {
+            let ms = spent.map(|(time, n)| time.as_secs_f32() * 1000. / n.max(1) as f32);
             eprintln!(
-                "spec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
-                 backoffs={} skipped_steps={} rate={:.2}",
-                controller.backoffs,
-                controller.skipped,
-                controller.rate()
+                "\nspec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
+                 watched={} right={} step_and_pass_ms={ms:.1?} counts={:?}",
+                drafter.watched,
+                drafter.right,
+                spent.map(|(_, n)| n)
             );
         }
         let weight_bytes_read = ctx.weight_bytes_read();

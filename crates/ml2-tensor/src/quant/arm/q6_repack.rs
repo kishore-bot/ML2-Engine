@@ -1,138 +1,81 @@
-//! Eight interleaved Q6_K rows by four tokens with SMMLA, and by one token
-//! with SDOT. Both keep the eight integer lanes of the scalar kernel apart
-//! until each is converted and fused, so scores match `PackedK::dot` to the bit.
-use super::super::{
-    packed::finish,
-    q6_repack::{BatchBlock, OneBlock, Wide6},
-};
-use super::tile::mmla;
+//! Eight interleaved Q6_K rows by four tokens with USMMLA, and by one token
+//! with USDOT. Both reduce the integers of a block before its one rounding
+//! step, so scores match `PackedK::dot` to the bit.
+use super::super::q6_repack::{BatchBlock, OneBlock, Wide6};
+use super::repack::{halves, scaled, usdot, usmmla};
 use std::arch::aarch64::*;
 
 /// Sixteen bytes of two adjacent rows of an eight-column chunk.
 #[inline(always)]
-unsafe fn load(rows: &[[u8; 8]; 8], pair: usize) -> uint8x16_t {
+pub(super) unsafe fn load(rows: &[[u8; 8]; 8], pair: usize) -> uint8x16_t {
     // SAFETY: pair < 4, so the 16 bytes at 16 * pair lie inside the 64.
     unsafe { vld1q_u8(rows.as_ptr().cast::<u8>().add(16 * pair)) }
 }
 
-/// The six-bit values of one eight-column chunk of two rows for the four
-/// groups of a 128-column tile, as in the GGUF block: the low nibbles of the
-/// first file for group 0 and of the second for group 1, the high nibbles for
-/// groups 2 and 3, and two bits of the high file per group.
+/// Four times the six-bit values of one eight-column chunk of two rows for the
+/// four groups of a 128-column tile. In the GGUF block the low nibbles of the
+/// first file belong to group 0 and of the second to group 1, the high nibbles
+/// to groups 2 and 3, and a byte of the high file has two bits per group. Times
+/// four, a value is its nibble in bits 2..6 below its high bits, which shifts
+/// with insertion form directly.
 #[inline(always)]
 unsafe fn unpack(w: &Wide6, tile: usize, chunk: usize, pair: usize) -> [uint8x16_t; 4] {
     // SAFETY: loads stay inside the fixed arrays, see `load`.
     unsafe {
-        let low = vdupq_n_u8(15);
-        let bits = vdupq_n_u8(48);
+        let (top, even) = (vdupq_n_u8(0xc0), vdupq_n_u8(0xfc));
         let l0 = load(&w.ql[tile][chunk][0], pair);
         let l1 = load(&w.ql[tile][chunk][1], pair);
         let h = load(&w.qh[tile][chunk], pair);
+        // The low nibble of l0, then the high bits of groups 0 and 1.
+        let x = vsliq_n_u8::<4>(l0, h);
         [
-            vorrq_u8(vandq_u8(l0, low), vandq_u8(vshlq_n_u8::<4>(h), bits)),
-            vorrq_u8(vandq_u8(l1, low), vandq_u8(vshlq_n_u8::<2>(h), bits)),
-            vorrq_u8(vshrq_n_u8::<4>(l0), vandq_u8(h, bits)),
-            vorrq_u8(vshrq_n_u8::<4>(l1), vandq_u8(vshrq_n_u8::<2>(h), bits)),
+            vshlq_n_u8::<2>(x),
+            vbslq_u8(top, x, vshlq_n_u8::<2>(l1)),
+            vandq_u8(vsriq_n_u8::<2>(vshlq_n_u8::<2>(h), l0), even),
+            vandq_u8(vsriq_n_u8::<2>(h, l1), even),
         ]
     }
 }
 
-/// [r0, r0, r1, r1] scale of one sub-block, matching an SMMLA or SDOT result
-/// of [r0 lane, r0 lane, r1 lane, r1 lane].
+/// The scales of a sub-block, one 16-bit lane per row.
 #[inline(always)]
-unsafe fn scale_pair(w: &Wide6, pair: usize, sub: usize) -> int32x4_t {
-    unsafe {
-        let [s0, s1] = w.scales[pair][sub];
-        vcombine_s32(vdup_n_s32(s0.into()), vdup_n_s32(s1.into()))
-    }
+unsafe fn row_scales(scales: &[[i8; 8]; 16], s: usize) -> int16x8_t {
+    // SAFETY: the load covers the eight scales.
+    unsafe { vmovl_s8(vld1_s8(scales[s].as_ptr())) }
 }
 
-/// [row][half] sixteen scales of each row of a pair, widened. Half 0 holds
-/// sub-blocks 0..8 and half 1 sub-blocks 8..16.
-#[inline(always)]
-unsafe fn row_scales(w: &Wide6, pair: usize) -> [[int16x8_t; 2]; 2] {
-    // SAFETY: the 32 bytes of a pair hold [sub-block][row] pairs.
-    unsafe {
-        let at = w.scales[pair].as_ptr().cast::<i8>();
-        let (a, b) = (vld1q_s8(at), vld1q_s8(at.add(16)));
-        [vuzp1q_s8(a, b), vuzp2q_s8(a, b)].map(|v| [vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v)])
-    }
-}
-
-/// Subtract the signed zero point in the lanes of the scalar kernel.
-#[inline(always)]
-unsafe fn centered(
-    lanes: int32x4_t,
-    scales: int16x8_t,
-    halves: &[i16; 16],
-    half: usize,
-) -> int32x4_t {
-    // SAFETY: halves holds 16 signed activation sums, half is 0 or 1.
-    unsafe {
-        let h = vld1q_s16(halves.as_ptr().add(half * 8));
-        let pairs = vpaddq_s32(
-            vmull_s16(vget_low_s16(scales), vget_low_s16(h)),
-            vmull_high_s16(scales, h),
-        );
-        vmlsq_n_s32(lanes, pairs, 32)
-    }
-}
-
-/// Columns of four vectors become four vectors of their lanes.
-#[inline(always)]
-unsafe fn transpose(a: [int32x4_t; 4]) -> [int32x4_t; 4] {
-    unsafe {
-        let t = [
-            vtrn1q_s32(a[0], a[1]),
-            vtrn2q_s32(a[0], a[1]),
-            vtrn1q_s32(a[2], a[3]),
-            vtrn2q_s32(a[2], a[3]),
-        ]
-        .map(|v| vreinterpretq_s64_s32(v));
-        [
-            vzip1q_s64(t[0], t[2]),
-            vzip1q_s64(t[1], t[3]),
-            vzip2q_s64(t[0], t[2]),
-            vzip2q_s64(t[1], t[3]),
-        ]
-        .map(|v| vreinterpretq_s32_s64(v))
-    }
-}
-
-#[inline(always)]
-unsafe fn reduce(acc: [float32x4_t; 2]) -> f32 {
-    unsafe {
-        let mut lanes = [0.; 8];
-        vst1q_f32(lanes.as_mut_ptr(), acc[0]);
-        vst1q_f32(lanes.as_mut_ptr().add(4), acc[1]);
-        finish(lanes, 0.)
-    }
-}
-
-/// Returns [row][token] for eight resident rows. Each pair of rows takes
-/// every block with two token pairs. The activations are masked to four of
-/// every eight columns, so one SMMLA yields the exact four-product lane sums
-/// [r0t0, r0t1, r1t0, r1t1] that the one-token kernel keeps apart. After the
-/// scaled sums over a block they are transposed to [lane] by row and token.
+/// Returns [row][token] for eight resident rows. One USMMLA takes eight
+/// columns of two rows and two tokens, [r0t0, r0t1, r1t0, r1t1]. Every sum
+/// starts from the bias that centers the weights.
 ///
 /// # Safety
 /// The CPU must support NEON and I8MM.
 #[target_feature(enable = "neon,i8mm")]
 #[allow(clippy::needless_range_loop)] // The indices address several arrays.
 pub(in crate::quant) unsafe fn q6_8x4(groups: &[Wide6], x: &[BatchBlock]) -> [[f32; 4]; 8] {
-    // SAFETY: every load covers 16 bytes of a fixed array, see the helpers.
+    // SAFETY: every load covers 8 or 16 bytes of a fixed array, see the helpers.
     unsafe {
-        let mut out = [[0.; 4]; 8];
-        for pair in 0..4 {
-            // [row of the pair][token][half]
-            let mut acc = [[[vdupq_n_f32(0.); 2]; 4]; 2];
-            for (w, a) in groups.iter().zip(x) {
-                let scales = row_scales(w, pair);
-                let d = [w.d[2 * pair], w.d[2 * pair + 1]];
+        // [row], one lane per token. One pass over the blocks uses each cache
+        // line as it arrives.
+        let mut acc = [vdupq_n_f32(0.); 8];
+        for (w, a) in groups.iter().zip(x) {
+            // [row pair][token pair]
+            let mut sums = [[vdupq_n_s32(0); 2]; 4];
+            for tile in 0..2 {
                 for half in 0..2 {
-                    // [lane of the half's four][token pair]
-                    let mut sums = [[vdupq_n_s32(0); 2]; 4];
-                    for tile in 0..2 {
+                    // [group][row pair]: the scales of both rows, twice each.
+                    let mut scales = [[vdupq_n_s32(0); 4]; 4];
+                    for g in 0..4 {
+                        let v = row_scales(&w.scales, 2 * (4 * tile + g) + half);
+                        let (low, high) = (vzip1q_s16(v, v), vzip2q_s16(v, v));
+                        scales[g] = [
+                            vmovl_s16(vget_low_s16(low)),
+                            vmovl_high_s16(low),
+                            vmovl_s16(vget_low_s16(high)),
+                            vmovl_high_s16(high),
+                        ];
+                    }
+                    for pair in 0..4 {
                         // [chunk of the half][group]
                         let q = [
                             unpack(w, tile, 2 * half, pair),
@@ -140,95 +83,94 @@ pub(in crate::quant) unsafe fn q6_8x4(groups: &[Wide6], x: &[BatchBlock]) -> [[f
                         ];
                         for g in 0..4 {
                             let group = 4 * tile + g;
-                            let scale = scale_pair(w, pair, 2 * group + half);
-                            for c in 0..2 {
-                                let weights = vreinterpretq_s8_u8(q[c][g]);
-                                let chunk = 4 * group + 2 * half + c;
-                                for tp in 0..2 {
-                                    for mask in 0..2 {
-                                        let act = vld1q_s8(a.act[chunk][tp][mask].as_ptr());
-                                        let dot = mmla(vdupq_n_s32(0), weights, act);
-                                        let sum = &mut sums[2 * c + mask][tp];
-                                        *sum = vmlaq_s32(*sum, dot, scale);
-                                    }
-                                }
+                            let chunk = 4 * group + 2 * half;
+                            for tp in 0..2 {
+                                let dot = vld1q_s32(a.bias[2 * group + half][tp].as_ptr());
+                                let act = vld1q_s8(a.act[chunk][tp].as_ptr());
+                                let dot = usmmla(dot, q[0][g], act);
+                                let act = vld1q_s8(a.act[chunk + 1][tp].as_ptr());
+                                let dot = usmmla(dot, q[1][g], act);
+                                sums[pair][tp] = vmlaq_s32(sums[pair][tp], dot, scales[g][pair]);
                             }
                         }
                     }
-                    for tp in 0..2 {
-                        let columns =
-                            transpose([sums[0][tp], sums[1][tp], sums[2][tp], sums[3][tp]]);
-                        for (j, lanes) in columns.into_iter().enumerate() {
-                            let (r, t) = (j / 2, 2 * tp + j % 2);
-                            let sum = centered(lanes, scales[r][half], &a.halves[t], half);
-                            acc[r][t][half] =
-                                vfmaq_n_f32(acc[r][t][half], vcvtq_f32_s32(sum), d[r] * a.scale[t]);
-                        }
-                    }
                 }
             }
-            for r in 0..2 {
-                for t in 0..4 {
-                    out[2 * pair + r][t] = reduce(acc[r][t]);
+            let scale = vld1q_f32(a.scale.as_ptr());
+            let d = halves(&w.d);
+            for pair in 0..4 {
+                let [a, b] = sums[pair].map(|v| vreinterpretq_s64_s32(v));
+                let rows = [vzip1q_s64(a, b), vzip2q_s64(a, b)];
+                for (i, row) in rows.into_iter().enumerate() {
+                    // Four times the sum, divided exactly.
+                    let total = vcvtq_n_f32_s32::<2>(vreinterpretq_s32_s64(row));
+                    let r = 2 * pair + i;
+                    acc[r] = vfmaq_f32(acc[r], total, scaled(scale, &d, r));
                 }
             }
+        }
+        let mut out = [[0.; 4]; 8];
+        for (v, out) in acc.into_iter().zip(&mut out) {
+            vst1q_f32(out.as_mut_ptr(), v);
         }
         out
     }
 }
 
-/// Returns the scores of eight resident rows for one token. SDOT lanes sum
-/// four columns, so the two rows of a register give [r0, r0, r1, r1] lanes
-/// and need no masking.
+/// Returns the scores of eight resident rows for one token. The two rows of a
+/// register give [r0, r0, r1, r1] lanes.
 ///
 /// # Safety
-/// The CPU must support NEON and DOTPROD.
-#[target_feature(enable = "neon,dotprod")]
+/// The CPU must support NEON and I8MM.
+#[target_feature(enable = "neon,i8mm")]
 #[allow(clippy::needless_range_loop)] // The indices address several arrays.
 pub(in crate::quant) unsafe fn q6_8x1(groups: &[Wide6], x: &[OneBlock]) -> [f32; 8] {
-    // SAFETY: every load covers 16 bytes of a fixed array, see the helpers.
+    // SAFETY: every load covers 8 or 16 bytes of a fixed array, see the helpers.
     unsafe {
-        let mut out = [0.; 8];
-        for pair in 0..4 {
-            // [row of the pair][half]
-            let mut acc = [[vdupq_n_f32(0.); 2]; 2];
-            for (w, a) in groups.iter().zip(x) {
-                let scales = row_scales(w, pair);
-                let d = [w.d[2 * pair], w.d[2 * pair + 1]];
+        // One pass over the blocks, so every cache line of a block is used as
+        // it streams in.
+        let mut acc = [vdupq_n_f32(0.); 2];
+        for (w, a) in groups.iter().zip(x) {
+            // [rows 0..4, rows 4..8]
+            let mut totals = [vdupq_n_s32(0); 2];
+            for tile in 0..2 {
                 for half in 0..2 {
-                    // [chunk of the half]: [r0 lane 2c, r0 lane 2c + 1, r1 ...]
-                    let mut sums = [vdupq_n_s32(0); 2];
-                    for tile in 0..2 {
+                    // [group][row pair]
+                    let mut dots = [[vdupq_n_s32(0); 4]; 4];
+                    for pair in 0..4 {
                         let q = [
                             unpack(w, tile, 2 * half, pair),
                             unpack(w, tile, 2 * half + 1, pair),
                         ];
                         for g in 0..4 {
                             let group = 4 * tile + g;
-                            let scale = scale_pair(w, pair, 2 * group + half);
-                            for c in 0..2 {
-                                let act = vld1q_s8(a.act[4 * group + 2 * half + c].as_ptr());
-                                let weights = vreinterpretq_s8_u8(q[c][g]);
-                                let dot = vdotq_s32(vdupq_n_s32(0), weights, act);
-                                sums[c] = vmlaq_s32(sums[c], dot, scale);
-                            }
+                            let chunk = 4 * group + 2 * half;
+                            let dot = vld1q_s32(a.bias[2 * group + half].as_ptr());
+                            let dot = usdot(dot, q[0][g], vld1q_s8(a.act[chunk].as_ptr()));
+                            let dot = usdot(dot, q[1][g], vld1q_s8(a.act[chunk + 1].as_ptr()));
+                            dots[g][pair] = dot;
                         }
                     }
-                    let lanes = [
-                        vcombine_s32(vget_low_s32(sums[0]), vget_low_s32(sums[1])),
-                        vcombine_s32(vget_high_s32(sums[0]), vget_high_s32(sums[1])),
-                    ];
-                    for r in 0..2 {
-                        let sum = centered(lanes[r], scales[r][half], &a.halves, half);
-                        acc[r][half] =
-                            vfmaq_n_f32(acc[r][half], vcvtq_f32_s32(sum), d[r] * a.scale);
+                    for g in 0..4 {
+                        let v = row_scales(&w.scales, 2 * (4 * tile + g) + half);
+                        let rows = [
+                            vpaddq_s32(dots[g][0], dots[g][1]),
+                            vpaddq_s32(dots[g][2], dots[g][3]),
+                        ];
+                        totals[0] = vmlaq_s32(totals[0], rows[0], vmovl_s16(vget_low_s16(v)));
+                        totals[1] = vmlaq_s32(totals[1], rows[1], vmovl_high_s16(v));
                     }
                 }
             }
-            for r in 0..2 {
-                out[2 * pair + r] = reduce(acc[r]);
+            let d = halves(&w.d);
+            for i in 0..2 {
+                let total = vcvtq_n_f32_s32::<2>(totals[i]);
+                acc[i] = vfmaq_f32(acc[i], total, vmulq_n_f32(d[i], a.scale));
             }
         }
+        let mut out = [0.; 8];
+        vst1q_f32(out.as_mut_ptr(), acc[0]);
+        vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
         out
     }
 }

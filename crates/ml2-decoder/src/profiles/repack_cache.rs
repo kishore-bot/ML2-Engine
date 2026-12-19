@@ -39,7 +39,7 @@ use std::{
 };
 
 const MAGIC: [u8; 8] = *b"ML2RPCK\x01";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 3;
 const HEADER: usize = 128;
 const ENTRY: usize = 64;
 const ALIGN: u64 = 64;
@@ -48,7 +48,7 @@ const MAX_ENTRIES: u64 = 1 << 16;
 pub(super) const TAG_Q4K_WIDE8: u32 = 1;
 
 /// Fast hash of a byte stream, independent of how it is chunked.
-struct Sum {
+pub(super) struct Sum {
     state: u64,
     tail: [u8; 8],
     n: usize,
@@ -58,7 +58,7 @@ struct Sum {
 impl Sum {
     const P: u64 = 0x9E37_79B1_85EB_CA87;
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: 0x243F_6A88_85A3_08D3,
             tail: [0; 8],
@@ -69,7 +69,7 @@ impl Sum {
     fn mix(&mut self, w: u64) {
         self.state = (self.state ^ w).wrapping_mul(Self::P).rotate_left(31);
     }
-    fn feed(&mut self, mut d: &[u8]) {
+    pub(super) fn feed(&mut self, mut d: &[u8]) {
         self.total += d.len() as u64;
         while self.n != 0 && !d.is_empty() {
             self.tail[self.n] = d[0];
@@ -90,7 +90,7 @@ impl Sum {
         self.tail[..rest.len()].copy_from_slice(rest);
         self.n = rest.len();
     }
-    fn finish(mut self) -> u64 {
+    pub(super) fn finish(mut self) -> u64 {
         let mut t = [0u8; 8];
         t[..self.n].copy_from_slice(&self.tail[..self.n]);
         self.mix(u64::from_le_bytes(t));
@@ -581,7 +581,7 @@ mod tests {
         let good = fs::read(&path).unwrap();
         // Newer format with a valid header checksum.
         let mut v = good.clone();
-        v[8] = 2;
+        v[8] = FORMAT as u8 + 1;
         let hs = sum_of(&v[..120]);
         v[120..HEADER].copy_from_slice(&hs.to_le_bytes());
         fs::write(&path, &v).unwrap();

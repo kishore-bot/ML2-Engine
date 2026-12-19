@@ -16,7 +16,7 @@ The earlier ARM64 workspace suite passed 132 tests with nine skipped. The separa
 
 | Area | Smartphone behavior | Limits |
 |---|---|---|
-| Attention | ML2_ARM_ATTN_BLOCK=1 enables four NEON accumulation chains and a register-blocked page path. The exact path keeps FP16 rounding boundaries. | Compare long-prompt logits and timings on the device before changing the default. |
+| Attention | [Tiled FP32 attention](ATTENTION_KV.md) is the default. With ML2_ATTN_TILED=0, ML2_ARM_ATTN_BLOCK=1 enables four NEON accumulation chains in the exact path, which keeps FP16 rounding boundaries. | Compare long-prompt logits and timings on the device before changing the default. |
 | KV | ML2_KV_BITS=2 or 4 plus ML2_KV_REFINE=1 fits scale and offset to each cold group, retaining the candidate only when its measured squared error falls. | Same packed storage. Extra work when packing pages. The default remains 16-bit. |
 | Adreno | [KGSL marker test](PHASE_66.md) only. | No shader or GPU inference qualification. |
 | Scheduling | [Phase 68](PHASE_68.md) uses fixed CPU settings or an offline CPU profile. | The thermal governor remains active. |

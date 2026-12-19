@@ -36,7 +36,7 @@ use crate::Tokenizer;
 pub use ml_tensor::cpu_settings::{CoreSet, CpuSelection, CpuSettings};
 use ml_tensor::gguf::{Header, Span, Value};
 use phases::{Timer, since};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     path::Path,
@@ -209,8 +209,11 @@ impl Model {
         }
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
-        if !(1..=loading::MAX_SIZE).contains(&size) {
+        if size == 0 {
             return Ok(None);
+        }
+        if size > loading::MAX_SIZE {
+            return Err("model file is larger than 8 GiB".into());
         }
         let mut profile = LoadProfile {
             file_open: start.elapsed(),
@@ -223,12 +226,8 @@ impl Model {
             Admission::Session { limits, .. } => Some(*limits),
             Admission::Budget(_) => None,
         };
-        let mut decision = admission.plan(
-            size,
-            tile,
-            cpu.settings().threads,
-            crate::resources::available_memory(),
-        )?;
+        let available = crate::resources::available_memory();
+        let mut decision = admission.plan(size, tile, cpu.settings().threads, available)?;
         if decision == Retention::Resident && prefix.try_reserve_exact(size).is_err() {
             decision = Retention::Retry("reservation_failed");
         }
@@ -244,25 +243,63 @@ impl Model {
             header
         };
         profile.retention = retention.elapsed();
-        let (hash, pages) = verify::read(
-            &mut file,
-            size,
-            keep,
-            &mut prefix,
-            cpu.settings().threads,
-            cancel,
-            &mut profile,
-        )?;
+        let threads = cpu.settings().threads;
+        #[cfg(unix)]
+        let blocks = retain && threads > 1 && !crate::ablation::disabled("resident");
+        #[cfg(not(unix))]
+        let blocks = false;
+        let mut early = None;
+        let (hash, pages) = if blocks {
+            #[cfg(unix)]
+            {
+                let pages = std::thread::scope(|scope| {
+                    // Without a thread the tokenizer is built below.
+                    let tokenizer = std::thread::Builder::new()
+                        .name("ml2-words".into())
+                        .spawn_scoped(scope, || verify::early_tokenizer(&file, size));
+                    let pages = verify::read_blocks(
+                        &file,
+                        size,
+                        verify::cached(size, available),
+                        &mut prefix,
+                        loading::threads(threads),
+                        cancel,
+                        &mut profile,
+                    );
+                    early = tokenizer.ok().and_then(|t| t.join().ok()).flatten();
+                    pages
+                })?;
+                (None, pages)
+            }
+            #[cfg(not(unix))]
+            unreachable!()
+        } else {
+            let (hash, pages) = verify::read(
+                &mut file,
+                size,
+                keep,
+                &mut prefix,
+                threads,
+                cancel,
+                &mut profile,
+            )?;
+            (Some(hash), pages)
+        };
         if file.metadata().map_err(|e| e.to_string())?.len() != size as u64 {
             return Err("checkpoint length changed during verification".into());
         }
         check_cancel(cancel)?;
         let finalize = Instant::now();
-        let digest = hash
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let arch = Header::parse(&prefix).ok().and_then(|header| {
+            match header.metadata().get("general.architecture") {
+                Some(Value::Text(name)) => Some(name.to_string()),
+                _ => None,
+            }
+        });
+        let digest = loading::name(&pages, size as u64, arch.as_deref(), || {
+            let hash = hash.unwrap_or_else(|| Sha256::new_with_prefix(&prefix));
+            loading::hex(hash.finalize())
+        });
         profile.file_hash += finalize.elapsed();
         let listed = loading::identify(&digest, size as u64)?;
         let parse = Instant::now();
@@ -296,7 +333,11 @@ impl Model {
                 .ok_or("zero attention head count")?
         };
         check_cancel(cancel)?;
-        let tokenizer = Tokenizer::load(&header)?;
+        // Only if it came from exactly the bytes that were verified.
+        let tokenizer = match early.filter(|(bytes, _)| prefix.starts_with(bytes)) {
+            Some((_, tokenizer)) => tokenizer,
+            None => Tokenizer::load(&header)?,
+        };
         let blocks = uint(&format!("{arch}.block_count"))?;
         let tensors = spans.len();
         if listed.is_none() {
@@ -400,7 +441,8 @@ impl Model {
     pub fn load_profile(&self) -> LoadProfile {
         self.load_profile
     }
-    /// SHA-256 of the loaded file. Only listed digests are pinned in advance.
+    /// SHA-256 of the loaded file if it is listed. For any other file, the
+    /// SHA-256 of the SHA-256 digests of its 64 KiB pages.
     pub fn model_sha256(&self) -> &str {
         &self.digest
     }
@@ -503,28 +545,24 @@ impl Model {
                 append_angles(rotations, self.head, pos, self.rotary_inc);
             }
         }
-        for (i, ((q, k), v)) in queries.iter_mut().zip(keys).zip(values).enumerate() {
-            let half = self.head / 2;
-            let rotations = &rotations[i * half..(i + 1) * half];
+        // Positions are independent until the cache takes them in order.
+        let (eps, half, ggml) = (self.eps, self.head / 2, self.reader.ggml_repack);
+        let (qw, kw, angles) = (qw.as_deref(), kw.as_deref(), &*rotations);
+        let mut rows: Vec<_> = queries.iter_mut().zip(keys.iter_mut()).collect();
+        let parallel = rows.len() > 1;
+        self.pool.for_each(parallel, &mut rows, |i, (q, k)| {
+            let angles = &angles[i * half..(i + 1) * half];
             if i >= first {
-                rotate(
-                    q,
-                    qw.as_deref(),
-                    self.eps,
-                    rotations,
-                    self.reader.ggml_repack,
-                );
-                for val in q {
+                rotate(q, qw, eps, angles, ggml);
+                for val in q.iter_mut() {
                     *val = unpack(ml_tensor::quant::encode_half(*val)?);
                 }
             }
-            rotate(
-                k,
-                kw.as_deref(),
-                self.eps,
-                rotations,
-                self.reader.ggml_repack,
-            );
+            rotate(k, kw, eps, angles, ggml);
+            Ok(())
+        })?;
+        drop(rows);
+        for (k, v) in keys.iter().zip(values.iter()) {
             cache.push(k, v)?;
         }
         self.reader.timer.phases.kv += since(started);
@@ -536,7 +574,15 @@ impl Model {
         let outputs = &mut outputs[first..];
         let started = self.reader.timer.start();
         // Cost grows with both, and a small job does not repay waking workers.
-        let parallel = queries.len() * cache.len() >= self.pool.config.attention_min;
+        // Where decode keeps them busy anyway, it does much sooner: on SM7635
+        // a reply to 177 tokens ran 8% faster, the same from 1 to 128.
+        let config = self.pool.config;
+        let least = if config.split_decode {
+            config.attention_min.min(32)
+        } else {
+            config.attention_min
+        };
+        let parallel = queries.len() * cache.len() >= least;
         if crate::ablation::disabled("scratch") {
             for row in outputs.iter_mut() {
                 *row = Vec::new();
@@ -681,11 +727,18 @@ impl Model {
     ) -> Result<()> {
         let _graph = self.pool.graph();
         let available = workspace.memory.available();
-        // Stream the rest of this request. A later one may read them again.
-        if available.unwrap_or(0) < (512 << 20) {
+        // The full copy can only go as a whole. The partial one then takes
+        // over within this request, as far as memory allows.
+        if available.unwrap_or(0) < (512 << 20)
+            && (self.weights_resident() || self.reader.panels.bytes() != 0)
+        {
             self.reader.discard_resident();
         }
-        self.reader.partial.pressure(available);
+        if available.unwrap_or(0) < (512 << 20) {
+            self.reader.drop_screen();
+        }
+        let grow = !self.weights_resident();
+        self.reader.partial.pressure(available, grow);
         self.reader.panels.pressure(available);
         self.reader.sync_release();
         self.hot.pressure(available);

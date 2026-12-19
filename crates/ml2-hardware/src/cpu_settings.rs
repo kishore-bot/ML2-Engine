@@ -12,6 +12,9 @@ use std::{collections::BTreeMap, ffi::OsString};
 /// Threads used unless something else is asked for, and the most that
 /// automatic selection asks for. Larger counts are not measured.
 const DEFAULT_THREADS: usize = 4;
+/// Most fast cores used together. SM7675 has five and decodes 8% faster with
+/// all of them than with four, 12% at lowered clocks. More are not measured.
+const FAST_THREADS: usize = 5;
 const ATTENTION_MIN: usize = 2048;
 
 /// Where worker threads may run. The calling thread is never pinned.
@@ -223,9 +226,9 @@ impl CpuSelection {
             )
         } else if fast.len() >= 2 {
             (
-                fast.len().min(cap),
+                fast.len().min(hardware.available.clamp(1, FAST_THREADS)),
                 CoreSet::FastCluster,
-                format!("{} fast cores, at most 4", fast.len()),
+                format!("{} fast cores, at most 5", fast.len()),
                 format!("slower cores excluded, fast cores {fast:?}"),
             )
         } else {
@@ -339,6 +342,11 @@ mod tests {
             chosen(&hardware(&[1800, 1800, 2800, 2800], 4)),
             (2, FastCluster)
         );
+        let three_five = [1900, 1900, 1900, 2600, 2600, 2600, 2600, 2800];
+        assert_eq!(chosen(&hardware(&three_five, 8)), (5, FastCluster));
+        assert_eq!(chosen(&hardware(&three_five, 3)), (3, FastCluster));
+        let two_six = [2300, 2300, 3000, 3000, 3200, 3200, 3200, 3300];
+        assert_eq!(chosen(&hardware(&two_six, 8)), (5, FastCluster));
         // One prime core is too few to pin to.
         assert_eq!(
             chosen(&hardware(&[1800, 1800, 1800, 3000], 4)),

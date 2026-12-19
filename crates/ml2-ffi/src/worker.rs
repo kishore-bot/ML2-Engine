@@ -69,12 +69,19 @@ mod tests {
         );
     }
 }
+/// What a job does with its text.
+pub(super) enum Task {
+    Generate,
+    Calibrate,
+    /// Keep the state of the text in the file of this name.
+    Prefix(String),
+}
 pub(super) struct Job {
     pub id: u64,
     pub mode: u32,
     pub limit: usize,
     pub text: String,
-    pub calibrate: bool,
+    pub task: Task,
 }
 
 /// What the host reports. Memory is always sampled by the library.
@@ -121,7 +128,7 @@ fn ceiling(
     let conditions = Conditions {
         thermal_status: host
             .thermal_status
-            .or_else(|| monitor.get_or_insert_with(Monitor::default).status()),
+            .or_else(|| monitor.get_or_insert_with(Monitor::default).level()),
         available_bytes: ml2_policy::available_memory(),
         power_saver: host.power_saver,
     };
@@ -163,7 +170,7 @@ fn next_plan(
     let device = Device {
         thermal_status: host
             .and_then(|h| h.thermal_status)
-            .or_else(|| monitor.get_or_insert_with(Monitor::default).status()),
+            .or_else(|| monitor.get_or_insert_with(Monitor::default).level()),
         battery_percent,
         charging,
         power_saver: host.is_some_and(|h| h.power_saver),
@@ -411,6 +418,7 @@ impl Shared {
             }
             let job = s.job.take().expect("ready job");
             let condition = s.condition;
+            s.prefix_reuse |= matches!(job.task, Task::Prefix(_));
             let prefix_reuse = s.prefix_reuse;
             drop(s);
             session.set_prefix_reuse(prefix_reuse);
@@ -418,12 +426,13 @@ impl Shared {
             // Without a host condition the session keeps its own limits.
             let threads = condition.map_or(Ok(cfg.threads), |host| {
                 let n = ceiling(host, &cfg, &mut monitor)?;
-                session.set_phase_threads(n, n)?;
+                let decode = explicit_settings(cfg.threads).decode_threads;
+                session.set_phase_threads(n, decode.unwrap_or(n).min(n))?;
                 Ok(n)
             });
             // Apply the plan here, between requests, never during one.
             let threads = threads.and_then(|n| {
-                if auto && !job.calibrate {
+                if auto && !matches!(job.task, Task::Calibrate) {
                     let p = next_plan(condition, &cfg, &mut monitor, plan);
                     plan = Some(p);
                     session.set_phase_threads(p.prefill_threads.min(n), p.decode_threads.min(n))?;
@@ -436,14 +445,23 @@ impl Shared {
                 }
                 Ok(n)
             });
-            let result = threads.and_then(|threads| {
-                if !job.calibrate {
-                    self.generate(&mut session, job)
-                } else if threads < cfg.threads {
-                    Err(Error::Stopped("device condition prevents calibration"))
-                } else {
-                    self.calibrate(&mut session, job, &mut calibrated)
+            let result = threads.and_then(|threads| match &job.task {
+                Task::Generate => self.generate(&mut session, job),
+                Task::Prefix(path) => {
+                    let start = Instant::now();
+                    let path = std::path::Path::new(path);
+                    let input = input(job.mode, &job.text)?;
+                    let done = session.prepare_prefix(input, path, &self.cancel)?;
+                    let mut end = Event::new(job.id, FINISHED, &[]);
+                    end.prompt_tokens = done.tokens as u32;
+                    end.ended = u32::from(done.loaded);
+                    end.elapsed_us = start.elapsed().as_micros() as u64;
+                    Ok(end)
                 }
+                Task::Calibrate if threads < cfg.threads => {
+                    Err(Error::Stopped("device condition prevents calibration"))
+                }
+                Task::Calibrate => self.calibrate(&mut session, job, &mut calibrated),
             });
             self.finish(result, begin, false);
         }

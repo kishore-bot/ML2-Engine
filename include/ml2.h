@@ -116,6 +116,18 @@ int32_t ml2_set_condition_v1(ml2_handle handle, const ml2_condition *condition);
  * ml2_trim_v1 releases it and leaves the setting on. Turning it off releases
  * it when the next request starts. */
 int32_t ml2_set_prefix_reuse_v1(ml2_handle handle, uint32_t enabled);
+/* Make the shared start of later prompts ready, such as a system prompt. text
+ * is that start in the form of the later prompts, with the same mode. Its
+ * state comes from the file at path, or is computed and written there. The
+ * file is tied to the model, the settings and the text; any difference means
+ * computing it again. It contains the tokens of text, so use a private
+ * directory. This turns prompt-prefix reuse on. The other arguments match
+ * ml2_submit_v1 and share its request ids; limit must be valid and is not
+ * used. Terminal event: FINISHED (prompt_tokens is what later requests can
+ * skip, 0 if none; ended is 1 if the file held it), CANCELLED or ERROR. */
+int32_t ml2_prepare_prefix_v1(ml2_handle handle, const ml2_request *request,
+                              const uint8_t *text, uint32_t length,
+                              const uint8_t *path, uint32_t path_length);
 /* Opt-in, asynchronous kernel calibration on a representative prompt. The
  * arguments match ml2_submit_v1 with limit in 2..32 and share its request ids.
  * It reruns the prompt many times, so avoid the request hot path. Terminal
