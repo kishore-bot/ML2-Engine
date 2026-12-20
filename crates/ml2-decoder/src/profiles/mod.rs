@@ -125,7 +125,6 @@ fn gate_exp(x: f32) -> f32 {
         .mul_add(square, r * f32::from_bits(0x3f7ffff6));
     power.mul_add(poly, power)
 }
-#[cfg(any(not(ml2_c_math), test))]
 #[inline]
 fn norm_scale(x: &[f32], eps: f32) -> f32 {
     ((x.iter().map(|v| f64::from(v * v)).sum::<f64>() / x.len() as f64) as f32 + eps)

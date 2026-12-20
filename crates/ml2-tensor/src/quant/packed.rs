@@ -60,22 +60,6 @@ pub struct PackedK {
     gemm: bool,
 }
 
-#[cfg(any(ml2_cpp_q4, ml2_cpp_q6))]
-const _: () = {
-    assert!(size_of::<Block>() == 324);
-    assert!(std::mem::offset_of!(Block, values) == 0);
-    assert!(std::mem::offset_of!(Block, scale) == 256);
-    assert!(std::mem::offset_of!(Block, sums) == 260);
-    assert!(std::mem::offset_of!(Block, halves) == 292);
-};
-
-#[cfg(any(ml2_cpp_q4, ml2_cpp_q6))]
-unsafe extern "C" {
-    #[cfg(ml2_cpp_q4)]
-    fn ml2_q4_prefill(weights: *const u8, tokens: *const *const u8, count: usize, out: *mut f32);
-    #[cfg(ml2_cpp_q6)]
-    fn ml2_q6_dot(weights: *const u8, activation: *const u8, count: usize) -> f32;
-}
 impl PackedK {
     /// Heap bytes for this activation, including the final partial cache line.
     pub fn storage_bytes(&self) -> usize {
@@ -336,18 +320,6 @@ impl PackedK {
                 return Err("K width mismatch");
             }
             for (tokens, out) in tokens.chunks(4).zip(out.chunks_mut(4)) {
-                #[cfg(ml2_cpp_q4)]
-                if kind == Kind::Q4K && tokens.len() == 4 && !arm_reference() {
-                    crate::dispatch::record(kind, "cpp_q4_sdot", 1, 4, row.len());
-                    let x: [*const u8; 4] =
-                        std::array::from_fn(|i| tokens[i].blocks().as_ptr().cast());
-                    // SAFETY: four live block arrays match the checked weight width,
-                    // out holds four disjoint results and NEON + SDOT were detected.
-                    unsafe {
-                        ml2_q4_prefill(row.as_ptr(), x.as_ptr(), tokens[0].count, out.as_mut_ptr());
-                    }
-                    continue;
-                }
                 crate::dispatch::record(kind, "dotprod_sdot", 1, tokens.len(), row.len());
                 // SAFETY: feature detected, row length checked for every token.
                 unsafe {
@@ -448,15 +420,6 @@ impl PackedK {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if _accelerate && !(self.gemm && kind == Kind::Q6K) && crate::arm_isa::capabilities().neon {
             use super::arm::{affine, tile};
-            #[cfg(ml2_cpp_q6)]
-            if kind == Kind::Q6K && crate::arm_isa::capabilities().dotprod && !arm_reference() {
-                crate::dispatch::record(kind, "cpp_q6_sdot", 1, 1, row.len());
-                // SAFETY: checked count * 210 row bytes, one complete repr(C)
-                // Block per activation and runtime DOTPROD support. Read only.
-                let score =
-                    unsafe { ml2_q6_dot(row.as_ptr(), self.blocks().as_ptr().cast(), self.count) };
-                return score.is_finite().then_some(score).ok_or("nonfinite K dot");
-            }
             let path = if kind != Kind::Q6K && crate::arm_isa::capabilities().i8mm {
                 "i8mm_usdot"
             } else {
