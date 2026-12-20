@@ -1,8 +1,34 @@
-# Low-level design
+# Architecture
 
-## Native dispatch
+ML2 answers one completion or single-turn chat request at a time. It aims at predictable CPU execution and bounded working memory.
 
-The [Snapdragon design](../native/README.md) covers driver loading, scratch ownership, CPU fallback and graph format boundaries. The existing Q5Backend trait admits Q5_0 and K-quant projections. It permits at most one outstanding launch. The optional Adreno crate implements this interface. The HTP executable selects a named graph and binds typed tensors independently.
+~~~text
+apps/cli, ml2-ffi
+  -> ml2-runtime   session lifetime, cancellation, sampling, guess-ahead, timing
+       -> ml2-policy    fresh readings, admission limits, hysteresis
+       -> ml2-hardware  processor detection and Android heat status
+       -> ml2-decoder   checkpoint, tokenizer, layers, weight storage and history
+            -> ml2-tensor    GGUF, number formats and CPU kernels
+
+Experiments, separate from normal runs
+  ml2-compute             direct KGSL access to the Adreno GPU
+  native/hexagon/ml2-htp  precompiled QNN graphs on the Hexagon processor
+~~~
+
+Memory ownership follows lifetime. The decoder owns the reader, the resident weights and a small cache of decoded tensors. Each request borrows the decoder exclusively and owns its history pages.
+
+## CPU kernels
+
+Rust NEON intrinsics and feature-guarded assembly run in the process itself. The detector checks the features the process can use, so a processor name alone never enables an instruction.
+
+| Weights | Path on ARM64 |
+|---|---|
+| Q4_K, Q6_K | With I8MM, matrices rearranged in place, eight rows interleaved, for prompts and single tokens. Otherwise dot product or widening NEON by row. |
+| Q5_K | I8MM, dot product or widening NEON by row. |
+| Q4_0, Q5_0, Q8_0 | Dot product when available, otherwise widening NEON. |
+| Other formats | Portable Rust, or a vector path where one exists. |
+
+Portable scalar paths remain for every format.
 
 ## Lifecycle
 
@@ -22,7 +48,7 @@ Control caches one decision per second. A severe Android thermal status or RAM b
 
 Errors propagate through Result. Session maps decoder diagnostics to Error::Model, separates invalid configuration, policy stops, cancellation and invalid scores. Callers must reopen a changed checkpoint. Store weights in immutable versioned files. API examples and regression tests live under crates/ml2-runtime/tests.
 
-## CPU hot path
+## Hot path
 
 Plan::compile resolves layer and mixer offsets once per verified checkpoint. BatchWorkspace recycles the final hidden row after projection, reuses the same buffers across layers and releases surplus rows when decoding narrows to one token. Queries, convolution projections and feed-forward gates share scratch. Each attention step shares rotary coefficients among heads. Residual updates consume projection results directly.
 
@@ -33,3 +59,9 @@ RequestContext::greedy_token consumes the hidden row. From the second prediction
 Greedy requests draft tokens from earlier text and verify them in one multi-token pass (speculate.rs). A draft is kept only when the model picks the same token, so the reply does not change. The longest earlier match of the latest tokens supplies the drafts. Predictions are first compared with ordinary steps at no cost, and passes start only when the recorded accuracy promises a gain, in whole tiles of four rows. The policy reads no clock, so a prompt always takes the same steps. ML2_SPEC_NGRAM limits the drafts per pass and 0 turns them off, which comparisons of plain decode speed need. ML2_SPEC_STATS=1 prints the passes and their times. Checkpoints with convolution state and compressed KV do not draft.
 
 Session::prepare_prefix and ml2_prepare_prefix_v1 keep the state of a shared prompt start, such as a system prompt, in a file. A later process reads it instead of evaluating those tokens. Only whole prompt batches count, 48 tokens by default, and a prompt shorter than one batch plus one token keeps nothing. The file is tied to the model digest, the crate version, the CPU settings, the batch size and the exact tokens, and has checksums over header and body. Any difference means evaluating again. It holds about 115 KB per token for Qwen3 1.7B, contains the tokens of the text in readable form and is created for its owner only.
+
+## Background
+
+- [FlashAttention](https://arxiv.org/abs/2205.14135) and [online normalizer calculation](https://arxiv.org/abs/1805.02867) inform the tiled attention.
+- [PagedAttention](https://arxiv.org/abs/2309.06180) motivates allocating the history in pages.
+- [KIVI](https://arxiv.org/abs/2402.02750) motivates the experimental compressed history.

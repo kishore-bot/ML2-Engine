@@ -1,4 +1,4 @@
-# Phase 67 offline evidence bundle
+# Offline Hexagon evidence bundle
 
 Run the [auditor](../scripts/htp_qualify.py) with Python 3.11 or newer. It runs no model or device code. Supply a trusted digest from a separately reviewed record of the build and capture.
 

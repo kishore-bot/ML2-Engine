@@ -1,6 +1,6 @@
 # SmolLM2 on Adreno 810
 
-On 17 December 2026 the Nothing Phone (3a) Pro executed the complete SmolLM2 135M Instruct forward graph through KGSL. This is an opt-in Android ARM64 shell experiment. The default engine stays on CPU. The [device report](measurements/sm7635-1217/adreno-smol.json) includes binary and checkpoint hashes, generated IDs, times, temperature and verification results. The [KGSL notes](PHASE_66.md) identify the tested phone, firmware and earlier shader diagnostics.
+On 17 December 2026 the Nothing Phone (3a) Pro executed the complete SmolLM2 135M Instruct forward graph through KGSL. This is an opt-in Android ARM64 shell experiment. The default engine stays on CPU. The [device report](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/measurements/sm7635-1217/adreno-smol.json) includes binary and checkpoint hashes, generated IDs, times, temperature and verification results. The [KGSL notes](PHASE_66.md) identify the tested phone, firmware and earlier shader diagnostics.
 
 ## What ran on the phone
 
@@ -28,7 +28,7 @@ Three rotating rounds used the same prompt, two generated tokens and the same GG
 | ML2 ARM CPU | 107.67 | 57.75 | 77.45 |
 | Pinned llama.cpp I8MM CPU | 159.00 | 66.78 | 87.40 |
 
-GPU forward timing excludes allocation, upload and teardown. The median GPU device call including those costs took 1,601.72 ms after file preparation. The CPU columns use each engine's own timing definitions. The GPU-only 12-token run took 2,454.47 ms in forward passes and 3,072.14 ms in the device call. Peak reported Android thermal status was 0. This was a short GPU test. The [20-minute run](SM7635_CROSSOVER.md) measured CPU builds.
+GPU forward timing excludes allocation, upload and teardown. The median GPU device call including those costs took 1,601.72 ms after file preparation. The CPU columns use each engine's own timing definitions. The GPU-only 12-token run took 2,454.47 ms in forward passes and 3,072.14 ms in the device call. Peak reported Android thermal status was 0. This was a short GPU test. The [20-minute run](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/SM7635_CROSSOVER.md) measured CPU builds.
 
 The largest visible costs are expanding the 105 MB model into a 540 MB arena, processing prompts serially and issuing 1,080 shader dispatches per input position before the output head. The next measurements should isolate upload, queue waits and per-operation GPU time. Prioritize quantized GPU weights and batched prefill before considering default routing. Qwen3 and LFM2.5 have no GPU path yet.
 

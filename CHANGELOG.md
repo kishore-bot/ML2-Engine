@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
+
+## 0.1.0 (2026-12-20)
+
+First tagged version.
+
+### Engine
+
+- Runs GGUF models with the `qwen3`, `lfm2` and `llama` architectures in 15 number formats.
+- ARM64 kernels for NEON, dot product, I8MM and FP16, chosen at run time.
+- Q4_K and Q6_K weights are rearranged in place when a model is opened.
+- Tiled attention that multiplies the FP16 history directly.
+- Guess-ahead from earlier text, with the same reply as without it.
+- Saved prompt starts that a later run can reuse.
+- Thread count that follows heat and free memory.
+
+### Interfaces
+
+- Command line program, C interface, and Kotlin connector for Android.
+
+### Experiments, off by default
+
+- SmolLM2 135M on the Adreno 810 GPU through KGSL.
+- Precompiled graphs on the Hexagon processor through QNN.
+
+### Removed before this version
+
+- Optional C and C++ kernels, replaced by faster Rust ones.
+- Study reports, raw measurements and one-off scripts. They remain in the history at commit 585ed7b.

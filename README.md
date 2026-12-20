@@ -1,105 +1,108 @@
 # ML2 Engine
 
-ML2 loads verified GGUF models and runs completion and chat on ARM64 CPUs. Use the [C API](include/ml2.h) or [Kotlin/JNI binding](docs/ANDROID_CONNECTOR.md) to configure context size, thread count, batch size and the output token limit.
+**A fast language model engine for Android ARM64 phones, written in Rust.**
 
-[Android ARM64 master plan](MASTER_PLAN.md) covers the code review, Qualcomm phone evidence, verified loading, worker scheduling, and the Rust runtime, C ABI and C++ connector.
+![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Platform](https://img.shields.io/badge/platform-Android%20ARM64-green)
+![Rust](https://img.shields.io/badge/rust-1.100%2B-orange)
 
-[Phases 58–69](PHASES.md) track implementation through final testing. [Phase 66](docs/PHASE_66.md) adds a CPU kernel simulator, an offline A8xx shader encoder and an explicit KGSL memory and command diagnostic. The custom path has no OpenCL or Vulkan dependency. The vector-add binary passed offline checks. GPU inference remains disabled pending on-device verification. [Hexagon](docs/PHASE_67.md) stays experimental. [Auto selection](docs/PHASE_68.md) uses CPU and can reuse offline tuning results.
+ML2 runs GGUF models on the CPU of a phone. It needs no llama.cpp, GPU driver or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
-[Verified loading and execution profiles](docs/PHASES_58_59.md) describe session admission, first-request versus reused weights, the JSON trace and offline regression checks.
+- **Fast on ARM.** Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports.
+- **Small in memory.** Weights are rearranged in place, so there is no second copy.
+- **Aware of the phone.** The thread count follows heat and free memory.
+- **Faster repeated text.** The engine guesses ahead from earlier text and checks every guess, so the reply stays the same.
+- **Quick restarts.** The state of a shared prompt start can be saved to a file and reused.
 
-[Phase 60 numerical comparisons](docs/PHASE_60.md) cover the independent reference tokenizer, corrected Qwen stop markers, teacher-forced memo fixtures and remaining score differences.
+## Speed
 
-[Phase 61 ARM kernels and scheduling](docs/PHASE_61.md) covers per-phase worker counts, placement, scheduling, instruction ceilings, emulated checks and the Android measurement harness.
+Xiaomi 2410CRP4CI (Snapdragon SM7675), Q4_K_M models, against llama.cpp of 19 December 2026 at the fastest settings found for it.
 
-The [decoder optimization review](docs/OPTIMIZATION_REVIEW.md) compares vocabulary storage, RMSNorm copies and optional combined Q/K/V scheduling against the Phase 68 build.
+| Model | Prompt tokens | First token, ML2 | First token, llama.cpp | Reply, ML2 | Reply, llama.cpp |
+|---|---:|---:|---:|---:|---:|
+| Qwen3 1.7B | 177 | **1.09 s** | 1.34 s | **29.0 tok/s** | 25.0 tok/s |
+| Qwen3 1.7B | 3,521 | **32.9 s** | 41.2 s | **18.7 tok/s** | 12.2 tok/s |
+| LFM2.5 1.2B | 922 | **4.14 s** | 5.29 s | **44 tok/s** | 37 tok/s |
+| 4B model | 177 | **2.82 s** | 3.64 s | **12.6 tok/s** | 11.5 tok/s |
 
-[Phase 63 sustained execution](docs/PHASE_63.md) adds a thermal watchdog and separate natural generation and forced capacity checks. Physical SM7635 qualification remains open.
+This is one phone. Other phones have not been compared with a current llama.cpp yet. See [all results and the method](docs/BENCHMARKS.md).
 
-[Phase 64 runtime and ABI](docs/PHASE_64.md) exposes model loading, settings, completion and chat through the C interface and a thin [Kotlin/JNI connector](docs/ANDROID_CONNECTOR.md).
+## Supported models
 
-[Phase 65 long context](docs/PHASE_65.md) records host memory and attention work through 7,168 positions. It compares FP16, tiled attention, compressed KV and exact prefix replay.
+| | |
+|---|---|
+| Architectures | `qwen3`, `lfm2`, `llama` (tested with Qwen3, LFM2.5 and SmolLM2) |
+| Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
+| Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
+| Context | Up to 8,192 tokens |
 
-[Phases 53-57](docs/PHASES_53_57.md) cover ARM math profiling, paired attention and Q5_0 kernels, final-layer pruning and cache layout. Android builds and QEMU parity checks passed. See the [20-minute physical comparison with llama.cpp](docs/measurements/arm57/REPORT.md) including Qwen3-1.7B and the [next engineering priorities](docs/PLAN_AFTER_57.md).
+A file that asks for something the engine does not implement is rejected with a message.
 
-The deployment target is Android ARM64 smartphones. Start with the [ARM phone guide](docs/ARM_PHONE.md) for current features, build commands, verification and hardware limits.
+## Quick start
 
-ML2 runs verified GGUF checkpoints with native Rust CPU kernels. The CPU build needs no llama.cpp, ggml, GPU driver or NPU SDK. Models are external.
-
-See [Snapdragon native execution](native/README.md) for ARM64 dispatch, the Adreno command diagnostic and the separate Hexagon QNN HTP runner. See [runtime selection and numerical limits](docs/NATIVE_EXECUTION.md) for automatic routing, compressed KV and the optional lookup kernel. See [Nothing Phone (3a) Pro results](docs/SNAPDRAGON_NATIVE.md) for the measured CPU, Adreno and Hexagon paths and outstanding qualification work.
-
-See [phases 33-42](docs/PHASES_33_42.md) for current Snapdragon defaults, reusable sessions and remaining qualification work.
-
-See [phases 43-52](docs/PHASES_43_52.md) for token replay, the two-model x86 compatibility check, ARM kernel flags, bounded residency and physical qualification criteria.
-
-## Android ARM64 build from WSL
+Build on Linux or WSL with Rust 1.100 or later, the `aarch64-linux-android` target and NDK r30.
 
 ~~~sh
+rustup target add aarch64-linux-android
+export ANDROID_NDK=/path/to/android-ndk-r30
 bash scripts/android-arm64.sh
-bash scripts/verify-arm-phone.sh
 ~~~
 
-The verification script packages Android executables in target/arm-phone. It runs ARM code under QEMU without connecting to a phone.
-
-## Optional host diagnostics
-
-Use Rust 1.100 or later. Set the variables to the original, unmodified GGUF files.
+Copy the program and a model to the phone and run it.
 
 ~~~sh
-export ML2_SMOL=/path/to/SmolLM2-135M-Instruct-Q4_K_M.gguf
-export ML2_LFM=/path/to/LFM2.5-1.2B-Instruct-Q4_K_M.gguf
-cargo build --release --locked
-target/release/ml2 "$ML2_SMOL" complete "The board voted to" 8 2 256
-target/release/ml2 "$ML2_LFM" chat "What is the capital of France?" 12 4 512
-target/release/ml2 "$ML2_LFM" complete @stdin 96 4 8192 < prompt.txt
+adb push target/aarch64-linux-android/thin/ml2 model.gguf /data/local/tmp/
+adb shell
+cd /data/local/tmp && chmod +x ml2
+./ml2 model.gguf chat "What is the capital of France?"
 ~~~
 
-The optional numbers set maximum generated tokens, worker count and total context. Defaults are 32 tokens, hardware-selected threads and 2,048 positions. Each call starts a fresh sequence. The CLI streams normal completions to stdout and sends metrics to stderr. To reuse loaded weights, hold a Rust Session across requests. See [integration tests](crates/ml2-runtime/tests/session.rs).
+The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]`. The defaults are 32 tokens, a thread count chosen from the processor and 2,048 positions. Use `@stdin` as the text to read it from standard input. Replies go to standard output and timings to standard error.
 
-## Verify
+## Use it in an app
+
+| Interface | Start here |
+|---|---|
+| Kotlin | [Connector guide](docs/ANDROID_CONNECTOR.md), built with `bash native/android/build.sh` |
+| C and C++ | [C interface guide](docs/C_API.md) and [ml2.h](include/ml2.h) |
+| Rust | `ml2_runtime::Session`, with examples in the [session tests](crates/ml2-runtime/tests/session.rs) |
+
+## Project layout
+
+| Folder | Contents |
+|---|---|
+| `apps/cli` | Command line program |
+| `crates/ml2-runtime` | Sessions, sampling, guess-ahead and heat control |
+| `crates/ml2-decoder` | Model loading, tokenizer, layers, attention and history |
+| `crates/ml2-tensor` | GGUF reader, number formats and ARM kernels |
+| `crates/ml2-hardware`, `crates/ml2-policy` | Processor detection, thread choice and memory limits |
+| `crates/ml2-ffi`, `include` | C interface |
+| `crates/ml2-compute` | Adreno GPU experiment |
+| `native` | Kotlin connector and Hexagon experiment |
+| `scripts` | Builds, checks and phone measurements |
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md), [settings](docs/SETTINGS.md), [attention and history](docs/ATTENTION_KV.md)
+- [Benchmarks](docs/BENCHMARKS.md), [profile-guided builds](docs/ANDROID_PGO.md), [changelog](CHANGELOG.md)
+- Experiments: [Adreno runtime](docs/PHASE_66.md), [SmolLM2 on Adreno](docs/ADRENO_SMOL.md), [Hexagon runner](native/hexagon/README.md)
+
+## Checks
 
 ~~~sh
 cargo fmt --all --check
-cargo clippy --release --locked --workspace --all-targets -- -D warnings
-cargo test --release --locked --workspace
-cargo test --release --locked -p ml2-runtime --test session -- --ignored --test-threads=1
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
 ~~~
 
-For Android, install the aarch64-linux-android Rust target, set ANDROID_NDK to the Linux NDK r30 folder and run `bash scripts/android-arm64.sh`. The resulting Android API 30+ command line executable is under target/aarch64-linux-android/release. For the standalone connector, set `KOTLIN_HOME` and run `bash native/android/build.sh`. The build writes `ml2.jar` and `libml2_jni.so` to `target/connector/`.
+Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM` or `ML2_QWEN` to the matching GGUF file and add `-- --ignored --test-threads=1`.
 
-[High-level design](docs/HLD.md) | [Implementation](docs/LLD.md) | [Evidence](docs/VERIFICATION.md) | [Roadmap](docs/ROADMAP.md)
+## Known limits
 
-## CPU optimization and benchmarking
+- All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments and are never chosen automatically.
+- The speed lead is measured on one phone.
+- Chat takes a single question. Keeping a conversation is up to the caller.
 
-Run the measured two-worker configuration with the following command on WSL.
+## Licence
 
-~~~sh
-ML2_SPLIT_DECODE=1 ML2_MULTI_TOKEN=1 target/release/ml2 "$ML2_LFM" complete "The board voted to" 8 2 256
-~~~
-
-See [performance results and reproduction](docs/PERFORMANCE.md) for the default, streaming mode, profiling, llama.cpp comparison and Android harness.
-
-## Async token streaming
-
-Enable the ml2-runtime feature `async-stream` to use the Tokio adapter. A dedicated OS thread keeps one loaded model. It accepts two queued requests and buffers up to eight events per response. Read the response until completion or drop it to cancel before awaiting another response on that engine. The default CLI remains synchronous.
-
-See the [streaming integration test](crates/ml2-runtime/tests/streaming.rs) and [threading and kernel review](docs/THREADING.md).
-
-~~~sh
-cargo test --release --locked --workspace --all-features
-cargo test --release --locked --all-features -p ml2-runtime --tests -- --ignored --test-threads=1
-~~~
-
-## Compiler and worker profiles
-
-[Phases 01-06](docs/COMPILER_STUDY.md) include WSL performance results, reproduction instructions and limits. Standard release keeps worker spinning off. Set ML2_PROFILE=1 for per-phase dispatch, caller, join and logical weight-byte counts. ML2_SPIN is an opt-in bound of 0 to 4096 spin hints after each parallel job.
-
-## Current release
-
-[Phases 07-12 release results](docs/RELEASE_07_12.md) cover host benchmarks, compiler settings, CPU dispatch, the reference batch discrepancy, ARM emulation and the retired GPU experiment. The CPU CLI automatically selects split decode for multiple workers and multi-token processing on AVX2/FMA/F16C hosts. Worker spin, CPU repacking, individual Snapdragon pinning and Adreno remain opt-in.
-
-[Phases 13-18 and numerical parity](docs/RELEASE_13_18.md) cover fused CPU work, session calibration, graph-scoped waits, compatible SmolLM2 arithmetic and the former cooperative GPU route. ML2_GGML_REPACK=1 selects tested x86 reference arithmetic. ML2_TUNE=1 runs calibration before generation. ML2_GRAPH_SPIN=4096 enables bounded graph waits. All three are optional.
-
-See [independent measurements for phases 19-26](docs/PHASE_19_26_ABLATION.md) for per-feature timings, Android controls and reproduction steps.
-
-[ARM phases 19-26](docs/RELEASE_19_26.md) cover verified loading, reusable attention buffers, shared activation packing, parallel decode attention and the guarded Android benchmark matrix. ML2_ARM_TILES=1 opts into paired-row ARM kernels. Later phone trials cover a subset of these options. See the [mobile plan](docs/ARM_MOBILE_STUDY.md).
+No licence has been chosen yet, so all rights are reserved.
