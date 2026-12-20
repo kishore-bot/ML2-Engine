@@ -3,6 +3,7 @@ name = "ml2-decoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 ml-tensor = { package="ml2-tensor", path="../ml2-tensor" }

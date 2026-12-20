@@ -3,6 +3,7 @@ name = "ml2-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 ml2-hardware = { path = "../ml2-hardware" }
