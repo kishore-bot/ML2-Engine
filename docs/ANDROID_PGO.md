@@ -1,4 +1,4 @@
-# Phase 37 | Android CPU profile-guided optimization
+# Profile-guided builds
 
 The experiment builds a CPU-only ARM64 instrumented executable and compares a separately compiled ThinLTO control against ThinLTO plus measured profiles. The normal Android release script and Cargo profiles are unchanged. Follow [rustc's PGO workflow](https://doc.rust-lang.org/rustc/profile-guided-optimization.html) with the same source, toolchain and build options throughout.
 
@@ -33,7 +33,7 @@ Review `training.json`, `profile.txt` and `candidates.sha256`. Examine compiler 
 
 ## Validate on held-out prompts
 
-Rotate the uninstrumented `ml2-thin` and `ml2-pgo` candidates on fresh prompts excluded from training. Compare at least five paired repetitions in matched thermal conditions. Keep quantization, thread count, context, batch, prompt tokens and flags identical. Record load time, first visible token, prefill, token gaps, decode rate, memory, peak battery and thermal status. Compare text and both phase hashes against the corresponding control. Reject output drift. Retest the [long-context target](QDC.md) separately before promoting any build.
+Rotate the uninstrumented `ml2-thin` and `ml2-pgo` candidates on fresh prompts excluded from training. Compare at least five paired repetitions in matched thermal conditions. Keep quantization, thread count, context, batch, prompt tokens and flags identical. Record load time, first visible token, prefill, token gaps, decode rate, memory, peak battery and thermal status. Compare text and both phase hashes against the corresponding control. Reject output drift. Retest long prompts separately before promoting any build.
 
 ## Verification status
 

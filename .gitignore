@@ -1,8 +1,15 @@
+# Build output
 /target/
+
+# Models
 *.gguf
+
+# Logs and profiles
 *.log
 *.profraw
-.idea/
-
-__pycache__/
 *.profdata
+
+# Python and editors
+__pycache__/
+.idea/
+.vscode/
