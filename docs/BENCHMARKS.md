@@ -30,6 +30,19 @@ Time for a whole program run that produces one word, with the model file read on
 - Runs of both engines were taken in turn, each started at full clock speed. Values are medians of three, or the mean of two for the 3,521 and 7,151 token prompts.
 - The first token time of ML2 includes choosing the token. The llama.cpp column is its own prompt time.
 
+## Processor or GPU
+
+ML2 on the processor against the OpenCL backend of llama.cpp on the Adreno 732, reading prompts with Qwen3 1.7B Q4_K_M. Means of two runs, taken in turn from full clock speed.
+
+| Prompt tokens | ML2, processor | llama.cpp, GPU |
+|---:|---:|---:|
+| 177 | 174 tok/s | 142 tok/s |
+| 881 | 148 tok/s | 138 tok/s |
+| 3,521 | 110 tok/s | 106 tok/s |
+| 7,041 | 85 tok/s | 81 tok/s |
+
+Without cooling between runs the 3,521-token prompt ran at 107 to 109 tok/s on the processor and 106 tok/s on the GPU. In earlier tests on this tablet, GPU replies crashed the driver, and using both at once was no faster than the GPU alone. ML2 therefore uses the processor in every case here. Battery use was not measured, and other chips may differ.
+
 ## Heat
 
 In a 40-minute run on the warm tablet all 212 ML2 requests finished. There was no thermal warning and the battery stayed at or below 37 °C. The first token of the 177-token prompt took 1.6 to 1.7 s and replies ran at 25 to 26 tok/s throughout.
