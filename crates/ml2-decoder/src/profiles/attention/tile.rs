@@ -93,6 +93,11 @@ pub(super) fn block(
     let mut columns = [[0f32; PAGE]; 128];
     #[cfg(target_arch = "aarch64")]
     let mut scored = vec![[0f32; PAGE]; if neon { q.len() * ratio } else { 0 }];
+    // Pages already in kernel order can be used in FP16 as they are.
+    #[cfg(target_arch = "aarch64")]
+    let half = neon && cache.split() && super::arm::half();
+    #[cfg(target_arch = "aarch64")]
+    let mut narrow = vec![0u16; if half { q.len() * ratio * d } else { 0 }];
     let mut keys = [[0f32; 128]; PAGE];
     let mut values = [[0f32; 128]; PAGE];
     let end = visible + q.len() - 1;
@@ -102,19 +107,28 @@ pub(super) fn block(
     let mut unpack_ns = 0;
     for g in 0..groups {
         let mut states = vec![[(f32::NEG_INFINITY, 0f32); 64]; q.len()];
+        #[cfg(target_arch = "aarch64")]
+        for (query, out) in q.iter().zip(narrow.chunks_exact_mut(ratio * d)) {
+            let source = (group_start + g) * ratio * d;
+            super::arm::pack(&query[source..source + ratio * d], out);
+        }
         for page in 0..end.div_ceil(PAGE) {
             let base = page * PAGE;
             let unpack_start = cache.profiling().then(std::time::Instant::now);
             let count = (end - base).min(PAGE);
             #[cfg(target_arch = "aarch64")]
-            let mut half: [&[u16]; PAGE] = [&[]; PAGE];
+            let mut rows: [&[u16]; PAGE] = [&[]; PAGE];
+            #[cfg(target_arch = "aarch64")]
+            let mut stored: [&[u16]; 2] = [&[]; 2];
             // Already in the order the kernels read.
             #[cfg(target_arch = "aarch64")]
             let straight = neon && cache.split();
             #[cfg(not(target_arch = "aarch64"))]
             let straight = false;
             #[cfg(target_arch = "aarch64")]
-            if straight {
+            if half {
+                stored = cache.head(page, (group_start + g) * d)?;
+            } else if straight {
                 let [k, v] = cache.head(page, (group_start + g) * d)?;
                 super::arm::unpack(k, columns[..d].as_flattened_mut());
                 for (v, value) in v.chunks_exact(d).zip(&mut values[..count]) {
@@ -125,7 +139,7 @@ pub(super) fn block(
                 #[cfg(target_arch = "aarch64")]
                 if neon && page >= cold {
                     let [k, v] = cache.half_row(page, t, (group_start + g) * d, d)?;
-                    half[t] = k;
+                    rows[t] = k;
                     super::arm::unpack(v, &mut values[t][..d]);
                     continue;
                 }
@@ -141,7 +155,7 @@ pub(super) fn block(
             #[cfg(target_arch = "aarch64")]
             if neon && !straight {
                 if page >= cold {
-                    super::arm::unpack_columns(&half[..count], &mut columns[..d]);
+                    super::arm::unpack_columns(&rows[..count], &mut columns[..d]);
                 } else {
                     for (c, column) in columns[..d].iter_mut().enumerate() {
                         *column = std::array::from_fn(|t| keys[t][c]);
@@ -161,6 +175,24 @@ pub(super) fn block(
                     &q[n / ratio][source..source + d]
                 };
                 let mut n = first * ratio;
+                if half {
+                    let cols = stored[0].as_chunks().0;
+                    let head = |n: usize| &narrow[n * d..][..d];
+                    while n < scored.len() {
+                        let out = &mut scored[n..];
+                        // SAFETY: `half` is set only with FP16 arithmetic.
+                        unsafe {
+                            if out.len() >= 4 {
+                                let heads = [head(n), head(n + 1), head(n + 2), head(n + 3)];
+                                super::arm::half_scores(heads, cols, &mut out[..4]);
+                                n += 4;
+                            } else {
+                                super::arm::half_scores([head(n)], cols, &mut out[..1]);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
                 let cols = &columns[..d];
                 while n < scored.len() {
                     let out = &mut scored[n..];
@@ -197,13 +229,30 @@ pub(super) fn block(
                     #[cfg(target_arch = "aarch64")]
                     if neon {
                         scores = scored[i * ratio + h];
-                        let high = super::arm::peak(&mut scores[..count], scale)
-                            .ok_or("non-finite tiled attention score")?;
+                        let mut high = super::arm::peak(&mut scores[..count], scale);
+                        if half && high.is_none() {
+                            // Too large for FP16, so score this head in FP32.
+                            super::arm::unpack(stored[0], columns[..d].as_flattened_mut());
+                            let out = std::slice::from_mut(&mut scores);
+                            super::arm::column_scores([head], &columns[..d], out);
+                            high = super::arm::peak(&mut scores[..count], scale);
+                        }
+                        let high = high.ok_or("non-finite tiled attention score")?;
                         if high > *peak {
                             rescale(acc, mass, (*peak - high).exp());
                             *peak = high;
                         }
-                        *mass += super::arm::weights(&mut scores, count, *peak);
+                        let sum = super::arm::weights(&mut scores, count, *peak);
+                        *mass += sum;
+                        if half {
+                            // A page without weight adds nothing.
+                            if sum > 0. {
+                                let values = &stored[1][..count * d];
+                                // SAFETY: `half` is set only with FP16 arithmetic.
+                                unsafe { super::arm::half_accumulate(acc, values, &scores, sum) };
+                            }
+                            continue;
+                        }
                         super::arm::accumulate_page(acc, &values, &scores[..count]);
                         continue;
                     }
@@ -365,18 +414,17 @@ mod tests {
                         shared.iter_mut().map(Vec::as_mut_slice).collect();
                     block(&src, &split, d, width, visible, group, &mut rows).unwrap();
                     for (i, got) in shared.iter().enumerate() {
-                        let mut one = vec![0.; width];
-                        block(
-                            &src[i..=i],
-                            &kv,
-                            d,
-                            width,
-                            visible + i,
-                            group,
-                            &mut [&mut one],
-                        )
-                        .unwrap();
+                        let alone = |cache: &PagedKv| {
+                            let mut one = vec![0.; width];
+                            let out = &mut [one.as_mut_slice()];
+                            block(&src[i..=i], cache, d, width, visible + i, group, out).unwrap();
+                            one
+                        };
+                        let one = alone(&split);
                         assert!(one.iter().zip(got).all(|(a, b)| a.to_bits() == b.to_bits()));
+                        // Plain pages are read in FP32, which rounds differently.
+                        let plain = alone(&kv);
+                        assert!(plain.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3));
                     }
                 }
             }
