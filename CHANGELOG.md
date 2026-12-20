@@ -2,6 +2,14 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- Apache 2.0 licence, with a notice for the coefficients taken from ggml.
+- Sample Android app with a chat screen and a timed test, and measurements of what running inside an app costs.
+- The GPU command submission test (`checkAdrenoSubmission`) also accepts the Adreno 732. Shaders still run on the Adreno 810 only.
+- `scripts/csv_total.py` prints the total of one CSV column.
+- The documentation names the test device correctly: a Xiaomi Pad 7 tablet, not a phone.
+
 ## 0.1.0 (2026-12-20)
 
 First tagged version.
@@ -27,5 +35,5 @@ First tagged version.
 
 ### Removed before this version
 
-- Optional C and C++ kernels, replaced by faster Rust ones.
+- Optional C and C++ kernels, replaced by Rust ones. The two were not compared directly after the latest Rust changes.
 - Study reports, raw measurements and one-off scripts. They remain in the history at commit 585ed7b.

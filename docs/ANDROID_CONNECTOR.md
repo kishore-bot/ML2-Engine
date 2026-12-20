@@ -44,7 +44,7 @@ Use `Ml2Model.checkAdrenoSubmission()` on a worker only when explicitly testing 
 
 ## Verify
 
-Run `bash native/android/test.sh` to check settings and split UTF-8. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. On 20 December 2026 the same test, without its two GPU checks, also passed on a Snapdragon SM7675 phone in a shell process. It has not been run inside a packaged app.
+Run `bash native/android/test.sh` to check settings and split UTF-8. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. On 20 December 2026 the same test, without its two GPU checks, also passed on a Xiaomi Pad 7 tablet (Snapdragon SM7675) in a shell process. The [sample app](../apps/android/README.md) runs the connector inside a packaged app on the same tablet.
 
 ## Build settings
 
