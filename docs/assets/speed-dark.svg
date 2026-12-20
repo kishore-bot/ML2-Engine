@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 530" role="img" aria-label="Reply speed of ML2 and llama.cpp in tokens per second. ML2 is faster in all seven cases. The numbers are in the benchmark tables." font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="960" height="530" rx="12" fill="#0d1117"/>
+<text x="28" y="40" font-size="20" font-weight="600" fill="#efefef">Reply speed, tokens per second</text>
+<rect x="28" y="58" width="12" height="12" rx="3" fill="#338ced"/><text x="47" y="69" font-size="14" fill="#efefef">ML2</text>
+<rect x="98" y="58" width="12" height="12" rx="3" fill="#e76624"/><text x="117" y="69" font-size="14" fill="#efefef">llama.cpp</text>
+<text x="28" y="128" font-size="15" font-weight="600" fill="#efefef">Qwen3 1.7B</text>
+<text x="236" y="128" font-size="14" text-anchor="end" fill="#9c9c9c">177 tokens</text>
+<path d="M250 104h411.2a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-411.2z" fill="#338ced"/>
+<text x="674.2" y="118" font-size="14" font-weight="600" fill="#efefef">29.0</text>
+<path d="M250 124h354.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-354.0z" fill="#e76624"/>
+<text x="617.0" y="138" font-size="14" font-weight="400" fill="#9c9c9c">25.0</text>
+<text x="236" y="184" font-size="14" text-anchor="end" fill="#9c9c9c">881 tokens</text>
+<path d="M250 160h365.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-365.4z" fill="#338ced"/>
+<text x="628.4" y="174" font-size="14" font-weight="600" fill="#efefef">25.8</text>
+<path d="M250 180h302.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-302.4z" fill="#e76624"/>
+<text x="565.4" y="194" font-size="14" font-weight="400" fill="#9c9c9c">21.4</text>
+<text x="236" y="240" font-size="14" text-anchor="end" fill="#9c9c9c">3,521 tokens</text>
+<path d="M250 216h263.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-263.8z" fill="#338ced"/>
+<text x="526.8" y="230" font-size="14" font-weight="600" fill="#efefef">18.7</text>
+<path d="M250 236h170.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-170.7z" fill="#e76624"/>
+<text x="433.7" y="250" font-size="14" font-weight="400" fill="#9c9c9c">12.2</text>
+<text x="236" y="296" font-size="14" text-anchor="end" fill="#9c9c9c">7,151 tokens</text>
+<path d="M250 272h177.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-177.8z" fill="#338ced"/>
+<text x="440.8" y="286" font-size="14" font-weight="600" fill="#efefef">12.7</text>
+<path d="M250 292h94.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-94.8z" fill="#e76624"/>
+<text x="357.8" y="306" font-size="14" font-weight="400" fill="#9c9c9c">6.9</text>
+<path d="M28 318H932" stroke="#30363d"/>
+<text x="28" y="352" font-size="15" font-weight="600" fill="#efefef">LFM2.5 1.2B</text>
+<text x="236" y="352" font-size="14" text-anchor="end" fill="#9c9c9c">922 tokens</text>
+<path d="M250 328h626.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-626.0z" fill="#338ced"/>
+<text x="889.0" y="342" font-size="14" font-weight="600" fill="#efefef">44</text>
+<path d="M250 348h525.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-525.8z" fill="#e76624"/>
+<text x="788.8" y="362" font-size="14" font-weight="400" fill="#9c9c9c">37</text>
+<path d="M28 374H932" stroke="#30363d"/>
+<text x="28" y="408" font-size="15" font-weight="600" fill="#efefef">4B model</text>
+<text x="236" y="408" font-size="14" text-anchor="end" fill="#9c9c9c">177 tokens</text>
+<path d="M250 384h176.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-176.4z" fill="#338ced"/>
+<text x="439.4" y="398" font-size="14" font-weight="600" fill="#efefef">12.6</text>
+<path d="M250 404h160.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-160.7z" fill="#e76624"/>
+<text x="423.7" y="418" font-size="14" font-weight="400" fill="#9c9c9c">11.5</text>
+<text x="236" y="464" font-size="14" text-anchor="end" fill="#9c9c9c">881 tokens</text>
+<path d="M250 440h160.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-160.7z" fill="#338ced"/>
+<text x="423.7" y="454" font-size="14" font-weight="600" fill="#efefef">11.5</text>
+<path d="M250 460h130.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-130.6z" fill="#e76624"/>
+<text x="393.6" y="474" font-size="14" font-weight="400" fill="#9c9c9c">9.4</text>
+<path d="M250 96V488" stroke="#30363d"/>
+<text x="28" y="516" font-size="13" fill="#9c9c9c">By prompt length. Xiaomi Pad 7, Q4_K_M models, guess-ahead off, 20 December 2026.</text></svg>

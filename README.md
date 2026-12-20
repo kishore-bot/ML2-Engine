@@ -1,10 +1,25 @@
 # ML2 Engine
 
-**A fast language model engine for Android ARM64 phones and tablets, written in Rust.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <img src="docs/assets/banner-light.svg" alt="ML2 Engine. Fast language models on Android ARM64, written in Rust">
+</picture>
 
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
-![Platform](https://img.shields.io/badge/platform-Android%20ARM64-green)
-![Rust](https://img.shields.io/badge/rust-1.100%2B-orange)
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-257de0" alt="Version 0.1.0"></a>
+  <img src="https://img.shields.io/badge/platform-Android%20ARM64-257de0" alt="Platform: Android ARM64">
+  <img src="https://img.shields.io/badge/rust-1.100%2B-257de0" alt="Rust 1.100 or later">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-257de0" alt="Licence: Apache 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#speed">Speed</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#use-it-in-an-app">Use it in an app</a> ·
+  <a href="#supported-models">Models</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 ML2 runs GGUF models on the CPU of an Android phone or tablet. It needs no llama.cpp, GPU driver or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
@@ -18,27 +33,34 @@ ML2 runs GGUF models on the CPU of an Android phone or tablet. It needs no llama
 
 Xiaomi Pad 7 tablet (Snapdragon SM7675), Q4_K_M models, against llama.cpp of 19 December 2026 at the fastest settings found for it.
 
-| Model | Prompt tokens | First token, ML2 | First token, llama.cpp | Reply, ML2 | Reply, llama.cpp |
-|---|---:|---:|---:|---:|---:|
-| Qwen3 1.7B | 177 | **1.09 s** | 1.34 s | **29.0 tok/s** | 25.0 tok/s |
-| Qwen3 1.7B | 3,521 | **32.9 s** | 41.2 s | **18.7 tok/s** | 12.2 tok/s |
-| LFM2.5 1.2B | 922 | **4.14 s** | 5.29 s | **44 tok/s** | 37 tok/s |
-| 4B model | 177 | **2.82 s** | 3.64 s | **12.6 tok/s** | 11.5 tok/s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
+  <img src="docs/assets/speed-light.svg" alt="Bar chart of reply speed in tokens per second. ML2 is faster than llama.cpp in all seven cases">
+</picture>
+
+The first token of the reply also arrives sooner:
+
+| Model | Prompt tokens | ML2 | llama.cpp |
+|---|---:|---:|---:|
+| Qwen3 1.7B | 177 | **1.09 s** | 1.34 s |
+| Qwen3 1.7B | 3,521 | **32.9 s** | 41.2 s |
+| LFM2.5 1.2B | 922 | **4.14 s** | 5.29 s |
+| 4B model | 177 | **2.82 s** | 3.64 s |
 
 This is one device. No phone has been compared with a current llama.cpp yet. See [all results and the method](docs/BENCHMARKS.md).
 
-## Supported models
-
-| | |
-|---|---|
-| Architectures | `qwen3`, `lfm2`, `llama` (tested with Qwen3, LFM2.5 and SmolLM2) |
-| Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
-| Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
-| Context | Up to 8,192 tokens |
-
-A file that asks for something the engine does not implement is rejected with a message.
-
 ## Quick start
+
+You need an ARM64 device with Android 11 or later and a [supported](#supported-models) GGUF file.
+
+**1. Get the program.** Download `ml2-0.1.0-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
+
+~~~sh
+tar xzf ml2-0.1.0-android-arm64-cli.tar.gz
+~~~
+
+<details>
+<summary>Or build it yourself</summary>
 
 Build on Linux or WSL with Rust 1.100 or later, the `aarch64-linux-android` target and NDK r30.
 
@@ -46,12 +68,15 @@ Build on Linux or WSL with Rust 1.100 or later, the `aarch64-linux-android` targ
 rustup target add aarch64-linux-android
 export ANDROID_NDK=/path/to/android-ndk-r30
 bash scripts/android-arm64.sh
+cp target/aarch64-linux-android/thin/ml2 .
 ~~~
 
-Copy the program and a model to the device and run it.
+</details>
+
+**2. Copy it to the device with a model and run it.**
 
 ~~~sh
-adb push target/aarch64-linux-android/thin/ml2 model.gguf /data/local/tmp/
+adb push ml2 model.gguf /data/local/tmp/
 adb shell
 cd /data/local/tmp && chmod +x ml2
 ./ml2 model.gguf chat "What is the capital of France?"
@@ -67,7 +92,30 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 | C and C++ | [C interface guide](docs/C_API.md) and [ml2.h](include/ml2.h) |
 | Rust | `ml2_runtime::Session`, with examples in the [session tests](crates/ml2-runtime/tests/session.rs) |
 
-## Project layout
+## Supported models
+
+| | |
+|---|---|
+| Architectures | `qwen3`, `lfm2`, `llama` (tested with Qwen3, LFM2.5 and SmolLM2) |
+| Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
+| Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
+| Context | Up to 8,192 tokens |
+
+A file that asks for something the engine does not implement is rejected with a message.
+
+## How it fits together
+
+~~~mermaid
+flowchart TD
+    CLI[Command line] --> RT
+    KT[Kotlin connector] --> FFI[C interface]
+    C[C and C++ apps] --> FFI
+    FFI --> RT[Runtime<br>sessions, sampling, guess-ahead]
+    RT --> HW[Hardware and policy<br>threads, heat, memory]
+    RT --> DEC[Decoder<br>tokenizer, layers, history]
+    DEC --> TEN[Tensor<br>GGUF reader, ARM kernels]
+    DEC -.experiment.-> GPU[Adreno GPU]
+~~~
 
 | Folder | Contents |
 |---|---|
@@ -84,9 +132,12 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md), [settings](docs/SETTINGS.md), [attention and history](docs/ATTENTION_KV.md)
-- [Benchmarks](docs/BENCHMARKS.md), [profile-guided builds](docs/ANDROID_PGO.md), [changelog](CHANGELOG.md)
-- Experiments: [Adreno runtime](docs/PHASE_66.md), [SmolLM2 on Adreno](docs/ADRENO_SMOL.md), [Hexagon runner](native/hexagon/README.md)
+| Topic | Read |
+|---|---|
+| Use | [Settings](docs/SETTINGS.md), [Kotlin connector](docs/ANDROID_CONNECTOR.md), [C interface](docs/C_API.md), [sample app](apps/android/README.md) |
+| Results | [Benchmarks and method](docs/BENCHMARKS.md), [changelog](CHANGELOG.md) |
+| Design | [Architecture](docs/ARCHITECTURE.md), [attention and history](docs/ATTENTION_KV.md), [profile-guided builds](docs/ANDROID_PGO.md) |
+| Experiments | [Adreno runtime](docs/ADRENO_RUNTIME.md), [SmolLM2 on Adreno](docs/ADRENO_SMOL.md), [Hexagon runner](native/hexagon/README.md), [Hexagon evidence bundle](docs/HTP_BUNDLE.md) |
 
 ## Checks
 
