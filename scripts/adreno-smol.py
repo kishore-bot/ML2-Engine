@@ -4,10 +4,27 @@ import json
 from pathlib import Path
 import re
 import runpy
+import shlex
+import subprocess
 
-BENCH = runpy.run_path(str(Path(__file__).with_name("phone-crossover.py")))
+GUARD = runpy.run_path(str(Path(__file__).with_name("sustain-arm.py")))
+META = GUARD["ARM"]["META"]
 PROMPT = "The capital of France is"
 ENGINES = ("adreno_smol", "rust-arm64", "ref-i8mm")
+
+
+def guarded(a, command, seconds, trial):
+    """Run one command on the phone under the thermal and battery watchdog."""
+    cmd = ["env", "ML2_CAPTURE_OUTPUT=1", "sh", "-c", GUARD["WATCH"], "guard",
+           str(seconds), *command]
+    proc = subprocess.run([a.adb, "-P", str(a.port), "-s", a.serial, "shell", "-T", shlex.join(cmd)],
+                          input=b"", capture_output=True, timeout=seconds+20)
+    lines = proc.stderr.decode("utf8", "replace").splitlines()
+    sensor = [line for line in lines if line.startswith(("sample ", "abort "))]
+    GUARD["device_samples"]("\n".join(sensor).encode(), trial)
+    if proc.returncode:
+        raise ValueError(f"exit {proc.returncode}: {lines[-5:]}")
+    return proc.stdout.replace(b"\r\n", b"\n"), lines
 
 
 def run(a, engine, count, verify=False):
@@ -23,7 +40,7 @@ def run(a, engine, count, verify=False):
         cmd = [binary, "run", model, PROMPT, "--fixed", "--runs", "1", "--top-k", "1",
                "--tokens", str(count), "--threads", "4", "--batch", "32", "--context", "1024"]
     t = {}
-    out, log = BENCH["guarded"](a, cmd, 120, t)
+    out, log = guarded(a, cmd, 120, t)
     result = dict(engine=engine, output=out.removesuffix(b"\n").decode("utf8"),
                   peak_status=max(s["thermal"] for s in t["samples"]),
                   max_deci_c=max(s["battery_deci_c"] for s in t["samples"]))
@@ -66,10 +83,10 @@ def main():
     p.add_argument("--remote", required=True)
     a = p.parse_args()
     files = [*ENGINES, "smol.gguf"]
-    raw, _ = BENCH["guarded"](a, ["sha256sum", *(a.remote+"/"+f for f in files)], 40, {})
+    raw, _ = guarded(a, ["sha256sum", *(a.remote+"/"+f for f in files)], 40, {})
     hashes = {Path(name).name: digest for digest, name in
               (line.split(maxsplit=1) for line in raw.decode().splitlines())}
-    if set(hashes) != set(files) or any(hashes[f] != BENCH["META"]["hashes"][f] for f in files[-2:]):
+    if set(hashes) != set(files) or any(hashes[f] != META["hashes"][f] for f in files[-2:]):
         raise ValueError("unexpected checkpoint or reference")
     check = run(a, "adreno_smol", 12, verify=True)
     full = run(a, "adreno_smol", 12)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 37. CPU only. Training is separate and always uses a real Android target.
+# CPU only. Training is separate and always uses a real Android target.
 set -euo pipefail
 [[ $# == 2 && ($1 == instrument || $1 == optimize) ]] || {
     echo "usage: bash scripts/android-pgo.sh instrument|optimize RUN_DIRECTORY" >&2

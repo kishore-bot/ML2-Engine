@@ -1,4 +1,4 @@
-"""Synthetic format fixtures for Phase 67. No QNN execution."""
+"""Synthetic format fixtures. No QNN execution."""
 import contextlib
 import hashlib
 import io

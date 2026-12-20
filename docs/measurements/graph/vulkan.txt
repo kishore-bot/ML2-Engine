@@ -1,6 +1,0 @@
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
-CPU fused=0 cooperative=0 generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=0 failures=0 elapsed=136.065083ms output=" Paris. Paris is the political, cultural"
-Vulkan cold fused=211 cooperative=210 generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=631 failures=0 elapsed=675.537422ms output=" Paris. Paris is the political, cultural"
-Vulkan bytes=50558760/134217728 cumulative uploads=120
-Vulkan warm fused=211 cooperative=210 generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=631 failures=0 elapsed=612.097214ms output=" Paris. Paris is the political, cultural"
-Vulkan bytes=50558760/134217728 cumulative uploads=120

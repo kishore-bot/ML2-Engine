@@ -1,4 +1,4 @@
-"""Phase 63. Guarded CPU endurance, capacity and shape trials on an authorized SM7635."""
+"""Guarded CPU endurance, capacity and shape trials on an authorized SM7635."""
 import argparse
 from bisect import bisect_right
 from hashlib import sha256

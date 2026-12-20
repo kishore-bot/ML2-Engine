@@ -1,5 +1,0 @@
-CPU q4k=0 q6k=0 fused=0 cooperative=0 generated=8 prefill=a2a31f10d2b7ce4c decode=2716a9197e96f41a calls=0 failures=0 elapsed=365.864196ms output=" Paris. It is the most populous"
-Vulkan cold q4k=57 q6k=29 fused=0 cooperative=43 generated=8 prefill=a2a31f10d2b7ce4c decode=2716a9197e96f41a calls=86 failures=0 elapsed=695.842352ms output=" Paris. It is the most populous"
-Vulkan bytes=130855872/134217728 cumulative uploads=12
-Vulkan warm q4k=57 q6k=29 fused=0 cooperative=43 generated=8 prefill=a2a31f10d2b7ce4c decode=2716a9197e96f41a calls=86 failures=0 elapsed=464.980431ms output=" Paris. It is the most populous"
-Vulkan bytes=130855872/134217728 cumulative uploads=12
