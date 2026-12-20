@@ -1,4 +1,4 @@
-//! Fixed-size metadata queries only. See docs/PHASE_66.md for the pinned UAPI.
+//! Fixed-size metadata queries only. See docs/ADRENO_RUNTIME.md for the pinned UAPI.
 use super::{DeviceInfo, Identity};
 
 const DEVICE_INFO: u32 = 1;

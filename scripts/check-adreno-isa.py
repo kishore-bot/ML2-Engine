@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 
 # Mesa f1ec46beaa6739fb15de953e6f4dc679b4e8c07f, src/freedreno/isa.
-# See docs/PHASE_66.md for the source links and reproduction commands.
+# See docs/ADRENO_RUNTIME.md for the source links and reproduction commands.
 PINS = {
     "ir3.xml": "6c10da025271d08b1eeee0339d4cc32b9a9e6d9e004c1380eefd5950544b61eb",
     "ir3-common.xml": "9d3883119c6128d759711d65aa59f564363d5a0fa47001de51fa09db4f201969",

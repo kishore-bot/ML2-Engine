@@ -1,4 +1,4 @@
-# Phase 66 — Custom Adreno compute runtime
+# Custom Adreno compute runtime
 
 **Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. The [SmolLM2 GPU experiment](ADRENO_SMOL.md) ran all 30 layers on the phone. Automatic routing remains on CPU.
 
