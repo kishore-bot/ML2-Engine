@@ -1,0 +1,37 @@
+name: Problem report
+description: A crash, a wrong reply or unexpectedly slow speed
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the full command and the messages from standard error.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device and processor
+      placeholder: Xiaomi Pad 7, Snapdragon SM7675, Android 16
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and number format
+      placeholder: Qwen3 1.7B, Q4_K_M
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ML2 version or commit
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: speed
+    attributes:
+      label: For speed problems
+      description: Prompt length, thread count, speed you measured and what you compared it with.

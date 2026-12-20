@@ -4,6 +4,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 
 ## Unreleased
 
+- New README with a banner, a speed chart and a diagram, and a contributor guide. `docs/PHASE_66.md` is now `docs/ADRENO_RUNTIME.md`.
 - Apache 2.0 licence, with a notice for the coefficients taken from ggml.
 - Sample Android app with a chat screen and a timed test, and measurements of what running inside an app costs.
 - The GPU command submission test (`checkAdrenoSubmission`) also accepts the Adreno 732. Shaders still run on the Adreno 810 only.
