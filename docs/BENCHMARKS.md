@@ -1,6 +1,6 @@
 # Benchmarks
 
-All numbers are from one phone: Xiaomi 2410CRP4CI, Snapdragon SM7675 (1 Cortex-X4, 4 Cortex-A720 and 3 Cortex-A520 cores), 20 December 2026. No other phone has been compared with a current llama.cpp.
+All numbers are from one tablet: Xiaomi Pad 7 (2410CRP4CI), Snapdragon SM7675 (1 Cortex-X4, 4 Cortex-A720 and 3 Cortex-A520 cores), 20 December 2026. No phone has been compared with a current llama.cpp.
 
 ## Against llama.cpp
 
@@ -32,7 +32,7 @@ Time for a whole program run that produces one word, with the model file read on
 
 ## Heat
 
-In a 40-minute run on a warm phone all 212 ML2 requests finished. There was no thermal warning and the battery stayed at or below 37 °C. The first token of the 177-token prompt took 1.6 to 1.7 s and replies ran at 25 to 26 tok/s throughout.
+In a 40-minute run on the warm tablet all 212 ML2 requests finished. There was no thermal warning and the battery stayed at or below 37 °C. The first token of the 177-token prompt took 1.6 to 1.7 s and replies ran at 25 to 26 tok/s throughout.
 
 ## Accuracy
 
