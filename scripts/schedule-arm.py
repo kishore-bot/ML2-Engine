@@ -1,4 +1,4 @@
-"""Phase 61. Fixed CPU comparisons on an authorized SM7635 with preinstalled files.
+"""Fixed CPU comparisons on an authorized SM7635 with preinstalled files.
 
 Compare individual settings or retest a chosen pair of widths against the
 OS-scheduled control. Each trial starts a process. --dry-run never calls adb.
@@ -16,7 +16,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 QUAL = runpy.run_path(str(ROOT / "scripts/qualify-arm.py"))
-META = json.loads((ROOT / "docs/measurements/arm57/run/meta.json").read_text(encoding="utf8"))
+META = json.loads((ROOT / "scripts/phone-cases.json").read_text(encoding="utf8"))
 COUNTS = {
     "smol": dict(short=4, memo=89, sequence=189),
     "lfm": dict(short=5, memo=87, sequence=151),

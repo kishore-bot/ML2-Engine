@@ -1,7 +1,0 @@
-load_ms=37210.91 sha256=7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5
-arm_config decode=0 gemm=0 cache=0 l1_bytes=0
-prompt_ids=[151644, 872, 198, 13048, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
-token_id=9707
-Hello
-Metrics { prompt_tokens: 13, generated: 1, ended: false, first_token: Some(74.223644443s), elapsed: 74.228156441s, workspace_bytes: 9420808, retained_bytes: 2498064640, weight_bytes_read: 2497280256, final_threads: 4, prefill: None, decode: None }
-repacked_bytes=0

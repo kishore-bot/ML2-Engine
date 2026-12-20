@@ -1,5 +1,0 @@
-CPU generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=0 failures=0 elapsed=112.843491ms output=" Paris. Paris is the political, cultural"
-Vulkan cold generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=1162 failures=0 elapsed=778.96605ms output=" Paris. Paris is the political, cultural"
-Vulkan bytes=54322392/134217728 cumulative uploads=166
-Vulkan warm generated=8 prefill=8092f4861cd35c37 decode=9cc3e2ed05dc7354 calls=1162 failures=0 elapsed=690.867139ms output=" Paris. Paris is the political, cultural"
-Vulkan bytes=54322392/134217728 cumulative uploads=166

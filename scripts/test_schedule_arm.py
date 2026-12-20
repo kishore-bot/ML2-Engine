@@ -1,4 +1,4 @@
-"""Offline tests of the Phase 61 scheduling and dispatch matrix."""
+"""Offline tests of the scheduling and dispatch matrix."""
 import argparse
 import contextlib
 import hashlib

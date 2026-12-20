@@ -1,4 +1,4 @@
-"""Phase 63 regression tests. Simulated sensors and timing, no adb."""
+"""Regression tests. Simulated sensors and timing, no adb."""
 import argparse
 import contextlib
 import copy

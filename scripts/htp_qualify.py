@@ -1,4 +1,4 @@
-"""Audit a pinned Phase 67 SmolLM2 evidence bundle. Never enable routing."""
+"""Audit a pinned SmolLM2 evidence bundle. Never enable routing."""
 import argparse
 from functools import lru_cache
 import hashlib
