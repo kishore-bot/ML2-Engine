@@ -171,8 +171,158 @@ pub(super) fn column_scores<const H: usize>(
     }
 }
 
+/// Whether stored FP16 keys and values are multiplied without widening them.
+/// Needs FP16 arithmetic, which every core with I8MM also has.
+pub(super) fn half() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_aarch64_feature_detected!("fp16")
+            && !ml_tensor::quant::arm_reference()
+            && std::env::var("ML2_ATTN_HALF").as_deref() != Ok("0")
+    })
+}
+
+/// FP32 to FP16, eight at a time. Too large values become infinite.
+pub(super) fn pack(src: &[f32], dst: &mut [u16]) {
+    assert!(src.len() == dst.len() && src.len().is_multiple_of(8));
+    for (x, out) in src.as_chunks::<8>().0.iter().zip(dst.as_chunks_mut().0) {
+        let out: &mut [u16; 8] = out;
+        // SAFETY: each pair of chunks holds eight values. ARM64 has NEON.
+        unsafe {
+            let (a, b) = (vld1q_f32(x.as_ptr()), vld1q_f32(x.as_ptr().add(4)));
+            let half: uint16x8_t;
+            asm!("fcvtn {h:v}.4h, {a:v}.4s", "fcvtn2 {h:v}.8h, {b:v}.4s",
+                 h = out(vreg) half, a = in(vreg) a, b = in(vreg) b,
+                 options(pure, nomem, nostack, preserves_flags));
+            vst1q_u16(out.as_mut_ptr(), half);
+        }
+    }
+}
+
+/// Both halves of an FP16 vector as FP32.
+#[inline(always)]
+unsafe fn widen(x: uint16x8_t) -> [float32x4_t; 2] {
+    let (low, high);
+    // SAFETY: register-only conversion that every ARM64 core has.
+    unsafe {
+        asm!("fcvtl {l:v}.4s, {x:v}.4h", "fcvtl2 {h:v}.4s, {x:v}.8h",
+             l = out(vreg) low, h = lateout(vreg) high, x = in(vreg) x,
+             options(pure, nomem, nostack, preserves_flags));
+    }
+    [low, high]
+}
+
+/// `column_scores` on FP16 heads and keys. Sixteen channels are summed in FP16
+/// and then added to an FP32 sum, which keeps the rounding error small. Values
+/// beyond FP16 give a score that is not finite.
+///
+/// # Safety
+/// The processor must support FP16 arithmetic.
+#[target_feature(enable = "fp16")]
+pub(super) unsafe fn half_scores<const H: usize>(
+    heads: [&[u16]; H],
+    cols: &[[u16; 16]],
+    out: &mut [[f32; 16]],
+) {
+    assert!(heads.iter().all(|h| h.len() == cols.len()) && out.len() == H);
+    assert!(cols.len().is_multiple_of(16));
+    // SAFETY: each head has one value per column, read eight at a time, and a
+    // column holds two vectors. The caller checked the processor.
+    unsafe {
+        let mut sums = [[vdupq_n_f32(0.); 4]; H];
+        for (c, chunk) in cols.as_chunks::<16>().0.iter().enumerate() {
+            let mut acc = [[vdupq_n_u16(0); 2]; H];
+            for (e, eight) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                let q = heads.map(|h| vld1q_u16(h.as_ptr().add(16 * c + 8 * e)));
+                macro_rules! channel {
+                    ($($lane:literal)*) => {$(
+                        let key = eight[$lane].as_ptr();
+                        let key = [vld1q_u16(key), vld1q_u16(key.add(8))];
+                        for (acc, &q) in acc.iter_mut().zip(&q) {
+                            for (a, &k) in acc.iter_mut().zip(&key) {
+                                asm!(concat!("fmla {a:v}.8h, {k:v}.8h, {q:v}.h[", $lane, "]"),
+                                     a = inout(vreg) *a, k = in(vreg) k, q = in(vreg_low16) q,
+                                     options(pure, nomem, nostack, preserves_flags));
+                            }
+                        }
+                    )*};
+                }
+                channel!(0 1 2 3 4 5 6 7);
+            }
+            for (sum, acc) in sums.iter_mut().zip(acc) {
+                let [a, b] = widen(acc[0]);
+                let [c, d] = widen(acc[1]);
+                for (sum, part) in sum.iter_mut().zip([a, b, c, d]) {
+                    *sum = vaddq_f32(*sum, part);
+                }
+            }
+        }
+        for (out, sum) in out.iter_mut().zip(sums) {
+            for (i, a) in sum.into_iter().enumerate() {
+                vst1q_f32(out.as_mut_ptr().add(4 * i), a);
+            }
+        }
+    }
+}
+
+/// `accumulate_page` on FP16 values. The weights of the page are divided by
+/// their sum `mass` first, so that they fit FP16. The page is then added to the
+/// FP32 row in one step, times `mass`.
+///
+/// # Safety
+/// The processor must support FP16 arithmetic.
+#[target_feature(enable = "fp16")]
+pub(super) unsafe fn half_accumulate(
+    row: &mut [f32],
+    values: &[u16],
+    weights: &[f32; 16],
+    mass: f32,
+) {
+    let d = row.len();
+    assert!(matches!(d, 64 | 128) && values.len() <= 16 * d && values.len().is_multiple_of(d));
+    let part = mass.recip();
+    let mut small = [0u16; 16];
+    pack(&weights.map(|w| w * part), &mut small);
+    // SAFETY: 64 channels are eight FP16 vectors, inside one row of values and
+    // one chunk of `row`. The caller checked the processor.
+    unsafe {
+        for (j, dst) in row.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let mut acc = [vdupq_n_u16(0); 8];
+            for (v, &w) in values.chunks_exact(d).zip(&small) {
+                let (p, w) = (v.as_ptr().add(64 * j), vdupq_n_u16(w));
+                for (i, a) in acc.iter_mut().enumerate() {
+                    asm!("fmla {a:v}.8h, {v:v}.8h, {w:v}.8h", a = inout(vreg) *a,
+                         v = in(vreg) vld1q_u16(p.add(8 * i)), w = in(vreg) w,
+                         options(pure, nomem, nostack, preserves_flags));
+                }
+            }
+            for (i, a) in acc.into_iter().enumerate() {
+                for (k, part) in widen(a).into_iter().enumerate() {
+                    let p = dst.as_mut_ptr().add(8 * i + 4 * k);
+                    vst1q_f32(p, vfmaq_n_f32(vld1q_f32(p), part, mass));
+                }
+            }
+        }
+    }
+}
+
 /// Scale the scores in use and return the highest, None if one is not finite.
 pub(super) fn peak(scores: &mut [f32], scale: f32) -> Option<f32> {
+    if let Ok(scores) = <&mut [f32; 16]>::try_from(&mut *scores) {
+        // SAFETY: the array holds four complete vectors. ARM64 has NEON. The
+        // highest magnitude is NaN if any score is.
+        unsafe {
+            let mut high = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut size = vdupq_n_f32(0.);
+            for lane in scores.as_chunks_mut::<4>().0 {
+                let s = vmulq_n_f32(vld1q_f32(lane.as_ptr()), scale);
+                high = vmaxq_f32(high, s);
+                size = vmaxq_f32(size, vabsq_f32(s));
+                vst1q_f32(lane.as_mut_ptr(), s);
+            }
+            return vmaxvq_f32(size).is_finite().then_some(vmaxvq_f32(high));
+        }
+    }
     let (mut peak, mut finite) = (f32::NEG_INFINITY, true);
     for s in scores {
         *s *= scale;
@@ -478,6 +628,87 @@ mod tests {
         assert_eq!(s[..3], [1., 0., 0.]);
         for bad in [f32::INFINITY, f32::NAN] {
             assert!(peak(&mut [1., bad, 0.], 1.).is_none());
+        }
+    }
+
+    #[test]
+    fn half_kernels_stay_close_to_wide_math() {
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            return;
+        }
+        for d in [64, 128] {
+            let wave = |i: usize, f: f32| ((i as f32) * f).sin() * 6.;
+            let mut cols = [[0u16; 16]; 128];
+            for (c, col) in cols.iter_mut().enumerate() {
+                let keys: [f32; 16] = std::array::from_fn(|t| wave(c * 5 + t * 131, 0.37));
+                pack(&keys, col);
+            }
+            let wide: [Vec<f32>; 4] =
+                std::array::from_fn(|h| (0..d).map(|i| wave(i * 3 + h * 77, 0.53)).collect());
+            let heads = wide.clone().map(|h| {
+                let mut out = vec![0; d];
+                pack(&h, &mut out);
+                out
+            });
+            let mut four = [[0f32; 16]; 4];
+            // SAFETY: the processor was checked above.
+            unsafe { half_scores(heads.each_ref().map(Vec::as_slice), &cols[..d], &mut four) };
+            for (h, got) in heads.iter().zip(&four) {
+                let mut one = [[0f32; 16]];
+                // SAFETY: as above.
+                unsafe { half_scores([h], &cols[..d], &mut one) };
+                assert_eq!(one[0].map(f32::to_bits), got.map(f32::to_bits));
+                for (t, &got) in got.iter().enumerate() {
+                    let pairs = h.iter().zip(&cols[..d]);
+                    let (mut sum, mut size) = (0f64, 0f64);
+                    for (&q, k) in pairs {
+                        let x = f64::from(super::super::unpack(q))
+                            * f64::from(super::super::unpack(k[t]));
+                        sum += x;
+                        size += x.abs();
+                    }
+                    assert!((f64::from(got) - sum).abs() < size * 1e-3, "{got} {sum}");
+                }
+            }
+            for count in 1..=16 {
+                let values: Vec<f32> = (0..count * d).map(|i| wave(i, 0.11)).collect();
+                let mut half = vec![0; values.len()];
+                pack(&values, &mut half);
+                // Far apart and far below the smallest FP16 number.
+                let weights: [f32; 16] = std::array::from_fn(|i| {
+                    if i < count {
+                        1e-30 * (-(i as f32)).exp()
+                    } else {
+                        0.
+                    }
+                });
+                let mass = weights.iter().sum();
+                let mut got = vec![0f32; d];
+                // SAFETY: as above.
+                unsafe { half_accumulate(&mut got, &half, &weights, mass) };
+                for (j, &got) in got.iter().enumerate() {
+                    let (mut sum, mut size) = (0f64, 0f64);
+                    for t in 0..count {
+                        let x = f64::from(weights[t]) * f64::from(values[t * d + j]);
+                        sum += x;
+                        size += x.abs();
+                    }
+                    assert!(
+                        (f64::from(got) - sum).abs() < size * 2e-3 + 1e-36,
+                        "{got} {sum}"
+                    );
+                }
+            }
+        }
+        // Beyond FP16 in the head, and beyond it only in the sum.
+        let (mut big, mut large) = ([0u16; 64], [0u16; 64]);
+        pack(&[70000.; 64], &mut big);
+        pack(&[200.; 64], &mut large);
+        for head in [&big, &large] {
+            let mut out = [[0f32; 16]];
+            // SAFETY: as above.
+            unsafe { half_scores([head], &[[large[0]; 16]; 64], &mut out) };
+            assert!(peak(&mut out[0], 1.).is_none());
         }
     }
 
