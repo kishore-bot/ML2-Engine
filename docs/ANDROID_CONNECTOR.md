@@ -38,7 +38,7 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
 
 ## Optional Adreno access check
 
-Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result includes `access`, `osError`, `modelLabel` and optional `identity`. When `access` is `UNVERIFIED`, inspect `identity?.chipId?.toString(16)`, `identity?.compatibility` and both property errors. This diagnostic requires no model session and leaves model settings unchanged. See the [Adreno notes](PHASE_66.md) for details.
+Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result includes `access`, `osError`, `modelLabel` and optional `identity`. When `access` is `UNVERIFIED`, inspect `identity?.chipId?.toString(16)`, `identity?.compatibility` and both property errors. This diagnostic requires no model session and leaves model settings unchanged. See the [Adreno notes](ADRENO_RUNTIME.md) for details.
 
 Use `Ml2Model.checkAdrenoSubmission()` on a worker only when explicitly testing GPU access. This separate call opens the device for writing. It requests two temporary allocations, a context and one fixed command. `AdrenoSubmission.MarkerVerified` returns the raw chip ID and timestamp after readback and cleanup. `AdrenoSubmission.Failed` returns the stage and optional OS error. The timestamp wait requests two seconds and driver teardown may take longer. This check does not execute shaders or change model routing.
 

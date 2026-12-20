@@ -8,4 +8,4 @@
 
 The engine itself is Rust and runs on the CPU. See the [architecture](../docs/ARCHITECTURE.md).
 
-`bash scripts/verify-arm-phone.sh` builds the Android programs, including the [Adreno experiment](../docs/PHASE_66.md), and runs the ARM tests in an emulator. It never uses a phone.
+`bash scripts/verify-arm-phone.sh` builds the Android programs, including the [Adreno experiment](../docs/ADRENO_RUNTIME.md), and runs the ARM tests in an emulator. It never uses a phone.

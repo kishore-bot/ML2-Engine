@@ -1,6 +1,6 @@
 # SmolLM2 on Adreno 810
 
-On 17 December 2026 the Nothing Phone (3a) Pro executed the complete SmolLM2 135M Instruct forward graph through KGSL. This is an opt-in Android ARM64 shell experiment. The default engine stays on CPU. The [device report](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/measurements/sm7635-1217/adreno-smol.json) includes binary and checkpoint hashes, generated IDs, times, temperature and verification results. The [KGSL notes](PHASE_66.md) identify the tested phone, firmware and earlier shader diagnostics.
+On 17 December 2026 the Nothing Phone (3a) Pro executed the complete SmolLM2 135M Instruct forward graph through KGSL. This is an opt-in Android ARM64 shell experiment. The default engine stays on CPU. The [device report](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/measurements/sm7635-1217/adreno-smol.json) includes binary and checkpoint hashes, generated IDs, times, temperature and verification results. The [KGSL notes](ADRENO_RUNTIME.md) identify the tested phone, firmware and earlier shader diagnostics.
 
 ## What ran on the phone
 

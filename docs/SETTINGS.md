@@ -35,7 +35,7 @@ The defaults are the fastest settings measured. The environment variables below 
 
 ## Choosing the processor
 
-`ML2_BACKEND=cpu` is the default. `auto` also uses the CPU and can reuse a saved CPU profile: `ML2_BACKEND=auto ML2_CALIBRATE=1` measures one, saves it in the private folder named by `ML2_ROUTE_CACHE` and exits without a reply. `adreno` returns an error, because the [GPU experiment](PHASE_66.md) runs as a separate program.
+`ML2_BACKEND=cpu` is the default. `auto` also uses the CPU and can reuse a saved CPU profile: `ML2_BACKEND=auto ML2_CALIBRATE=1` measures one, saves it in the private folder named by `ML2_ROUTE_CACHE` and exits without a reply. `adreno` returns an error, because the [GPU experiment](ADRENO_RUNTIME.md) runs as a separate program.
 
 ## SmolLM2 Hexagon
 
