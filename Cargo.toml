@@ -6,6 +6,7 @@ members = ["crates/ml2-hardware", "crates/ml2-tensor", "crates/ml2-policy", "cra
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "Apache-2.0"
 
 [profile.release]
 codegen-units = 1
