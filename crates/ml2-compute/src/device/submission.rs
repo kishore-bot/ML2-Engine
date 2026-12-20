@@ -1,4 +1,4 @@
-//! Fixed SM7635 KGSL diagnostics. No caller-supplied command buffers.
+//! Fixed KGSL diagnostics for known chips. No caller-supplied command buffers.
 use super::{Identity, ShaderCheck, Stage, Submission, SubmissionError};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
@@ -11,11 +11,41 @@ pub(crate) use android::resident::run_smol;
 
 type Result<T> = std::result::Result<T, SubmissionError>;
 const ADRENO_810: u32 = 0x4401_0000;
+// Mesa lists this ID as an A7xx part. The driver calls it Adreno 732.
+const ADRENO_732: u32 = 0x4303_0b00;
 const READ_ONLY: u32 = 1 << 24;
 const GUARD: u32 = 0xa55a_9669;
 const MARKER: u32 = 0x324c_4d21;
 const WAIT_MS: u32 = 2000;
 const CONTEXT_FLAGS: u32 = 0x52; // NO_GMEM_ALLOC | PREAMBLE | PER_CONTEXT_TS
+
+/// What a chip may run here. The encoder and the dispatch registers are A8xx
+/// only, so an A7xx chip gets the marker, which is one command processor write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    Marker,
+    Shaders,
+}
+
+fn reach(chip_id: u32) -> Option<Reach> {
+    match chip_id {
+        ADRENO_810 => Some(Reach::Shaders),
+        ADRENO_732 => Some(Reach::Marker),
+        _ => None,
+    }
+}
+
+/// The chip ID, if this chip and driver version are known to allow `wanted`.
+fn admit(identity: Identity, wanted: Reach) -> Result<u32> {
+    let info = identity.info.map_err(|e| error(Stage::Identity, e))?;
+    let version = identity
+        .compatibility
+        .map_err(|e| error(Stage::Identity, e))?;
+    if reach(info.chip_id) < Some(wanted) || version[..2] != [3, 14] {
+        return Err(error(Stage::Identity, 0));
+    }
+    Ok(info.chip_id)
+}
 
 fn error(stage: Stage, errno: i32) -> SubmissionError {
     SubmissionError {
@@ -113,14 +143,8 @@ fn mapped<D: Driver, T>(
 }
 
 fn run(d: &impl Driver, kernel: Option<ShaderCheck>) -> Result<Submission> {
-    let identity = d.identity();
-    let info = identity.info.map_err(|e| error(Stage::Identity, e))?;
-    let version = identity
-        .compatibility
-        .map_err(|e| error(Stage::Identity, e))?;
-    if info.chip_id != ADRENO_810 || version[..2] != [3, 14] {
-        return Err(error(Stage::Identity, 0));
-    }
+    let wanted = kernel.map_or(Reach::Marker, |_| Reach::Shaders);
+    let chip_id = admit(d.identity(), wanted)?;
     mapped(d, 0, d.page(), None, |out, data| {
         mapped(d, READ_ONLY, d.page(), Some(out), |ib, code| {
             let test = kernel.map(|k| shader::prepare(k, ib, out)).transpose()?;
@@ -156,10 +180,7 @@ fn run(d: &impl Driver, kernel: Option<ShaderCheck>) -> Result<Submission> {
                         return Err(error(Stage::Readback, 0));
                     }
                 }
-                Ok(Submission {
-                    chip_id: info.chip_id,
-                    timestamp,
-                })
+                Ok(Submission { chip_id, timestamp })
             });
             // Detach the context before either buffer can be released, even on
             // a timeout or an ambiguous submission error. Never resubmit.

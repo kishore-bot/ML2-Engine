@@ -143,12 +143,7 @@ pub(crate) fn run_smol(
     trace: bool,
 ) -> std::result::Result<Run, String> {
     let d = open().map_err(|e| format!("{e:?}"))?;
-    let identity = d.identity();
-    if !matches!(identity.info,Ok(i) if i.chip_id==ADRENO_810)
-        || !matches!(identity.compatibility, Ok([3, 14, _, _]))
-    {
-        return Err("unsupported Adreno identity".into());
-    }
+    admit(d.identity(), Reach::Shaders).map_err(|_| "unsupported Adreno identity")?;
     let size = (model.bytes() as u64).next_multiple_of(d.page);
     if size > 560 * 1024 * 1024 || size == 0 {
         return Err("arena exceeds budget".into());

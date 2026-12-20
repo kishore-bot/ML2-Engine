@@ -12,6 +12,7 @@ struct Fake {
     duplicate_id: bool,
     duplicate_address: bool,
     clear_flags: u32,
+    chip: Option<u32>,
 }
 
 impl Fake {
@@ -37,7 +38,7 @@ impl Driver for Fake {
                 chip_id: if self.fail == Some(Stage::Identity) {
                     0x4405_0000
                 } else {
-                    ADRENO_810
+                    self.chip.unwrap_or(ADRENO_810)
                 },
             }),
             compatibility: Ok([3, 14, 3, 1]),
@@ -199,6 +200,56 @@ fn submission_orders_visibility_and_release() {
             "free_data"
         ]
     );
+}
+
+#[test]
+fn an_a7xx_chip_gets_the_marker_and_never_a_shader() {
+    let fake = |chip| Fake {
+        chip: Some(chip),
+        ..Default::default()
+    };
+    assert_eq!(
+        run(&fake(ADRENO_732), None).map(|s| s.chip_id),
+        Ok(ADRENO_732)
+    );
+    for (chip, kernel) in [
+        (ADRENO_732, Some(ShaderCheck::Vector)),
+        (ADRENO_732, Some(ShaderCheck::Attention)),
+        (ADRENO_732 + 1, None),
+        (ADRENO_810 + 1, None),
+    ] {
+        let d = fake(chip);
+        assert_eq!(run(&d, kernel), Err(error(Stage::Identity, 0)));
+        assert_eq!(*d.calls.borrow(), ["identity"]);
+    }
+}
+
+#[test]
+fn only_the_verified_driver_and_chip_reach_the_shaders() {
+    let identity = |chip_id, compatibility| Identity {
+        info: Ok(DeviceInfo {
+            device_id: 1,
+            chip_id,
+        }),
+        compatibility,
+    };
+    let refused = |errno| Err(error(Stage::Identity, errno));
+    let driver = Ok([3, 14, 3, 1]);
+    assert_eq!(
+        admit(identity(ADRENO_810, driver), Reach::Shaders),
+        Ok(ADRENO_810)
+    );
+    assert_eq!(
+        admit(identity(ADRENO_732, driver), Reach::Shaders),
+        refused(0)
+    );
+    for chip in [ADRENO_810, ADRENO_732] {
+        assert_eq!(
+            admit(identity(chip, Ok([3, 15, 3, 1])), Reach::Marker),
+            refused(0)
+        );
+        assert_eq!(admit(identity(chip, Err(13)), Reach::Marker), refused(13));
+    }
 }
 
 #[test]
