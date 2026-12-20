@@ -1,8 +1,8 @@
 [package]
 name = "ml2-decoder"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 ml-tensor = { package="ml2-tensor", path="../ml2-tensor" }
@@ -14,14 +14,8 @@ ml2-compute = { path = "../ml2-compute", optional = true, features = ["smol"] }
 
 [features]
 ablation = []
-native-math = ["dep:cc"]
-native-q6 = ["ml-tensor/native-q6"]
-native-q4 = ["ml-tensor/native-q4"]
 adreno-smol = ["dep:ml2-compute"]
 
 [[example]]
 name = "adreno_smol"
 required-features = ["adreno-smol"]
-
-[build-dependencies]
-cc = { version = "1", optional = true }

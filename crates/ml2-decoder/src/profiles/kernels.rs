@@ -1,39 +1,16 @@
 //! Checked row kernels. The portable implementation defines rounding order.
-#[cfg(ml2_c_math)]
-unsafe extern "C" {
-    fn ml2_rms_f32(x: *const f32, weights: *const f32, out: *mut f32, n: usize, eps: f32);
-    fn ml2_conv3_f32(
-        abc: *const f32,
-        kernel: *const f32,
-        old: *mut f32,
-        last: *mut f32,
-        out: *mut f32,
-        n: usize,
-    );
-}
 
 pub(super) fn rms(input: Option<&[f32]>, out: &mut [f32], weights: &[f32], eps: f32) {
     assert!(!out.is_empty() && weights.len() == out.len());
     assert!(input.is_none_or(|x| x.len() == out.len()));
-    #[cfg(ml2_c_math)]
-    {
-        let dst = out.as_mut_ptr();
-        let src = input.map_or(dst.cast_const(), <[f32]>::as_ptr);
-        // SAFETY: n valid elements per buffer. The C loop explicitly supports
-        // input == output, and weights cannot overlap a mutable slice.
-        unsafe { ml2_rms_f32(src, weights.as_ptr(), dst, out.len(), eps) };
-    }
-    #[cfg(not(ml2_c_math))]
-    {
-        let scale = super::norm_scale(input.unwrap_or(out), eps);
-        if let Some(x) = input {
-            for ((y, v), a) in out.iter_mut().zip(x).zip(weights) {
-                *y = *v * scale * a;
-            }
-        } else {
-            for (y, a) in out.iter_mut().zip(weights) {
-                *y = *y * scale * a;
-            }
+    let scale = super::norm_scale(input.unwrap_or(out), eps);
+    if let Some(x) = input {
+        for ((y, v), a) in out.iter_mut().zip(x).zip(weights) {
+            *y = *v * scale * a;
+        }
+    } else {
+        for (y, a) in out.iter_mut().zip(weights) {
+            *y = *y * scale * a;
         }
     }
 }
@@ -49,25 +26,10 @@ pub(super) fn conv3(
     if n == 0 || old.len() != n || last.len() != n || abc.len() != 3 * n || kernel.len() != 3 * n {
         return Err("invalid three-tap convolution shape".into());
     }
-    #[cfg(ml2_c_math)]
-    // SAFETY: the checked shapes cover every tap and channel. All writes
-    // go to disjoint exclusive slices. Neither pointer nor state escapes.
-    unsafe {
-        ml2_conv3_f32(
-            abc.as_ptr(),
-            kernel.as_ptr(),
-            old.as_mut_ptr(),
-            last.as_mut_ptr(),
-            out.as_mut_ptr(),
-            n,
-        );
-    }
-    #[cfg(not(ml2_c_math))]
     conv3_reference(abc, kernel, old, last, out);
     Ok(())
 }
 
-#[cfg(any(not(ml2_c_math), test))]
 fn conv3_reference(
     abc: &[f32],
     kernel: &[f32],
