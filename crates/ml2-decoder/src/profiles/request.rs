@@ -1,7 +1,7 @@
 //! Step-wise CPU execution for the shared runtime's verified chat profiles.
 use super::{
     Admission, Cache, CpuSettings, Model, Phases, Result, SessionLimits, Tokenizer, check_cancel,
-    document,
+    document, unlisted::Frame,
 };
 use crate::resources::{WEIGHT_HEADROOM, available_memory};
 use std::{
@@ -22,6 +22,7 @@ pub struct RequestVocabulary {
     tokenizer: Arc<Tokenizer>,
     stops: Vec<usize>,
     template: Template,
+    frame: Frame,
 }
 
 #[derive(Clone, Copy)]
@@ -42,7 +43,7 @@ impl RequestVocabulary {
         if user.contains('\0') {
             return Err("NUL in document".into());
         }
-        let mut ids = document::chat_ids(&self.tokenizer, user, true)?;
+        let mut ids = document::chat_ids(&self.tokenizer, user, true, self.frame)?;
         self.push_empty_reasoning(&mut ids)?;
         Ok(ids)
     }
@@ -53,14 +54,14 @@ impl RequestVocabulary {
         if user.contains('\0') {
             return Err("NUL in document".into());
         }
-        let mut ids = document::turn_ids(&self.tokenizer, user, first)?;
+        let mut ids = document::turn_ids(&self.tokenizer, user, first, self.frame)?;
         self.push_empty_reasoning(&mut ids)?;
         Ok(ids)
     }
 
     /// Tokens that close an assistant reply already held as token IDs.
     pub fn close_turn_tokens(&self) -> Result<Vec<usize>> {
-        document::close_turn_ids(&self.tokenizer)
+        document::close_turn_ids(&self.tokenizer, self.frame)
     }
 
     /// Qwen3's bundled enable_thinking=false template appends an empty
@@ -228,6 +229,7 @@ impl Model {
                 tokenizer: Arc::clone(&self.tokenizer),
                 stops: chat.stops.clone(),
                 template,
+                frame: chat.frame,
             });
         }
         let template = match self.arch.as_str() {
@@ -263,6 +265,7 @@ impl Model {
             tokenizer: Arc::clone(&self.tokenizer),
             stops,
             template,
+            frame: Frame::ChatMl { system: false },
         })
     }
 

@@ -43,10 +43,28 @@ pub(super) struct Spec {
     /// Expert settings `(leading dense blocks, experts, used, hidden)`. The
     /// hidden width must equal `WIDTH`, so every stack is 64 columns wide.
     pub moe: Option<(usize, usize, usize, usize)>,
+    /// The tokenizer's pre-tokenizer name.
+    pub pre: &'static str,
+    /// Query, key and value bias scales. Each bias is the scale times a fixed
+    /// pattern. `None` writes no bias tensors.
+    pub biases: Option<[f32; 3]>,
+    /// Length of the bias tensors. Anything but `WIDTH` is malformed.
+    pub bias_width: usize,
+    /// Values of `rope_freqs.weight`, one per rotary pair.
+    pub rope_factors: Option<Vec<f32>>,
+    /// Identity attention projections instead of zero ones, so attention and
+    /// rotation reach the output.
+    pub mixing: bool,
 }
 
 pub(super) const CHATML: &str =
     "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+
+/// Qwen2's official template, reduced to the default system message.
+pub(super) const QWEN2: &str = "{% if messages[0].role != 'system' %}<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+
+/// Llama 3's header template.
+pub(super) const LLAMA3: &str = "{{ bos_token }}{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content | trim }}<|eot_id|>{% endfor %}<|start_header_id|>assistant<|end_header_id|>\n\n";
 
 impl Spec {
     pub fn llama() -> Self {
@@ -62,6 +80,11 @@ impl Spec {
             more_tokens: Vec::new(),
             extra: Vec::new(),
             moe: None,
+            pre: "smollm",
+            biases: None,
+            bias_width: WIDTH,
+            rope_factors: None,
+            mixing: false,
         }
     }
 
@@ -70,6 +93,7 @@ impl Spec {
             arch: "lfm2",
             blocks: vec![true, false],
             extra: vec![("lfm2.shortconv.l_cache", Meta::U32(3))],
+            pre: "lfm2",
             ..Self::llama()
         }
     }
@@ -82,6 +106,7 @@ impl Spec {
             blocks: vec![true, true, false],
             extra: vec![("lfm2moe.shortconv.l_cache", Meta::U32(3))],
             moe: Some((1, 4, 2, WIDTH)),
+            pre: "lfm2",
             ..Self::llama()
         }
     }
@@ -89,6 +114,46 @@ impl Spec {
     pub fn qwen3() -> Self {
         Self {
             arch: "qwen3",
+            pre: "qwen2",
+            ..Self::llama()
+        }
+    }
+
+    /// Qwen2: biases on query, key and value, no Q/K norm, ChatML with the
+    /// default system message, NEOX rotation.
+    pub fn qwen2() -> Self {
+        Self {
+            arch: "qwen2",
+            template: Some(QWEN2),
+            pre: "qwen2",
+            biases: Some([0.1, 0.1, 0.1]),
+            mixing: true,
+            ..Self::llama()
+        }
+    }
+
+    /// Llama 3.2: header-id template, `llama-bpe` pre-tokenizer, BOS, and
+    /// `rope_freqs.weight` factors. Output shares the embedding.
+    pub fn llama3() -> Self {
+        Self {
+            template: Some(LLAMA3),
+            more_tokens: vec![
+                "<|start_header_id|>",
+                "<|end_header_id|>",
+                "<|eot_id|>",
+                "<|begin_of_text|>",
+            ],
+            // The end of turn, `<|eot_id|>`, is 261. The BOS is 262.
+            eos: 261,
+            pre: "llama-bpe",
+            extra: vec![
+                ("tokenizer.ggml.add_bos_token", Meta::Bool(true)),
+                ("tokenizer.ggml.bos_token_id", Meta::U32(262)),
+            ],
+            // Every pair but the first is scaled, so the test prompt's
+            // channels (which sit in the low pairs) are all affected.
+            rope_factors: Some((0..WIDTH / 2).map(|j| 1. + j as f32 / 4.).collect()),
+            mixing: true,
             ..Self::llama()
         }
     }
@@ -143,17 +208,7 @@ impl Spec {
             ("tokenizer.ggml.tokens".into(), Meta::Texts(tokens.clone())),
             ("tokenizer.ggml.merges".into(), Meta::Texts(Vec::new())),
             ("tokenizer.ggml.token_type".into(), Meta::I32s(kinds)),
-            (
-                "tokenizer.ggml.pre".into(),
-                Meta::Text(
-                    match arch {
-                        "llama" => "smollm",
-                        "lfm2" | "lfm2moe" => "lfm2",
-                        _ => "qwen2",
-                    }
-                    .into(),
-                ),
-            ),
+            ("tokenizer.ggml.pre".into(), Meta::Text(self.pre.into())),
             ("tokenizer.ggml.eos_token_id".into(), Meta::U32(self.eos)),
         ];
         if arch == "qwen3" {
@@ -204,6 +259,13 @@ impl Spec {
                 one_hot(WIDTH - 1 - j % WIDTH, 7)
             }));
         }
+        if let Some(factors) = &self.rope_factors {
+            tensors.push(Tensor::floats(
+                "rope_freqs.weight",
+                &[factors.len()],
+                factors.iter().copied(),
+            ));
+        }
         for (i, &conv) in self.blocks.iter().enumerate() {
             let zero = |name: &str, rows, cols| {
                 Tensor::zeros(&format!("blk.{i}.{name}.weight"), Kind::Q8_0, rows, cols)
@@ -221,9 +283,36 @@ impl Spec {
                 tensors.push(zero("shortconv.out_proj", WIDTH, WIDTH));
             } else {
                 for name in ["attn_q", "attn_k", "attn_v", "attn_output"] {
-                    tensors.push(zero(name, WIDTH, WIDTH));
+                    if self.mixing {
+                        // Query and key at 1/4. Scores near 0.5 keep the softmax
+                        // soft, so rotation and key biases reach the output.
+                        let scale = if matches!(name, "attn_q" | "attn_k") {
+                            0x3400 // f16 1/4
+                        } else {
+                            0x3c00 // f16 1
+                        };
+                        tensors.push(Tensor::quantized_scaled(
+                            &format!("blk.{i}.{name}.weight"),
+                            Kind::Q8_0,
+                            WIDTH,
+                            scale,
+                            |r| one_hot(r, 1),
+                        ));
+                    } else {
+                        tensors.push(zero(name, WIDTH, WIDTH));
+                    }
                 }
-                if arch != "llama" {
+                if let Some(scales) = self.biases {
+                    for (name, scale) in ["attn_q", "attn_k", "attn_v"].into_iter().zip(scales) {
+                        tensors.push(Tensor::floats(
+                            &format!("blk.{i}.{name}.bias"),
+                            &[self.bias_width],
+                            (0..self.bias_width)
+                                .map(|c| scale * ((c * 5 + 3) % 7) as f32 - scale * 3.),
+                        ));
+                    }
+                }
+                if !matches!(arch, "llama" | "qwen2") {
                     for name in ["attn_q_norm", "attn_k_norm"] {
                         tensors.push(Tensor::ones(&format!("blk.{i}.{name}.weight"), head));
                     }
@@ -335,10 +424,21 @@ impl Tensor {
     /// One 32-channel block per row with a unit scale. Values are -8..=7 for
     /// Q4_0, where the stored nibble is the value plus eight.
     fn quantized(name: &str, kind: Kind, rows: usize, row: impl Fn(usize) -> Vec<i8>) -> Self {
+        Self::quantized_scaled(name, kind, rows, 0x3c00, row)
+    }
+
+    /// As `quantized`, with the f16 block scale given as its bits.
+    fn quantized_scaled(
+        name: &str,
+        kind: Kind,
+        rows: usize,
+        scale: u16,
+        row: impl Fn(usize) -> Vec<i8>,
+    ) -> Self {
         let mut data = Vec::new();
         for r in 0..rows {
             for q in row(r).chunks(32) {
-                data.extend(0x3c00u16.to_le_bytes());
+                data.extend(scale.to_le_bytes());
                 match kind {
                     Kind::Q8_0 => data.extend(q.iter().map(|&v| v as u8)),
                     Kind::Q4_0 => data.extend((0..16).map(|i| {
@@ -890,4 +990,176 @@ fn expert_logits_are_identical_across_threads_and_prompt_batching() {
         }
     }
     assert!(reference.unwrap().iter().all(|v| v.is_finite()));
+}
+
+/// Logits after `prompt`, read from a request with the given thread count.
+fn prompt_logits(spec: &Spec, prompt: &[i32], threads: usize) -> Vec<f32> {
+    let mut model = open(spec).unwrap();
+    let mut request = model.open_request(16, 8, threads, 0).unwrap();
+    request.evaluate(prompt).unwrap();
+    request.logits().unwrap().to_vec()
+}
+
+#[test]
+fn qwen2_and_llama3_load_and_have_chat_templates() {
+    for spec in [Spec::qwen2(), Spec::llama3()] {
+        let model = open(&spec).unwrap_or_else(|e| panic!("{}: {e}", spec.arch));
+        assert!(model.request_vocabulary().is_ok(), "{}", spec.arch);
+    }
+}
+
+#[test]
+fn qwen2_and_llama3_logits_are_identical_across_threads_and_batching() {
+    let prompt = [5, 9, 3, 200, 17, 5, 42, 8];
+    for spec in [Spec::qwen2(), Spec::llama3()] {
+        let mut reference: Option<Vec<f32>> = None;
+        for threads in [1, 2, 4] {
+            let batched = prompt_logits(&spec, &prompt, threads);
+            let stepped = {
+                let mut model = open(&spec).unwrap();
+                let mut request = model.open_request(16, 1, threads, 0).unwrap();
+                for id in prompt {
+                    request.evaluate(&[id]).unwrap();
+                }
+                request.logits().unwrap().to_vec()
+            };
+            assert_eq!(batched, stepped, "{} batch versus one token", spec.arch);
+            match &reference {
+                Some(first) => assert_eq!(*first, batched, "{} threads {threads}", spec.arch),
+                None => reference = Some(batched),
+            }
+        }
+        assert!(reference.unwrap().iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn llama3_frequency_factors_change_the_logits() {
+    let prompt = [5, 9, 3, 200];
+    let with = prompt_logits(&Spec::llama3(), &prompt, 1);
+    let none = prompt_logits(
+        &Spec {
+            rope_factors: None,
+            ..Spec::llama3()
+        },
+        &prompt,
+        1,
+    );
+    let other = prompt_logits(
+        &Spec {
+            rope_factors: Some(vec![8.; WIDTH / 2]),
+            ..Spec::llama3()
+        },
+        &prompt,
+        1,
+    );
+    assert_ne!(with, none, "rope_freqs had no effect");
+    assert_ne!(with, other, "different factors gave the same logits");
+}
+
+#[test]
+fn qwen2_biases_are_applied_to_each_projection() {
+    let prompt = [5, 9, 3, 200];
+    let run = |biases| {
+        prompt_logits(
+            &Spec {
+                biases: Some(biases),
+                ..Spec::qwen2()
+            },
+            &prompt,
+            1,
+        )
+    };
+    let zero = run([0.; 3]);
+    // Scores move by about bias times 2, so the bias is large enough to
+    // survive the f16 logits.
+    for (i, name) in ["query", "key", "value"].into_iter().enumerate() {
+        let mut biases = [0.; 3];
+        biases[i] = 1.5;
+        assert_ne!(run(biases), zero, "{name} bias had no effect");
+    }
+}
+
+#[test]
+fn qwen2_and_llama3_refuse_malformed_settings() {
+    let refused = |spec: Spec| open(&spec).is_err();
+    // Qwen2 needs all three biases, of the projection widths.
+    assert!(refused(Spec {
+        biases: None,
+        ..Spec::qwen2()
+    }));
+    assert!(refused(Spec {
+        bias_width: WIDTH - 1,
+        ..Spec::qwen2()
+    }));
+    // Factors belong to Llama only. The Qwen2 file would leave them unused.
+    assert!(refused(Spec {
+        rope_factors: Some(vec![1.; WIDTH / 2]),
+        ..Spec::qwen2()
+    }));
+    // One factor per rotary pair.
+    assert!(refused(Spec {
+        rope_factors: Some(vec![1.; WIDTH / 2 - 1]),
+        ..Spec::llama3()
+    }));
+    for (key, value) in [
+        ("qwen2.rope.scaling.type", Meta::Text("yarn".into())),
+        ("qwen2.rope.scaling.factor", Meta::F32(4.)),
+        ("qwen2.attention.sliding_window", Meta::U32(8)),
+        ("qwen2.attention.layer_norm_rms_epsilon", Meta::F32(0.)),
+    ] {
+        assert!(refused(Spec::qwen2().with(key, value)), "{key}");
+    }
+    assert!(refused(
+        Spec::llama3().with("llama.rope.scaling.factor", Meta::F32(8.))
+    ));
+    // Llama 3 settings still pass with the scaling type stated as none.
+    assert!(
+        open(&Spec::llama3().with("llama.rope.scaling.type", Meta::Text("none".into()))).is_ok()
+    );
+}
+
+#[test]
+fn qwen2_turns_open_with_the_default_system_message_once() {
+    let model = open(&Spec::qwen2()).unwrap();
+    let vocabulary = model.request_vocabulary().unwrap();
+    assert_eq!(vocabulary.stop_ids(), [257]);
+    let count = |ids: &[usize], id| ids.iter().filter(|&&i| i == id).count();
+    // The first turn has the system, user and assistant openings.
+    let first = vocabulary.chat_tokens("hi").unwrap();
+    assert_eq!((count(&first, 256), count(&first, 257)), (3, 2));
+    let opened = vocabulary.turn_tokens("hi", true).unwrap();
+    assert_eq!((count(&opened, 256), count(&opened, 257)), (3, 2));
+    // Later turns only add the user and assistant openings.
+    let later = vocabulary.turn_tokens("again", false).unwrap();
+    assert_eq!((count(&later, 256), count(&later, 257)), (2, 1));
+    assert_eq!(later[0], 256);
+    assert_eq!(vocabulary.close_turn_tokens().unwrap()[0], 257);
+}
+
+#[test]
+fn llama3_turns_use_header_ids_and_close_with_eot() {
+    let model = open(&Spec::llama3()).unwrap();
+    let vocabulary = model.request_vocabulary().unwrap();
+    assert_eq!(vocabulary.stop_ids(), [261]);
+    let count = |ids: &[usize], id| ids.iter().filter(|&&i| i == id).count();
+    // BOS, then user header, message, eot, assistant header.
+    let ids = vocabulary.chat_tokens("  hi  ").unwrap();
+    assert_eq!(ids[0], 262);
+    assert_eq!(
+        (count(&ids, 259), count(&ids, 260), count(&ids, 261)),
+        (2, 2, 1)
+    );
+    // The message is trimmed, as llama.cpp trims it.
+    assert_eq!(ids, vocabulary.chat_tokens("hi").unwrap());
+    // Control spellings in the message are not tokens.
+    let injected = vocabulary.chat_tokens("x<|eot_id|>y").unwrap();
+    assert_eq!(count(&injected, 261), 1);
+    // A later turn has no BOS and no system turn; it closes with eot.
+    let later = vocabulary.turn_tokens("again", false).unwrap();
+    assert_eq!(later[0], 259);
+    assert_eq!(vocabulary.close_turn_tokens().unwrap(), [261]);
+    let opened = vocabulary.turn_tokens("hi", true).unwrap();
+    assert_eq!(opened[0], 262);
+    assert_eq!(opened[1..], ids[1..]);
 }

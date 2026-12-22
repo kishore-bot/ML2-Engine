@@ -136,6 +136,8 @@ impl Tokenizer {
         let pattern=match meta.get("tokenizer.ggml.pre"){
             Some(Value::Text("smollm"))=>Regex::new(r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+"),
             Some(Value::Text("qwen2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"),
+            // Digits in groups of up to three. `\s+(?!\S)` is applied in split_words.
+            Some(Value::Text("llama-bpe"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"),
             Some(Value::Text("lfm2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"), _=>return Err("unsupported tokenizer".into())}.map_err(|e|e.to_string())?;
         // GGUF token types: 2 unknown, 3 control, 4 user-defined.
         let types = header
@@ -491,5 +493,57 @@ mod tests {
             let t = tokenizer(pre, &[("  ", 1)]);
             assert_eq!(t.encode("  1").unwrap()[0] == 256, pre == "smollm");
         }
+    }
+
+    /// llama.cpp's vocabulary vectors. `ML2_VOCAB_DIR` holds
+    /// `ggml-vocab-{qwen2,llama-bpe}.gguf` with their `.inp` and `.out` files.
+    #[test]
+    #[ignore = "needs ML2_VOCAB_DIR with llama.cpp ggml-vocab files"]
+    fn llama_cpp_vocab_vectors_match() {
+        let Some(dir) = std::env::var_os("ML2_VOCAB_DIR") else {
+            return;
+        };
+        for name in ["qwen2", "llama-bpe"] {
+            let path = std::path::Path::new(&dir).join(format!("ggml-vocab-{name}.gguf"));
+            let bytes = std::fs::read(&path).unwrap();
+            let header = ml_tensor::gguf::Header::parse(&bytes).unwrap();
+            let tokenizer = Tokenizer::load(&header).unwrap();
+            let inputs = std::fs::read_to_string(format!("{}.inp", path.display())).unwrap();
+            let expected = std::fs::read_to_string(format!("{}.out", path.display())).unwrap();
+            // As in llama.cpp, a separator at the very end adds no empty test.
+            let mut texts: Vec<&str> = inputs.split("\n__ggml_vocab_test__\n").collect();
+            if texts.last() == Some(&"") {
+                texts.pop();
+            }
+            let lines: Vec<&str> = expected.lines().collect();
+            assert_eq!(texts.len(), lines.len(), "{name}: test count");
+            let mut failed = 0;
+            for (text, line) in texts.iter().zip(&lines) {
+                let want: Vec<usize> = line
+                    .split_whitespace()
+                    .map(|n| n.parse().unwrap())
+                    .collect();
+                let got = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    tokenizer.encode_part(text, false).unwrap()
+                };
+                if got != want {
+                    failed += 1;
+                    if failed <= 3 {
+                        eprintln!("{name}: {text:?}\n  want {want:?}\n  got  {got:?}");
+                    }
+                }
+            }
+            assert_eq!(failed, 0, "{name}: {failed} vectors differ");
+        }
+    }
+
+    #[test]
+    fn llama_bpe_groups_digits_by_three_and_qwen2_by_one() {
+        let grouped = tokenizer("llama-bpe", &[]);
+        assert_eq!(grouped.pattern.find("1234567").unwrap().as_str(), "123");
+        let single = tokenizer("qwen2", &[]);
+        assert_eq!(single.pattern.find("1234567").unwrap().as_str(), "1");
     }
 }

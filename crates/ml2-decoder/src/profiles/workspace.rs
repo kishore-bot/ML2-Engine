@@ -56,19 +56,33 @@ pub(super) struct Workspace {
 
 /// Preserve the original f32 recurrence and pairing, sharing sin/cos
 /// between every query and key head at the same token position.
-pub(super) fn append_angles(out: &mut Vec<(f32, f32)>, head: usize, pos: usize, inc: f32) {
+/// `factors` divides each pair's angle, as the llama3 `rope_freqs` tensor
+/// does. Without it the angles are the plain RoPE angles.
+pub(super) fn append_angles(
+    out: &mut Vec<(f32, f32)>,
+    head: usize,
+    pos: usize,
+    inc: f32,
+    factors: Option<&[f32]>,
+) {
     let mut angle = pos as f32;
-    for _ in 0..head / 2 {
-        out.push(angle.sin_cos());
+    for j in 0..head / 2 {
+        let a = match factors {
+            Some(f) => angle / f[j],
+            None => angle,
+        };
+        out.push(a.sin_cos());
         angle *= inc;
     }
 }
+/// `split` pairs element `j` with `j + half` (NEOX). Otherwise neighbors pair.
 pub(super) fn rotate(
     x: &mut [f32],
     weights: Option<&[f32]>,
     eps: f32,
     angles: &[(f32, f32)],
     fused: bool,
+    split: bool,
 ) {
     let half = angles.len();
     for head in x.chunks_exact_mut(2 * half) {
@@ -76,10 +90,10 @@ pub(super) fn rotate(
             super::norm(head, w, eps);
         }
         for (j, &(s, c)) in angles.iter().enumerate() {
-            let (a, b) = if weights.is_none() {
-                (2 * j, 2 * j + 1)
-            } else {
+            let (a, b) = if split {
                 (j, j + half)
+            } else {
+                (2 * j, 2 * j + 1)
             };
             let (left, right) = (head[a], head[b]);
             // The x86 reference contracts the first product in each pair.
@@ -198,13 +212,23 @@ mod tests {
     }
 
     #[test]
+    fn rope_factors_divide_only_their_pair() {
+        let (mut plain, mut scaled) = (Vec::new(), Vec::new());
+        append_angles(&mut plain, 8, 3, 0.5, None);
+        append_angles(&mut scaled, 8, 3, 0.5, Some(&[2., 1., 1., 1.]));
+        // Pair 0 is halved. The unit factors leave the others bit-identical.
+        assert_eq!(scaled[0], (1.5f32).sin_cos());
+        assert_eq!(plain[1..], scaled[1..]);
+    }
+
+    #[test]
     fn shared_angles_preserve_per_head_recurrence() {
         let inc = 10000_f32.powf(-2. / 8.);
         let mut table = Vec::new();
         let norm_weights = [0.75; 8];
         for pos in [0, 1, 113, 8191] {
             table.clear();
-            append_angles(&mut table, 8, pos, inc);
+            append_angles(&mut table, 8, pos, inc, None);
             for weights in [None, Some(norm_weights.as_slice())] {
                 let mut actual: Vec<_> = (0..24).map(|i| i as f32 * 0.3 - 1.).collect();
                 let mut expected = actual.clone();
@@ -224,7 +248,7 @@ mod tests {
                         (head[a], head[b]) = (head[a] * c - head[b] * s, head[a] * s + head[b] * c);
                     }
                 }
-                rotate(&mut actual, weights, 1e-5, &table, false);
+                rotate(&mut actual, weights, 1e-5, &table, false, weights.is_some());
                 assert!(
                     actual
                         .iter()

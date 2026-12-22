@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 pub(super) fn arch(m: &HashMap<&str, Value<'_>>) -> Option<&'static str> {
     match m.get("general.architecture") {
-        Some(Value::Text(name)) => ["qwen3", "lfm2", "lfm2moe", "llama"]
+        Some(Value::Text(name)) => ["qwen3", "qwen2", "lfm2", "lfm2moe", "llama"]
             .into_iter()
             .find(|known| known == name),
         _ => None,
@@ -90,29 +90,60 @@ pub(super) fn metadata(
     Ok(())
 }
 
-/// How an unlisted file frames a chat turn. Only ChatML is implemented, and
-/// the file must say it uses it.
+/// The turn layout an unlisted file uses. The file's template must say which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Frame {
+    /// `<|im_start|>role` ... `<|im_end|>`. `system` adds the Qwen2 default
+    /// system message to the first turn.
+    ChatMl { system: bool },
+    /// `<|start_header_id|>role<|end_header_id|>` ... `<|eot_id|>` (Llama 3).
+    Llama3,
+}
+
+/// The default system message of the official Qwen2 template.
+pub(super) const QWEN2_SYSTEM: &str =
+    "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// How an unlisted file frames a chat turn. The file must name the layout.
 pub(super) struct Chat {
     /// Every token that ends a reply, from the file's own metadata.
     pub stops: Vec<usize>,
     /// The `<think>` and `</think>` ids when the template has a thinking turn.
     pub thinking: Option<(usize, usize)>,
+    pub frame: Frame,
 }
 
 pub(super) fn chat(m: &HashMap<&str, Value<'_>>, tokenizer: &Tokenizer) -> Result<Option<Chat>> {
     let Some(Value::Text(template)) = m.get("tokenizer.chat_template") else {
         return Ok(None);
     };
-    if !template.contains("<|im_start|>") || !template.contains("<|im_end|>") {
-        return Ok(None);
-    }
-    let (Ok(_), Ok(end)) = (
-        tokenizer.control_id("<|im_start|>"),
-        tokenizer.control_id("<|im_end|>"),
-    ) else {
+    let (frame, primary) = if template.contains("<|im_start|>") && template.contains("<|im_end|>") {
+        let Ok(end) = tokenizer.control_id("<|im_end|>") else {
+            return Ok(None);
+        };
+        if tokenizer.control_id("<|im_start|>").is_err() {
+            return Ok(None);
+        }
+        let frame = Frame::ChatMl {
+            system: template.contains(QWEN2_SYSTEM),
+        };
+        (frame, end)
+    } else if template.contains("<|start_header_id|>")
+        && template.contains("<|end_header_id|>")
+        && template.contains("<|eot_id|>")
+    {
+        let (Ok(_), Ok(_), Ok(eot)) = (
+            tokenizer.control_id("<|start_header_id|>"),
+            tokenizer.control_id("<|end_header_id|>"),
+            tokenizer.control_id("<|eot_id|>"),
+        ) else {
+            return Ok(None);
+        };
+        (Frame::Llama3, eot)
+    } else {
         return Ok(None);
     };
-    let mut stops = vec![end];
+    let mut stops = vec![primary];
     for key in [
         "tokenizer.ggml.eos_token_id",
         "tokenizer.ggml.eot_token_id",
@@ -139,7 +170,11 @@ pub(super) fn chat(m: &HashMap<&str, Value<'_>>, tokenizer: &Tokenizer) -> Resul
         (true, Ok(open), Ok(close)) => Some((open, close)),
         _ => None,
     };
-    Ok(Some(Chat { stops, thinking }))
+    Ok(Some(Chat {
+        stops,
+        thinking,
+        frame,
+    }))
 }
 
 /// The dot kernels read quantized rows only.
@@ -260,10 +295,27 @@ pub(super) fn shapes(
                     check(vector(q, head) && vector(k, head), "attention norm")?;
                     used += 2;
                 }
+                if let Some(bias) = a.bias {
+                    let [q, k, v] = bias;
+                    check(
+                        vector(q, a.query.rows)
+                            && vector(k, a.key.rows)
+                            && vector(v, a.value.rows)
+                            && bias.iter().all(|s| s.kind == Kind::F32),
+                        "attention bias",
+                    )?;
+                    used += 3;
+                }
             }
         }
     }
-    // A bias or rope table would land here.
+    if let Some(factors) = plan.rope_freqs {
+        check(
+            vector(factors, head / 2) && factors.kind == Kind::F32,
+            "rope factors",
+        )?;
+        used += 1;
+    }
     if used != tensors {
         return Err(format!(
             "model has {tensors} tensors but the decoder uses {used}"
