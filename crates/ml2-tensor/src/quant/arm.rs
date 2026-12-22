@@ -341,6 +341,7 @@ pub(super) unsafe fn affine<const W: usize>(row: &[[u8; W]], x: &[Block]) -> f32
 }
 
 pub(super) mod pack;
+pub(crate) mod q8;
 pub(super) mod tile;
 
 #[inline(always)]
