@@ -2,6 +2,8 @@
 use crate::{cpu::decode_half, gguf::Kind};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod arm;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) use arm::q8 as neon_q8;
 mod extra;
 pub mod fill;
 mod narrow;
