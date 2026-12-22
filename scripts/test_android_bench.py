@@ -15,6 +15,11 @@ from unittest.mock import patch
 bench = runpy.run_path(str(Path(__file__).with_name("android-bench.py")))
 
 
+def state_text(battery=300, cpu=40000, scaling=2000, status="Thermal Status: 0"):
+    return (f"battery={battery}\nzone=cpu-0-0-usr {cpu}\nzone=battery 99000\n"
+            f"policy=policy0 {scaling} 2000\npolicy=policy4 3000 3000\n{status}\n")
+
+
 class AndroidBench(unittest.TestCase):
     def setUp(self):
         self.args = argparse.Namespace(tokens=8, threads=2, cutoff=42, matrix=True, profile=False, ablate_arm=False, isolate=None,
@@ -111,9 +116,16 @@ class AndroidBench(unittest.TestCase):
     def test_simulated_ablation_driver(self):
         argv = ["android-bench.py", "--serial", "fake", "--model", "/m", "--ml2", "/ml2",
                 "--reference", "/ref", "--prompt", "a test", "--tokens", "8", "--ablate-arm"]
+        probes = []
+
         def simulated_adb(cmd, **kwargs):
             if "ro.soc.model" in cmd[-1]:
                 return subprocess.CompletedProcess(cmd, 0, b"soc=SM7635\n")
+            if cmd[-1] == bench["PROBE"]:
+                probes.append(1)
+                # Every second probe follows a run. Cap the clocks after the first run.
+                return subprocess.CompletedProcess(cmd, 0, state_text(
+                    scaling=1500 if len(probes) == 2 else 2000).encode())
             args = shlex.split(cmd[-1])
             self.assertEqual(args[:5], ["sh", "-c", bench["GUARD"], "guard", "420"])
             if "/ref" in args:
@@ -131,18 +143,74 @@ class AndroidBench(unittest.TestCase):
                     log = log.replace("elapsed: 9ms", "elapsed: 5.5ms")
             return subprocess.CompletedProcess(cmd, 0, b"hello\n", log.encode())
 
-        output = io.StringIO()
+        output, errors = io.StringIO(), io.StringIO()
         with patch.object(sys, "argv", argv), patch.object(subprocess, "run", simulated_adb), \
-             contextlib.redirect_stdout(output):
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             bench["main"]()
         result = json.loads(output.getvalue())
         self.assertEqual(len(result["trials"]), 81)
+        self.assertEqual(len(probes), 162)
+        self.assertEqual([r["throttled"] for r in result["trials"][:2]], [True, False])
+        self.assertEqual(sum(c["throttled"] for c in result["thermal"].values()), 1)
+        self.assertEqual(result["config"]["cool_battery"], 35)
+        self.assertIn("throttled: round 1", errors.getvalue())
         self.assertTrue(result["arm"]["balanced_rotation"])
         self.assertEqual(result["arm"]["cache_measurement"], "available")
         effects = result["arm"]["paired_effects"]
         self.assertEqual(effects["arm-decode"]["control"], "split1-multi1")
         self.assertEqual(effects["arm-decode"]["decode_gain_pct"], 100)
         self.assertEqual(effects["split0-multi1"]["control"], "split0-multi0")
+
+    def test_parse_state(self):
+        state = bench["parse_state"](state_text(cpu=41500).replace("\n", "\r\n"))
+        self.assertEqual((state["battery_c"], state["cpu_max_c"], state["thermal_status"]), (30, 41.5, 0))
+        self.assertEqual(state["policies"]["policy4"], dict(scaling_max_freq=3000, cpuinfo_max_freq=3000))
+        text = "battery=\nzone=CPU-therm 44\nzone=cpu-off -273000\nzone=cpu-x 0\nzone=cpu-y\npolicy=policy0  2000\n"
+        state = bench["parse_state"](text)
+        self.assertEqual(state, dict(battery_c=None, cpu_max_c=44, thermal_status=None, policies={}))
+
+    def test_throttle_detection(self):
+        for scaling, expected in [(2000, False), (1999, True)]:
+            self.assertIs(bench["throttled"](bench["parse_state"](state_text(scaling=scaling))), expected)
+        self.assertIsNone(bench["throttled"](bench["parse_state"]("battery=300")))
+
+    def wait(self, texts, timeout=20):
+        self.now, self.sleeps = 100.0, []
+        args = argparse.Namespace(cool_battery=35, cool_cpu=45, cool_timeout=timeout, cool_poll=5)
+        states = iter(texts)
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            return bench["wait_cool"](args, lambda _: bench["parse_state"](next(states)),
+                                      lambda: self.now, sleep)
+
+    def test_wait_until_cool(self):
+        self.assertEqual(self.wait([state_text()])[1:], (0, True))
+        self.assertEqual(self.sleeps, [])
+        hot = [state_text(battery=350), state_text(cpu=45000), state_text()]
+        self.assertEqual(self.wait(hot)[1:], (10, True))
+        # No CPU zones: the battery alone decides.
+        state, _, cooled = self.wait(["battery=300"])
+        self.assertTrue(cooled)
+        self.assertIsNone(state["cpu_max_c"])
+
+    def test_wait_timeout_and_missing_battery(self):
+        self.assertEqual(self.wait([state_text(battery=400)] * 4, timeout=12)[1:], (12, False))
+        self.assertEqual(self.sleeps, [5, 5, 2])
+        self.assertEqual(self.wait([state_text(battery=400)], timeout=0)[1:], (0, False))
+        with self.assertRaises(RuntimeError):
+            self.wait(["zone=cpu-0 40000"])
+
+    def test_probe_script_runs_in_sh(self):
+        stub = ("timeout() { case $3 in battery) echo '  temperature: 312';; "
+                "*) echo 'Thermal Status: 2';; esac; }\n")
+        job = subprocess.run(["sh", "-c", stub + bench["PROBE"]], capture_output=True, timeout=30)
+        self.assertEqual(job.returncode, 0)
+        state = bench["parse_state"](job.stdout.decode())
+        self.assertEqual((state["battery_c"], state["thermal_status"]), (31.2, 2))
 
     def test_ablation_mode_disallows_manual_overrides(self):
         argv = ["android-bench.py", "--serial", "fake", "--model", "/m", "--ml2", "/ml2",

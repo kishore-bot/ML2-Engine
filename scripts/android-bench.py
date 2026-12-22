@@ -7,6 +7,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import time
 
 
 # Keep the guard on Android even if the ADB link drops. No remote files.
@@ -149,6 +150,82 @@ def run(engine, args):
     return parse(engine, result.stdout, result.stderr, args)
 
 
+# Read-only snapshot. An unreadable file must not fail the probe.
+PROBE = r"""
+echo "battery=$(timeout 3 dumpsys battery 2>/dev/null | awk '/^[[:space:]]*temperature:/ {print $2}')"
+for z in /sys/class/thermal/thermal_zone*; do
+    echo "zone=$(cat "$z/type" 2>/dev/null) $(cat "$z/temp" 2>/dev/null)"
+done
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    echo "policy=${p##*/} $(cat "$p/scaling_max_freq" 2>/dev/null) $(cat "$p/cpuinfo_max_freq" 2>/dev/null)"
+done
+timeout 3 dumpsys thermalservice 2>/dev/null | grep '^Thermal Status:'
+true
+"""
+
+
+def parse_state(text):
+    """Temperatures in C, clock limits in kHz. None means not readable."""
+    battery = status = None
+    zones, policies = {}, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if m := re.fullmatch(r"battery=(\d+)", line):
+            battery = int(m[1]) / 10 or None
+        elif m := re.fullmatch(r"zone=(\S*cpu\S*) (\d+)", line, re.I):
+            # Usually millidegrees, some kernels report whole degrees.
+            value = int(m[2]) / (1000 if int(m[2]) >= 1000 else 1)
+            if 0 < value < 150:
+                zones[m[1]] = max(value, zones.get(m[1], 0))
+        elif m := re.fullmatch(r"policy=(policy\d+) (\d+) (\d+)", line):
+            policies[m[1]] = dict(scaling_max_freq=int(m[2]), cpuinfo_max_freq=int(m[3]))
+        elif m := re.fullmatch(r"Thermal Status: (\d+)", line):
+            status = int(m[1])
+    return dict(battery_c=battery, cpu_max_c=max(zones.values(), default=None),
+                thermal_status=status, policies=policies)
+
+
+def probe(args):
+    result = subprocess.run([args.adb, "-s", args.serial, "shell", "-T", PROBE],
+                            capture_output=True, timeout=30, check=True)
+    return parse_state(result.stdout.decode("utf-8", "replace"))
+
+
+def throttled(state):
+    """True if any policy is capped, None if no policy was readable."""
+    limits = state["policies"].values()
+    if not limits:
+        return None
+    return any(p["scaling_max_freq"] < p["cpuinfo_max_freq"] for p in limits)
+
+
+def wait_cool(args, read, clock, sleep):
+    """Poll until cool. Returns the last snapshot, seconds waited and success."""
+    start = clock()
+    while True:
+        state = read(args)
+        battery, cpu = state["battery_c"], state["cpu_max_c"]
+        if battery is None:
+            raise RuntimeError("invalid battery telemetry")
+        # Without CPU zones only the battery can be checked.
+        cool = battery < args.cool_battery and (cpu is None or cpu < args.cool_cpu)
+        waited = clock() - start
+        if cool or waited >= args.cool_timeout:
+            print(f"cooldown: waited {waited:.0f} s, battery {battery} C, CPU {cpu} C"
+                  + ("" if cool else ", NOT cool, running anyway"), file=sys.stderr)
+            return state, round(waited, 1), cool
+        sleep(min(args.cool_poll, args.cool_timeout - waited))
+
+
+def thermal_summary(rows):
+    return {case: dict(runs=len(group),
+                       throttled=sum(r["throttled"] is True for r in group),
+                       unknown=sum(r["throttled"] is None for r in group),
+                       not_cooled=sum(not r["cooled"] for r in group))
+            for case in sorted({r["case"] for r in rows})
+            for group in [[r for r in rows if r["case"] == case]]}
+
+
 def schedule(args):
     if args.isolate:
         cases = [(name, "ml2", True, True) for name in ("current", "without-" + args.isolate)]
@@ -240,7 +317,17 @@ def main():
     p.add_argument("--adb", default="adb")
     for name, default in dict(tokens=16, threads=2, batch=32, context=512, runs=None, cutoff=42).items():
         p.add_argument("--" + name, type=int, default=default)
+    p.add_argument("--cool-battery", type=float,
+                   help="wait for battery below this many C before each run (default 35, or the cutoff if lower)")
+    p.add_argument("--cool-cpu", type=float, default=45, help="wait for CPU thermal zones below this many C")
+    p.add_argument("--cool-timeout", type=float, default=600,
+                   help="longest wait in seconds, then run anyway and mark it (0 never waits)")
+    p.add_argument("--cool-poll", type=float, default=5, help="seconds between temperature reads")
     a = p.parse_args()
+    if a.cool_battery is None:
+        a.cool_battery = min(35, a.cutoff)
+    if not (a.cool_battery > 0 and a.cool_cpu > 0 and a.cool_timeout >= 0 and a.cool_poll > 0):
+        p.error("cooldown limits and poll must be positive, timeout not negative")
     if a.runs is None:
         a.runs = len(ARM_CASES) + 1 if a.ablate_arm else (6 if a.isolate else 4)
     if a.isolate:
@@ -263,7 +350,13 @@ def main():
     ml2_identity = None
     rows = []
     for pair, name, engine, trial in schedule(a):
+        before, waited, cooled = wait_cool(trial, probe, time.monotonic, time.sleep)
         row = run(engine, trial)
+        after = probe(trial)
+        row.update(cool_wait_s=waited, cooled=cooled, state_before=before, state_after=after,
+                   throttled=throttled(after))
+        if row["throttled"]:
+            print(f"throttled: round {pair} ({name}) ended with capped clocks", file=sys.stderr)
         if a.isolate == "attention" and row["prompt_tokens"] <= 2048:
             raise ValueError("prompt too short for parallel attention comparison")
         if engine == "ml2":
@@ -280,7 +373,8 @@ def main():
                    for k in ("load_ms", "ttft_ms", "elapsed_ms", "post_first_tokens_s")}
                for e in sorted({r["case"] for r in rows})}
     config = {k: v for k, v in vars(a).items() if k not in ("prompt", "serial", "adb")}
-    report = dict(hardware=device, config=config, trials=rows, medians=medians)
+    report = dict(hardware=device, config=config, trials=rows, medians=medians,
+                  thermal=thermal_summary(rows))
     if a.ablate_arm:
         report["arm"] = arm_summary(rows, medians)
     print(json.dumps(report, indent=2))
