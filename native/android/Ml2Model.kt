@@ -25,6 +25,8 @@ data class DeviceCondition(val thermalStatus: Int? = null, val powerSaver: Boole
 }
 
 enum class Mode(internal val code: Int) { COMPLETE(0), CHAT(1) }
+/** Actions of [Ml2Model.beginConversation], [Ml2Model.endConversation] and [Ml2Model.sendTurn]. */
+private enum class ConversationAction(val code: Int) { BEGIN(0), END(1), TURN(2) }
 
 enum class AdrenoAccess { UNSUPPORTED_PLATFORM, MISSING, DENIED, OPEN_FAILED, UNVERIFIED }
 data class KgslVersion(val driverMajor: UInt, val driverMinor: UInt, val deviceMajor: UInt, val deviceMinor: UInt)
@@ -101,6 +103,7 @@ private object Native {
     external fun preparePrefix(handle: Long, id: Long, mode: Int, text: ByteArray,
                                path: ByteArray): Int
     external fun setPrefixReuse(handle: Long, enabled: Boolean): Int
+    external fun conversation(handle: Long, id: Long, action: Int, limit: Int, text: ByteArray): Int
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
     external fun cancel(handle: Long, id: Long): Int
@@ -208,6 +211,34 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         val id = lastId + 1
         checkStatus(Native.preparePrefix(handle, id, mode.code, shared.encodeToByteArray(),
                                          path.encodeToByteArray()))
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /**
+     * Start a multi-turn chat with an empty transcript. Starting again discards
+     * the old transcript. Ends with Event.Finished and no text. Turns need an open chat.
+     */
+    @Synchronized fun beginConversation(): Long = conversationJob(ConversationAction.BEGIN, 1, ByteArray(0))
+
+    /** Discard the transcript and its saved state. Ends with Event.Finished and no text. */
+    @Synchronized fun endConversation(): Long = conversationJob(ConversationAction.END, 1, ByteArray(0))
+
+    /**
+     * Send [message] as the next user turn of the open chat. Text streams like a
+     * request. The reply joins the transcript only if the turn finishes. A cancelled
+     * or failed turn leaves the transcript as it was. A turn that would not fit the
+     * context fails, and begin again to start over.
+     */
+    @Synchronized fun sendTurn(message: String, limit: Int = settings.outputLimit): Long =
+        conversationJob(ConversationAction.TURN, limit, message.encodeToByteArray())
+
+    private fun conversationJob(action: ConversationAction, limit: Int, text: ByteArray): Long {
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        decoder = Utf8Stream()
+        checkStatus(Native.conversation(handle, id, action.code, limit, text))
         lastId = id
         ready = false
         return id

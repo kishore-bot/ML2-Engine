@@ -153,7 +153,10 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM` or `ML2
 
 - All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments and are never chosen automatically.
 - The speed lead is measured on one tablet. No phone has been compared with a current llama.cpp.
-- Chat takes a single question. Keeping a conversation is up to the caller.
+- Chat remembers earlier turns only after the caller opens a conversation (`begin_conversation`, `ml2_conversation_v1` or `beginConversation`). Otherwise each question starts fresh.
+- A conversation has no sliding window. A turn that would not fit the context fails and changes nothing, so start a new chat to go on.
+- A cancelled turn is rolled back. Send the same message again.
+- In a conversation, Qwen3 keeps the empty thinking block of earlier replies. The official template removes it, so later replies can differ a little from that template.
 
 ## Licence
 

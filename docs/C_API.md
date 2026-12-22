@@ -18,6 +18,24 @@ Set context, threads and batch at open. Zero selects each runtime default. Suppl
 
 The [C++26 adapter](../native/android/jni.cpp) borrows JNI arrays for one call. Rust owns the model, worker pool and request state. Closing removes the opaque handle from the registry before joining the worker. The [Rust session](../crates/ml2-runtime/src/lib.rs) uses the same default CPU kernel selection, admission and thermal governor as the CLI. Each request starts a fresh sequence.
 
+## Multi-turn chat
+
+`ml2_conversation_v1` keeps a chat transcript on one session. `request->mode` picks the action:
+
+| Mode | Action | Text and limit |
+|---|---|---|
+| `ML2_CONVERSATION_BEGIN` (0) | Start an empty conversation. Starting again discards the transcript. | Ignored |
+| `ML2_CONVERSATION_END` (1) | Discard the transcript and its saved state. | Ignored |
+| `ML2_CONVERSATION_TURN` (2) | Send `text` as the next user message. | Text required; `limit` is the reply budget |
+
+Each action takes the session like a request and ends with FINISHED, CANCELLED or ERROR. Turns need an open conversation.
+
+- Each turn evaluates the whole transcript as token IDs. The engine resumes from the saved prompt batches, so only the unsaved tail is evaluated. The tail includes the previous reply, which is evaluated again as prompt tokens. The reply tokens are not reused from decoding. That keeps every reply byte-identical to a fresh evaluation of the same transcript.
+- A reply joins the transcript only when its turn finishes. It is closed with the end-of-turn marker even if it hit the limit. A cancelled or failed turn changes nothing, so the same message can be sent again.
+- There is no sliding window. A turn that would not fit the context fails with ERROR and changes nothing. Begin again to go on.
+- While a conversation is open, `ml2_set_prefix_reuse_v1` does not apply. Ending the conversation restores the setting from before it began.
+- Turns use the same ChatML framing as single-turn chat. Each Qwen3 turn keeps its empty reasoning block in the history. The official Qwen3 template removes it from earlier turns, so replies can differ from that template.
+
 ## Caller contract
 
 Initialize size and ABI version on each options, request and event struct. All lengths are bytes. Every call returns a status. Check the return value before reading any result.
@@ -26,6 +44,7 @@ Initialize size and ABI version on each options, request and event struct. All l
 |---|---|
 | `ml2_open_v1` | Starts asynchronous loading of a UTF-8 model path up to 4,096 bytes. Poll request 0 until READY with the verified digest, ERROR or CANCELLED. Close unsuccessful loads. |
 | `ml2_submit_v1` | Accepts completion or chat, up to 1 MiB of UTF-8 and a strictly increasing positive ID. Returns BUSY until the previous terminal event is consumed. |
+| `ml2_conversation_v1` | Begins, ends or sends a turn in a multi-turn chat. See the section above. |
 | `ml2_poll_v1` | Returns AGAIN when empty. Accumulate PIECE bytes across UTF-8 boundaries. FINISHED carries counts and the stop-token or length-limit reason. ERROR carries a diagnostic. |
 | `ml2_cancel_v1` | Targets the active ID, discards queued pieces and wakes a blocked producer. Consume CANCELLED before reusing a loaded handle. |
 | `ml2_trim_v1` | Requests cache release on the session owner at the next idle boundary. Cancel abandoned work before trimming. |

@@ -11,6 +11,11 @@ extern "C" {
 #define ML2_EVENT_BYTES 4096u
 
 typedef uint64_t ml2_handle;
+/* request.mode values for ml2_conversation_v1. */
+enum {
+    ML2_CONVERSATION_BEGIN = 0, ML2_CONVERSATION_END = 1,
+    ML2_CONVERSATION_TURN = 2
+};
 /* Diagnostic only. No status authorizes GPU commands or enables routing. */
 enum {
     ML2_GPU_UNSUPPORTED_PLATFORM = 1, ML2_GPU_MISSING = 2,
@@ -128,6 +133,20 @@ int32_t ml2_set_prefix_reuse_v1(ml2_handle handle, uint32_t enabled);
 int32_t ml2_prepare_prefix_v1(ml2_handle handle, const ml2_request *request,
                               const uint8_t *text, uint32_t length,
                               const uint8_t *path, uint32_t path_length);
+/* Multi-turn chat on one session. request->mode picks the action:
+ * ML2_CONVERSATION_BEGIN (0) starts an empty conversation, ML2_CONVERSATION_END
+ * (1) ends it and frees its saved state, and ML2_CONVERSATION_TURN (2) sends
+ * text as the next user message, with request->limit as the reply budget.
+ * Begin and end ignore text and limit, so text may be NULL with length 0.
+ * Each action occupies the session like a request and ends with FINISHED,
+ * CANCELLED or ERROR. A finished turn reports generated, ended and
+ * prompt_tokens (the whole transcript that turn evaluated). The reply joins the
+ * transcript only when the turn finishes. A cancelled or failed turn leaves the
+ * transcript as it was. A turn that would not fit the context fails with ERROR
+ * and nothing changes; begin again to start over. Turns need an open
+ * conversation. Turning prefix reuse on or off does not apply while one is open. */
+int32_t ml2_conversation_v1(ml2_handle handle, const ml2_request *request,
+                            const uint8_t *text, uint32_t length);
 /* Opt-in, asynchronous kernel calibration on a representative prompt. The
  * arguments match ml2_submit_v1 with limit in 2..32 and share its request ids.
  * It reruns the prompt many times, so avoid the request hot path. Terminal

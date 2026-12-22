@@ -137,6 +137,22 @@ pub struct Session {
     prefix_reuse: bool,
     prefix: Option<SavedPrefix>,
     reused_tokens: usize,
+    conversation: Option<Conversation>,
+    /// Prefix reuse setting before the conversation began.
+    reuse_before_conversation: bool,
+}
+
+/// Transcript of a multi-turn chat, as token IDs. Only completed turns are in it.
+#[derive(Default)]
+struct Conversation {
+    ids: Vec<i32>,
+    turns: usize,
+}
+
+/// What `decode` evaluates: text formatted by the runtime, or prepared IDs.
+enum Prompt<'a> {
+    Input(Input<'a>),
+    Ids(Vec<i32>),
 }
 /// Decode-phase width from `ML2_DECODE_THREADS`. Zero, unparsable or above
 /// the session budget leaves the full width.
@@ -204,6 +220,8 @@ impl Session {
             prefix_reuse: false,
             prefix: None,
             reused_tokens: 0,
+            conversation: None,
+            reuse_before_conversation: false,
         })
     }
     pub fn load_profile(&self) -> LoadProfile {
@@ -355,6 +373,132 @@ impl Session {
             .map(|id| i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow")))
             .collect::<Result<_, _>>()
     }
+    /// Check prepared IDs against the output budget and the context.
+    fn checked_ids(&self, ids: Vec<i32>, limit: usize) -> Result<Vec<i32>, Error> {
+        let cfg = self.config;
+        if limit == 0 || limit >= cfg.context {
+            return Err(Error::Invalid("invalid output budget"));
+        }
+        if ids.is_empty() || ids.len() > cfg.context - limit {
+            return Err(Error::Invalid("formatted prompt exceeds budget"));
+        }
+        Ok(ids)
+    }
+
+    /// Start a multi-turn chat with an empty transcript. Starting again
+    /// discards the transcript. While a conversation is open, prefix reuse is
+    /// on, so each turn resumes from the one before. `end_conversation` turns
+    /// it back off if it was off before.
+    pub fn begin_conversation(&mut self) {
+        if self.conversation.is_none() {
+            self.reuse_before_conversation = self.prefix_reuse;
+        }
+        self.prefix_reuse = true;
+        self.prefix = None;
+        self.conversation = Some(Conversation::default());
+    }
+
+    /// Discard the transcript and its saved state.
+    pub fn end_conversation(&mut self) {
+        if self.conversation.take().is_some() {
+            self.set_prefix_reuse(self.reuse_before_conversation);
+        }
+    }
+
+    /// Whether a conversation is open.
+    pub fn in_conversation(&self) -> bool {
+        self.conversation.is_some()
+    }
+
+    /// Completed turns in the open conversation.
+    pub fn conversation_turns(&self) -> usize {
+        self.conversation.as_ref().map_or(0, |c| c.turns)
+    }
+
+    /// Tokens in the transcript of the open conversation.
+    pub fn conversation_tokens(&self) -> usize {
+        self.conversation.as_ref().map_or(0, |c| c.ids.len())
+    }
+
+    /// The exact prompt IDs the next turn with `user` evaluates: the whole
+    /// transcript so far, then this message and the generation prompt.
+    pub fn conversation_prompt(&self, user: &str) -> Result<Vec<i32>, Error> {
+        let conv = self
+            .conversation
+            .as_ref()
+            .ok_or(Error::Invalid("no conversation is open"))?;
+        if user.trim().is_empty() || user.len() > 1 << 20 {
+            return Err(Error::Invalid("expected 1 byte to 1 MiB of chat text"));
+        }
+        let mut ids = conv.ids.clone();
+        for id in self.vocab.turn_tokens(user, conv.turns == 0)? {
+            ids.push(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
+        }
+        Ok(ids)
+    }
+
+    /// Send one user message in the open conversation and stream the reply.
+    /// The reply joins the transcript only when the turn finishes. A cancelled
+    /// or failed turn leaves the transcript as it was, so the same message can
+    /// be sent again. A finished turn is closed with the end marker even when
+    /// the reply hit `limit` or stopped on another stop token. Fails without
+    /// changing anything when the transcript plus this turn and `limit` would
+    /// not fit the context. Reply tokens are kept as generated, never
+    /// re-tokenized.
+    pub fn chat_turn(
+        &mut self,
+        user: &str,
+        limit: usize,
+        cancel: &AtomicBool,
+        mut sink: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Metrics, Error> {
+        let ids = self.conversation_prompt(user)?;
+        if ids.len().saturating_add(limit) > self.config.context {
+            return Err(Error::Invalid("conversation is full; start a new one"));
+        }
+        let mut reply = Vec::new();
+        let metrics = self.decode::<false>(
+            Prompt::Ids(ids.clone()),
+            limit,
+            cancel,
+            true,
+            |id, piece| {
+                reply.push(id);
+                sink(piece)
+            },
+        )?;
+        let mut next = ids;
+        for id in reply {
+            next.push(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
+        }
+        for id in self.vocab.close_turn_tokens()? {
+            next.push(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
+        }
+        if let Some(conv) = self.conversation.as_mut() {
+            conv.ids = next;
+            conv.turns += 1;
+        }
+        Ok(metrics)
+    }
+
+    /// Evaluate prepared prompt IDs from an empty state. It takes no saved
+    /// state, and it drops any saved prefix. Use it to check a conversation.
+    pub fn generate_tokens(
+        &mut self,
+        ids: &[i32],
+        limit: usize,
+        cancel: &AtomicBool,
+        mut sink: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Metrics, Error> {
+        self.decode::<false>(
+            Prompt::Ids(ids.to_vec()),
+            limit,
+            cancel,
+            false,
+            |_, piece| sink(piece),
+        )
+    }
+
     pub fn stop_ids(&self) -> Vec<usize> {
         self.vocab.stop_ids()
     }
@@ -390,7 +534,9 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<false>(input, limit, cancel, true, |_, piece| sink(piece))
+        self.decode::<false>(Prompt::Input(input), limit, cancel, true, |_, piece| {
+            sink(piece)
+        })
     }
 
     pub fn generate_ids(
@@ -400,7 +546,7 @@ impl Session {
         cancel: &AtomicBool,
         sink: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<false>(input, limit, cancel, false, sink)
+        self.decode::<false>(Prompt::Input(input), limit, cancel, false, sink)
     }
 
     /// Benchmark only. Keep doing actual greedy inference, excluding stop IDs.
@@ -413,12 +559,14 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<true>(input, limit, cancel, false, |_, piece| sink(piece))
+        self.decode::<true>(Prompt::Input(input), limit, cancel, false, |_, piece| {
+            sink(piece)
+        })
     }
 
     fn decode<const FIXED: bool>(
         &mut self,
-        input: Input<'_>,
+        prompt: Prompt<'_>,
         limit: usize,
         cancel: &AtomicBool,
         reuse: bool,
@@ -439,7 +587,10 @@ impl Session {
         };
         check()?;
         let cfg = self.config;
-        let ids = self.prompt_ids(input, limit)?;
+        let ids = match prompt {
+            Prompt::Input(input) => self.prompt_ids(input, limit)?,
+            Prompt::Ids(ids) => self.checked_ids(ids, limit)?,
+        };
         // From here every early return releases the saved state.
         let saved = self.prefix.take();
         let reuse = reuse && self.prefix_reuse;

@@ -36,6 +36,23 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
 * Use one poll consumer. The session accepts one request at a time. `submit` returns the request ID. `cancel(0)` cancels loading and `cancel(id)` cancels generation. Read the terminal event before retrying. Reopen after a failed or cancelled load.
 * `Event.Ready` reports the verified digest. Text preserves split UTF-8 code points. `Event.Finished` reports token counts, stop-token versus limit, elapsed microseconds and first-token time when available. `trim()` schedules cache release. `close()` is idempotent.
 
+## Chat with memory
+
+Chat keeps earlier turns only when the app opens a conversation. Start one with `beginConversation()`, then send each message with `sendTurn(message)`. Each turn streams like a request. `beginConversation()` again starts a new chat, and `endConversation()` discards the transcript.
+
+~~~kotlin
+model.beginConversation()        // wait for Event.Finished
+model.sendTurn("What is the capital of France?")
+// ... Text events, then Event.Finished with promptTokens for the whole transcript
+model.sendTurn("And its main river?")
+model.endConversation()          // or beginConversation() for a new chat
+~~~
+
+* A reply joins the transcript only when its turn finishes. A cancelled or failed turn leaves the chat as it was. Send the same message again.
+* The transcript has no sliding window. A turn that would not fit the context fails. Begin a new chat to go on.
+* Each turn evaluates the transcript again from the saved prompt batches. The reply tokens of the previous turn are evaluated again as prompt tokens. That keeps every reply byte-identical to a fresh evaluation, so the first token of a later turn is faster but not free.
+* While a conversation is open, `setPrefixReuse` does not apply. Ending it restores the setting from before.
+
 ## Optional Adreno access check
 
 Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result includes `access`, `osError`, `modelLabel` and optional `identity`. When `access` is `UNVERIFIED`, inspect `identity?.chipId?.toString(16)`, `identity?.compatibility` and both property errors. This diagnostic requires no model session and leaves model settings unchanged. See the [Adreno notes](ADRENO_RUNTIME.md) for details.

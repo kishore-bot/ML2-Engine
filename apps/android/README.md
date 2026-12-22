@@ -1,6 +1,6 @@
 # Sample app
 
-A small chat screen that shows how to use the [Kotlin connector](../../docs/ANDROID_CONNECTOR.md). One worker thread owns the model and the screen only shows its events. Each question starts fresh, without memory of earlier ones.
+A small chat screen that shows how to use the [Kotlin connector](../../docs/ANDROID_CONNECTOR.md). One worker thread owns the model and the screen only shows its events. The chat keeps its conversation: each question is a turn that sees the earlier ones. "New chat" clears the screen and starts an empty conversation.
 
 ## Build and install
 
@@ -23,6 +23,10 @@ Start the app once so that its folder exists, then copy a GGUF file and start it
 ~~~sh
 adb push model.gguf /sdcard/Android/data/dev.ml2.sample/files/
 ~~~
+
+## Chat
+
+The first question opens a conversation on the model. Later questions continue it. "New chat" starts over. A reply that fails or is cancelled does not enter the conversation, so the same question can be asked again. A conversation stops when it no longer fits the context. Then press "New chat". The timed test below never opens a conversation, so it runs as before.
 
 ## Timed test
 

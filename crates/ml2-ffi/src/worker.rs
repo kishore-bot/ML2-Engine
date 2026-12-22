@@ -7,7 +7,7 @@ use ml2_hardware::{
     plan::{Device, Explicit, Hardware, Plan, choose_plan, read_battery},
     thermal::Monitor,
 };
-use ml2_runtime::{Config, Error, Input, Kernels, Session};
+use ml2_runtime::{Config, Error, Input, Kernels, Metrics, Session};
 use std::{
     collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -75,6 +75,16 @@ pub(super) enum Task {
     Calibrate,
     /// Keep the state of the text in the file of this name.
     Prefix(String),
+    /// Multi-turn chat: start, end, or send one user turn.
+    Chat(Chat),
+}
+
+/// Conversation actions. Turn sends the job text as the next user message.
+#[derive(Clone, Copy)]
+pub(super) enum Chat {
+    Begin,
+    End,
+    Turn,
 }
 pub(super) struct Job {
     pub id: u64,
@@ -421,7 +431,10 @@ impl Shared {
             s.prefix_reuse |= matches!(job.task, Task::Prefix(_));
             let prefix_reuse = s.prefix_reuse;
             drop(s);
-            session.set_prefix_reuse(prefix_reuse);
+            // An open conversation owns prefix reuse until it ends.
+            if !session.in_conversation() {
+                session.set_prefix_reuse(prefix_reuse);
+            }
             let begin = Instant::now();
             // Without a host condition the session keeps its own limits.
             let threads = condition.map_or(Ok(cfg.threads), |host| {
@@ -447,6 +460,15 @@ impl Shared {
             });
             let result = threads.and_then(|threads| match &job.task {
                 Task::Generate => self.generate(&mut session, job),
+                Task::Chat(Chat::Begin) => {
+                    session.begin_conversation();
+                    Ok(Event::new(job.id, FINISHED, &[]))
+                }
+                Task::Chat(Chat::End) => {
+                    session.end_conversation();
+                    Ok(Event::new(job.id, FINISHED, &[]))
+                }
+                Task::Chat(Chat::Turn) => self.turn(&mut session, job),
                 Task::Prefix(path) => {
                     let start = Instant::now();
                     let path = std::path::Path::new(path);
@@ -505,12 +527,23 @@ impl Shared {
         let metrics = session.generate(input, job.limit, &self.cancel, |bytes| {
             self.emit(job.id, bytes)
         })?;
-        let mut end = Event::new(job.id, FINISHED, &[]);
-        end.generated = metrics.generated as u32;
-        end.prompt_tokens = metrics.prompt_tokens as u32;
-        end.ended = u32::from(metrics.ended);
-        end.elapsed_us = metrics.elapsed.as_micros() as u64;
-        end.first_token_us = metrics.first_token.map_or(0, |t| t.as_micros() as u64);
-        Ok(end)
+        Ok(finished(job.id, &metrics))
     }
+
+    fn turn(&self, session: &mut Session, job: Job) -> Result<Event, Error> {
+        let metrics = session.chat_turn(&job.text, job.limit, &self.cancel, |bytes| {
+            self.emit(job.id, bytes)
+        })?;
+        Ok(finished(job.id, &metrics))
+    }
+}
+
+fn finished(id: u64, metrics: &Metrics) -> Event {
+    let mut end = Event::new(id, FINISHED, &[]);
+    end.generated = metrics.generated as u32;
+    end.prompt_tokens = metrics.prompt_tokens as u32;
+    end.ended = u32::from(metrics.ended);
+    end.elapsed_us = metrics.elapsed.as_micros() as u64;
+    end.first_token_us = metrics.first_token.map_or(0, |t| t.as_micros() as u64);
+    end
 }
