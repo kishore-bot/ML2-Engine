@@ -1,16 +1,21 @@
 //! The state of a prompt prefix in a file, so a later process can skip it.
 //!
-//! One file holds one token sequence of whole prompt batches. Layout, all
-//! integers little endian:
+//! One file holds one token sequence. Its convolution state is kept at every
+//! page boundary, so a sequence with convolution layers has a multiple of
+//! the page size in tokens; otherwise any length works. Layout, all integers
+//! little endian:
 //!
 //! ```text
 //! 0    header, 96 bytes
-//!        magic "ML2PFX\0\x01", identity SHA-256 [32], batch u64, tokens u64,
+//!        magic "ML2PFX\0\x02", identity SHA-256 [32], grain u64, tokens u64,
 //!        convolution floats u64, body length u64, body checksum u64, 0 u64,
 //!        header checksum u64
-//! 96   token ids u32, convolution state f32 of every batch boundary, then
+//! 96   token ids u32, convolution state f32 of every page boundary, then
 //!      the FP16 rows of each attention layer in order
 //! ```
+//!
+//! `grain` is the token step a file can be rewound to: the page size with
+//! convolution state, 1 without.
 //!
 //! The identity covers the model digest, this crate's version and every
 //! setting that can move a score. The shapes come from the loaded model, never
@@ -21,7 +26,7 @@
 //! by its owner only.
 use super::super::super::repack_cache::Sum;
 use super::super::{Cache, Model, WEIGHT_HEADROOM, available_memory};
-use super::{Record, SavedPrefix};
+use super::{Record, SavedPrefix, grain};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -30,16 +35,16 @@ use std::{
     sync::Arc,
 };
 
-const MAGIC: [u8; 8] = *b"ML2PFX\0\x01";
+const MAGIC: [u8; 8] = *b"ML2PFX\0\x02";
 const HEADER: usize = 96;
 /// Values converted at a time.
 const CHUNK: usize = 4096;
 
-fn header(identity: &[u8; 32], [batch, tokens, floats, length, sum]: [u64; 5]) -> [u8; HEADER] {
+fn header(identity: &[u8; 32], [grain, tokens, floats, length, sum]: [u64; 5]) -> [u8; HEADER] {
     let mut out = [0; HEADER];
     out[..8].copy_from_slice(&MAGIC);
     out[8..40].copy_from_slice(identity);
-    for (i, v) in [batch, tokens, floats, length, sum].into_iter().enumerate() {
+    for (i, v) in [grain, tokens, floats, length, sum].into_iter().enumerate() {
         out[40 + 8 * i..][..8].copy_from_slice(&v.to_le_bytes());
     }
     let mut check = Sum::new();
@@ -126,8 +131,8 @@ impl Model {
     }
 
     /// Read back what `SavedPrefix::store` wrote for exactly these tokens,
-    /// whole batches of a prompt. `None` when the file does not hold them for
-    /// this model, its settings and `batch`, or memory is short.
+    /// the page-aligned prefix of a prompt. `None` when the file does not hold
+    /// them for this model, its settings and `batch`, or memory is short.
     pub fn load_prefix(
         &self,
         path: &Path,
@@ -135,12 +140,15 @@ impl Model {
         context: usize,
         batch: usize,
     ) -> Option<SavedPrefix> {
-        if batch == 0 || ids.is_empty() || !ids.len().is_multiple_of(batch) || ids.len() >= context
-        {
+        if batch == 0 || ids.is_empty() || ids.len() >= context {
             return None;
         }
         let mut states = self.fresh_state(context, batch).ok()?;
-        let floats = ids.len() / batch * stride(&states);
+        let grain = grain(&states);
+        if !ids.len().is_multiple_of(grain) {
+            return None;
+        }
+        let floats = ids.len() / grain * stride(&states);
         let mut length = 4 * (ids.len() + floats) as u64;
         for state in &states {
             if let Cache::Attention(cache) = state {
@@ -160,7 +168,7 @@ impl Model {
         let mut head = [0; HEADER];
         file.read_exact(&mut head).ok()?;
         let sum = u64::from_le_bytes(head[72..80].try_into().ok()?);
-        let shape = [batch as u64, ids.len() as u64, floats as u64, length, sum];
+        let shape = [grain as u64, ids.len() as u64, floats as u64, length, sum];
         if head != header(&self.prefix_identity(), shape) {
             return None;
         }
@@ -205,15 +213,15 @@ impl Model {
             },
             states,
             context,
-            batch,
         })
     }
 }
 
 impl SavedPrefix {
-    /// Write the reusable part to `path`, replacing a file there in one step.
-    /// The state must come from a request of `model`.
-    pub fn store(&self, model: &Model, path: &Path) -> Result<(), String> {
+    /// Write the first `limit` tokens, rounded down to the grain, to `path`,
+    /// replacing a file there in one step. The state must come from a request
+    /// of `model`.
+    pub fn store(&self, model: &Model, path: &Path, limit: usize) -> Result<(), String> {
         if !Arc::ptr_eq(&self.tokenizer, &model.tokenizer)
             || self.settings != model.cpu.settings()
             || self.ggml_repack != model.reader.ggml_repack
@@ -222,7 +230,7 @@ impl SavedPrefix {
         }
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let written = self
-            .write(&tmp, &model.prefix_identity())
+            .write(&tmp, &model.prefix_identity(), limit)
             .and_then(|()| fs::rename(&tmp, path));
         written.map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -230,7 +238,7 @@ impl SavedPrefix {
         })
     }
 
-    fn write(&self, path: &Path, identity: &[u8; 32]) -> io::Result<()> {
+    fn write(&self, path: &Path, identity: &[u8; 32], limit: usize) -> io::Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -242,9 +250,12 @@ impl SavedPrefix {
             sum: Sum::new(),
             length: 0,
         };
-        let tokens = self.record.ids.len();
-        body.put(&self.record.ids, |id| (id as u32).to_le_bytes())?;
-        body.put(&self.record.history, f32::to_le_bytes)?;
+        // Only the page-aligned part is stored, where a snapshot exists.
+        let grain = grain(&self.states);
+        let tokens = self.record.ids.len().min(limit) / grain * grain;
+        let history = &self.record.history[..tokens / grain * stride(&self.states)];
+        body.put(&self.record.ids[..tokens], |id| (id as u32).to_le_bytes())?;
+        body.put(history, f32::to_le_bytes)?;
         for state in &self.states {
             if let Cache::Attention(cache) = state {
                 cache
@@ -253,9 +264,9 @@ impl SavedPrefix {
             }
         }
         let shape = [
-            self.batch as u64,
+            grain as u64,
             tokens as u64,
-            self.record.history.len() as u64,
+            history.len() as u64,
             body.length,
             body.sum.finish(),
         ];
@@ -270,6 +281,7 @@ impl SavedPrefix {
 mod tests {
     use super::super::super::super::synthetic::{Spec, open};
     use super::*;
+    use super::super::PAGE;
     use std::path::PathBuf;
 
     const BATCH: usize = 8;
@@ -318,38 +330,45 @@ mod tests {
                 std::env::temp_dir().join(format!("ml2-prefix-{}-{name}.bin", std::process::id())),
             );
             let path = &file.0;
-            // Not a multiple of the KV page, so the last page is partial.
-            let shared = ids(3 * BATCH);
-            let prompt = ids(3 * BATCH + 5);
+            // Two pages, and a prompt whose last page is partial.
+            let shared = ids(4 * BATCH);
+            let prompt = ids(4 * BATCH + 5);
+            // Without convolution any token is reusable; with it, a page.
+            let grain = if name == "lfm2" { PAGE } else { 1 };
             let mut first = open(&spec).unwrap();
             let want = run(&mut first, &prompt, None).1;
             let state = run(&mut first, &shared, None).2.unwrap();
-            state.store(&first, path).unwrap();
+            state.store(&first, path, usize::MAX).unwrap();
 
             let mut model = open(&spec).unwrap();
             let load = |model: &Model, ids: &[i32]| model.load_prefix(path, ids, 64, BATCH);
             let saved = load(&model, &shared).unwrap();
             let (start, scores, _) = run(&mut model, &prompt, Some(saved));
-            assert_eq!((start, &scores), (3 * BATCH, &want), "{name}");
+            assert_eq!((start, &scores), (shared.len(), &want), "{name}");
             // A prompt that leaves the shared text early uses what it can.
             let mut other = prompt.clone();
             other[2 * BATCH + 1] += 1;
             let cold = run(&mut model, &other, None).1;
             let saved = load(&model, &shared).unwrap();
             let (start, scores, _) = run(&mut model, &other, Some(saved));
-            assert_eq!((start, scores), (2 * BATCH, cold), "{name}");
+            assert_eq!(
+                (start, scores),
+                ((2 * BATCH + 1) / grain * grain, cold),
+                "{name}"
+            );
 
-            // Other tokens, lengths, batches and models are misses.
+            // Other tokens, lengths and models are misses. The file does not
+            // depend on the batch, which only sizes the request.
             assert!(load(&model, &shared[..2 * BATCH]).is_none());
-            assert!(load(&model, &other[..3 * BATCH]).is_none());
+            assert!(load(&model, &other[..4 * BATCH]).is_none());
             assert!(load(&model, &prompt).is_none());
-            assert!(model.load_prefix(path, &shared, 64, 4).is_none());
+            assert!(model.load_prefix(path, &shared, 64, 4).is_some());
             assert!(
                 model
                     .load_prefix(path, &shared, shared.len(), BATCH)
                     .is_none()
             );
-            assert!(state.store(&model, path).is_err());
+            assert!(state.store(&model, path, usize::MAX).is_err());
             let wrong = if name == "llama" {
                 Spec::qwen3()
             } else {
@@ -370,7 +389,7 @@ mod tests {
                 assert!(load(&model, &shared).is_none());
             }
             // Storing again replaces it.
-            state.store(&first, path).unwrap();
+            state.store(&first, path, usize::MAX).unwrap();
             assert_eq!(fs::read(path).unwrap(), good);
         }
     }

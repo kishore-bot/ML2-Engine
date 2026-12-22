@@ -67,10 +67,46 @@ fn lookup(history: &[i32]) -> Option<(usize, usize)> {
     (best.1 > 1).then_some(best)
 }
 
-/// Cost of one pass over `rows` tokens, in single-token steps. SM7675 takes 1.8,
-/// 3.2, 4.6 and 6.1 steps for one to four tiles of weights repacked in place.
-fn cost(rows: usize) -> f32 {
-    0.4 + 1.45 * rows.div_ceil(TILE) as f32
+/// Tile counts a verify pass can span: one more row than `MAX_DRAFT` fills four.
+const TILES: usize = 4;
+
+/// Cost of a verify pass by tile count, in single-token decode steps. Measured
+/// once per device during calibration and then frozen; without a measurement
+/// the default table is used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Costs {
+    /// Index `t` is one pass over `t` tiles. Index 0 is unused.
+    tiles: [f32; TILES + 1],
+}
+
+impl Default for Costs {
+    /// The constants used before any device measurement.
+    fn default() -> Self {
+        let mut tiles = [0.; TILES + 1];
+        for (t, cost) in tiles.iter_mut().enumerate().skip(1) {
+            *cost = 0.4 + 1.45 * t as f32;
+        }
+        Self { tiles }
+    }
+}
+
+impl Costs {
+    /// Build from measured ratios: `ratios[t - 1]` is one verify pass over `t`
+    /// tiles divided by one single-token decode step. None unless every ratio
+    /// is finite and positive.
+    pub fn measured(ratios: [f32; TILES]) -> Option<Self> {
+        if !ratios.iter().all(|r| r.is_finite() && *r > 0.) {
+            return None;
+        }
+        let mut tiles = [0.; TILES + 1];
+        tiles[1..].copy_from_slice(&ratios);
+        Some(Self { tiles })
+    }
+
+    /// Cost of one pass over `rows` tokens, in single-token steps.
+    fn cost(&self, rows: usize) -> f32 {
+        self.tiles[rows.div_ceil(TILE).clamp(1, TILES)]
+    }
 }
 
 /// Match lengths with their own acceptance estimate.
@@ -88,6 +124,8 @@ fn class(len: usize) -> usize {
 /// whether a verify pass is attempted and how long it is.
 #[derive(Clone, Debug)]
 pub struct Drafter {
+    /// Verify-pass costs used to judge whether a pass pays.
+    costs: Costs,
     /// Chance that the token after a match of each class is right.
     rates: [f32; 5],
     /// Match length behind the prediction or the drafts in flight.
@@ -102,6 +140,7 @@ pub struct Drafter {
 impl Default for Drafter {
     fn default() -> Self {
         Self {
+            costs: Costs::default(),
             rates: [0.25, 0.4, 0.6, 0.8, 0.95],
             len: 0,
             guess: None,
@@ -112,6 +151,14 @@ impl Default for Drafter {
 }
 
 impl Drafter {
+    /// A drafter that judges passes with the given cost table.
+    pub fn with_costs(costs: Costs) -> Self {
+        Self {
+            costs,
+            ..Self::default()
+        }
+    }
+
     fn learn(&mut self, len: usize, right: bool) {
         let rate = &mut self.rates[class(len)];
         *rate += STEP * (f32::from(u8::from(right)) - *rate);
@@ -132,7 +179,7 @@ impl Drafter {
             chance *= self.rates[class(len + k - 1)];
             expected += chance;
             if (k + 1).is_multiple_of(TILE) || k == max {
-                let speed = expected / cost(k + 1);
+                let speed = expected / self.costs.cost(k + 1);
                 if speed > gain {
                     (best, gain) = (k, speed);
                 }
@@ -224,6 +271,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_measurement_keeps_the_default_costs() {
+        // The default table is exactly the original per-tile formula.
+        let d = Costs::default();
+        for rows in 1..=MAX_DRAFT + 1 {
+            let old = 0.4 + 1.45 * rows.div_ceil(TILE) as f32;
+            assert_eq!(d.cost(rows), old, "rows {rows}");
+        }
+        assert_eq!(Drafter::default().costs, d);
+        assert_eq!(Drafter::with_costs(d).costs, d);
+        // Same drafts with an explicit default table as with no table.
+        let h: Vec<i32> = [5, 6, 7].repeat(8);
+        let mut a = Drafter::default();
+        let mut b = Drafter::with_costs(d);
+        assert_eq!(a.draft(&h, MAX_DRAFT), b.draft(&h, MAX_DRAFT));
+    }
+
+    #[test]
+    fn measured_costs_decide_whether_and_how_far_to_draft() {
+        let h: Vec<i32> = [5, 6, 7].repeat(8);
+        // Passes that cost as much as a decode step: draft to the maximum.
+        let cheap = Costs::measured([1.; TILES]).unwrap();
+        assert_eq!(Drafter::with_costs(cheap).draft(&h, MAX_DRAFT).len(), MAX_DRAFT);
+        // Passes a hundred times a decode step never pay: no draft.
+        let dear = Costs::measured([100.; TILES]).unwrap();
+        assert!(Drafter::with_costs(dear).draft(&h, MAX_DRAFT).is_empty());
+        // Ratios must be finite and positive, one per tile count.
+        assert!(Costs::measured([1., 0., 2., 3.]).is_none());
+        assert!(Costs::measured([1., f32::NAN, 2., 3.]).is_none());
+        assert!(Costs::measured([1., f32::INFINITY, 2., 3.]).is_none());
+        let m = Costs::measured([1.5, 2.5, 3.5, 4.5]).unwrap();
+        assert_eq!(m.cost(1), 1.5);
+        assert_eq!(m.cost(4), 1.5);
+        assert_eq!(m.cost(5), 2.5);
+        assert_eq!(m.cost(16), 4.5);
+    }
+
+    #[test]
     fn accept_prefix_only() {
         assert_eq!(accepted(&[5, 6, 7], &[5, 6, 7, 9]), 3);
         assert_eq!(accepted(&[5, 6, 7], &[5, 8, 7, 9]), 1);
@@ -310,7 +394,7 @@ mod tests {
                 spent += 1.;
                 continue;
             }
-            spent += cost(drafts.len() + 1);
+            spent += Costs::default().cost(drafts.len() + 1);
             let mut fed = h.clone();
             let mut predictions = vec![next(&fed)];
             for &t in &drafts {

@@ -15,7 +15,7 @@ pub const MAX_BATCH: usize = 128;
 mod prefix;
 mod resume;
 pub use prefix::{ExactPrefix, PrefixIdentity, StateMemory};
-pub use resume::SavedPrefix;
+pub use resume::{PAGE as PREFIX_PAGE, SavedPrefix};
 
 /// The shared runtime can keep reading this vocabulary while a request runs.
 pub struct RequestVocabulary {
@@ -510,6 +510,7 @@ impl RequestContext<'_> {
         }
         self.scores.clear();
         self.position = len;
+        self.record_rewind(len);
         Ok(())
     }
 
@@ -533,6 +534,9 @@ impl RequestContext<'_> {
                 tokens
             });
         self.failed |= result.is_err();
+        if result.is_ok() {
+            self.record_chunk();
+        }
         result
     }
 
@@ -573,7 +577,7 @@ impl RequestContext<'_> {
                     self.workspace.recycle(hidden);
                 }
                 self.position += ids.len();
-                self.record_batch(predict);
+                self.record_chunk();
                 Ok(())
             }
             Err(error) => {

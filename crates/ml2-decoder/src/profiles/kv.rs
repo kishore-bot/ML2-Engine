@@ -447,6 +447,67 @@ impl PagedKv {
         }
         Some(Ok(()))
     }
+    /// FP16 rows at positions `start..end`, plain as `rows` gives them, each
+    /// with its position. None if the cache is compressed or a row is gone.
+    pub fn rows_span<E>(
+        &self,
+        start: usize,
+        end: usize,
+        mut each: impl FnMut(usize, &[u16]) -> std::result::Result<(), E>,
+    ) -> Option<std::result::Result<(), E>> {
+        if self.compressed() || start > end || end > self.len {
+            return None;
+        }
+        let row_len = 2 * self.width;
+        let mut plain = vec![0; if self.split() { row_len } else { 0 }];
+        for pos in start..end {
+            let (page, row) = (pos / PAGE, pos % PAGE);
+            let data = self.pages.get(page)?;
+            if self.split() {
+                if data.len() < 2 * PAGE * self.width {
+                    return None;
+                }
+                self.gather(data, row, &mut plain);
+                if let Err(e) = each(pos, &plain) {
+                    return Some(Err(e));
+                }
+            } else {
+                let src = data.get(row * row_len..(row + 1) * row_len)?;
+                if let Err(e) = each(pos, src) {
+                    return Some(Err(e));
+                }
+            }
+        }
+        Some(Ok(()))
+    }
+
+    /// Hint the cache lines of the page after the one holding `position`, when
+    /// `position` starts a page. A hint never changes a result.
+    #[cfg(target_arch = "aarch64")]
+    pub fn prefetch_next(&self, position: usize) {
+        if !position.is_multiple_of(PAGE) {
+            return;
+        }
+        let Some(next) = self.pages.get(position / PAGE + 1) else {
+            return;
+        };
+        let bytes = next.len() * size_of::<u16>();
+        let base = next.as_ptr().cast::<u8>();
+        for offset in (0..bytes).step_by(64) {
+            // SAFETY: `offset` lies inside the page's allocation, and prfm only hints.
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{0}]",
+                    in(reg) base.add(offset),
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub fn prefetch_next(&self, _position: usize) {}
+
     /// Fill an empty cache with `len` rows from `read`, as `rows` gave them.
     pub fn restore(
         &mut self,
