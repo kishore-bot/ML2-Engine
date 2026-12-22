@@ -210,7 +210,7 @@ impl Model {
             });
         }
         let template = match self.arch.as_str() {
-            "lfm2" => Template::Lfm,
+            "lfm2" | "lfm2moe" => Template::Lfm,
             "llama" => Template::Smol,
             "qwen3" if self.eos == self.tokenizer.control_id("<|im_end|>")? => Template::Qwen {
                 think: self.tokenizer.control_id("<think>")?,

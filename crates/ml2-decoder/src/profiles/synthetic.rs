@@ -40,6 +40,9 @@ pub(super) struct Spec {
     /// Special tokens after `<|im_start|>`, `<|im_end|>` and `<|endoftext|>`.
     pub more_tokens: Vec<&'static str>,
     pub extra: Vec<(&'static str, Meta)>,
+    /// Expert settings `(leading dense blocks, experts, used, hidden)`. The
+    /// hidden width must equal `WIDTH`, so every stack is 64 columns wide.
+    pub moe: Option<(usize, usize, usize, usize)>,
 }
 
 pub(super) const CHATML: &str =
@@ -58,6 +61,7 @@ impl Spec {
             in_proj_rows: 3 * WIDTH,
             more_tokens: Vec::new(),
             extra: Vec::new(),
+            moe: None,
         }
     }
 
@@ -66,6 +70,18 @@ impl Spec {
             arch: "lfm2",
             blocks: vec![true, false],
             extra: vec![("lfm2.shortconv.l_cache", Meta::U32(3))],
+            ..Self::llama()
+        }
+    }
+
+    /// Dense lead convolution, then two expert convolution/attention blocks.
+    /// Four experts, two used per token.
+    pub fn lfm2moe() -> Self {
+        Self {
+            arch: "lfm2moe",
+            blocks: vec![true, true, false],
+            extra: vec![("lfm2moe.shortconv.l_cache", Meta::U32(3))],
+            moe: Some((1, 4, 2, WIDTH)),
             ..Self::llama()
         }
     }
@@ -132,7 +148,7 @@ impl Spec {
                 Meta::Text(
                     match arch {
                         "llama" => "smollm",
-                        "lfm2" => "lfm2",
+                        "lfm2" | "lfm2moe" => "lfm2",
                         _ => "qwen2",
                     }
                     .into(),
@@ -142,6 +158,18 @@ impl Spec {
         ];
         if arch == "qwen3" {
             meta.push(("qwen3.attention.key_length".into(), Meta::U32(head as u32)));
+        }
+        if let Some((lead, count, used, hidden)) = self.moe {
+            assert_eq!(hidden, WIDTH, "synthetic experts are WIDTH wide");
+            for (key, value) in [
+                ("leading_dense_block_count", lead),
+                ("expert_count", count),
+                ("expert_used_count", used),
+                ("expert_feed_forward_length", hidden),
+            ] {
+                meta.push((format!("{arch}.{key}"), Meta::U32(value as u32)));
+            }
+            meta.push((format!("{arch}.expert_gating_func"), Meta::U32(2)));
         }
         if let Some(template) = self.template {
             meta.push((
@@ -163,7 +191,7 @@ impl Spec {
                 one_hot(r % WIDTH, 16)
             }),
             Tensor::ones(
-                if arch == "lfm2" {
+                if matches!(arch, "lfm2" | "lfm2moe") {
                     "token_embd_norm.weight"
                 } else {
                     "output_norm.weight"
@@ -201,8 +229,44 @@ impl Spec {
                     }
                 }
             }
-            for name in ["ffn_gate", "ffn_up", "ffn_down"] {
-                tensors.push(zero(name, WIDTH, WIDTH));
+            match self.moe {
+                Some((lead, count, _, _)) if i >= lead => {
+                    // Non-zero experts, so routing changes the output. The
+                    // router and bias pick different experts per token.
+                    let router = |e: usize, c: usize| ((e * 5 + c * 3) % 7) as f32 * 0.1 - 0.3;
+                    tensors.push(Tensor::floats(
+                        &format!("blk.{i}.ffn_gate_inp.weight"),
+                        &[WIDTH, count],
+                        (0..count * WIDTH).map(|k| router(k / WIDTH, k % WIDTH)),
+                    ));
+                    let bias = [0.0, 0.2, -0.1, 0.05];
+                    tensors.push(Tensor::floats(
+                        &format!("blk.{i}.exp_probs_b.bias"),
+                        &[count],
+                        (0..count).map(|e| bias[e % 4]),
+                    ));
+                    for (which, name) in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        // Every stack holds `count` experts of WIDTH rows.
+                        tensors.push(Tensor::quantized(
+                            &format!("blk.{i}.{name}.weight"),
+                            Kind::Q8_0,
+                            WIDTH * count,
+                            |r| {
+                                (0..WIDTH)
+                                    .map(|c| ((r * 7 + c * 5 + which * 3 + i * 11) % 5) as i8 - 2)
+                                    .collect()
+                            },
+                        ));
+                    }
+                }
+                _ => {
+                    for name in ["ffn_gate", "ffn_up", "ffn_down"] {
+                        tensors.push(zero(name, WIDTH, WIDTH));
+                    }
+                }
             }
         }
         write(&meta, &tensors)
@@ -235,6 +299,16 @@ struct Tensor {
 }
 
 impl Tensor {
+    /// An F32 tensor with the given dimensions, values in row-major order.
+    fn floats(name: &str, dims: &[usize], values: impl Iterator<Item = f32>) -> Self {
+        Self {
+            name: name.into(),
+            code: 0,
+            dims: dims.to_vec(),
+            data: values.flat_map(|v| v.to_le_bytes()).collect(),
+        }
+    }
+
     fn ones(name: &str, n: usize) -> Self {
         Self {
             name: name.into(),
@@ -728,4 +802,92 @@ fn unlisted_file_is_read_into_its_final_allocation_once() {
     .unwrap();
     assert_eq!(streamed.load_profile().retention_reason, "stream");
     assert!(!streamed.weights_resident());
+}
+
+#[test]
+fn lfm2moe_is_refused_unless_its_expert_settings_are_exact() {
+    open(&Spec::lfm2moe()).expect("synthetic lfm2moe should load");
+    for (what, spec) in [
+        (
+            "softmax gating",
+            Spec::lfm2moe().with("lfm2moe.expert_gating_func", Meta::U32(1)),
+        ),
+        (
+            "expert count",
+            Spec::lfm2moe().with("lfm2moe.expert_count", Meta::U32(3)),
+        ),
+        (
+            "no used experts",
+            Spec::lfm2moe().with("lfm2moe.expert_used_count", Meta::U32(0)),
+        ),
+        (
+            "more used than experts",
+            Spec::lfm2moe().with("lfm2moe.expert_used_count", Meta::U32(5)),
+        ),
+        // The tensors follow the lead count of the spec (1), only the
+        // metadata changes, so the two disagree.
+        (
+            "too many leading dense blocks",
+            Spec::lfm2moe().with("lfm2moe.leading_dense_block_count", Meta::U32(2)),
+        ),
+        (
+            "too few leading dense blocks",
+            Spec::lfm2moe().with("lfm2moe.leading_dense_block_count", Meta::U32(0)),
+        ),
+        (
+            "expert width",
+            Spec::lfm2moe().with("lfm2moe.expert_feed_forward_length", Meta::U32(32)),
+        ),
+        (
+            "weight normalization",
+            Spec::lfm2moe().with("lfm2moe.expert_weights_norm", Meta::U32(1)),
+        ),
+        (
+            "weight scale",
+            Spec::lfm2moe().with("lfm2moe.expert_weights_scale", Meta::F32(2.)),
+        ),
+        (
+            "group limit",
+            Spec::lfm2moe().with("lfm2moe.expert_group_count", Meta::U32(2)),
+        ),
+        (
+            "no expert settings",
+            Spec {
+                moe: None,
+                ..Spec::lfm2moe()
+            },
+        ),
+    ] {
+        assert!(open(&spec).is_err(), "{what} was accepted");
+    }
+}
+
+#[test]
+fn expert_logits_are_identical_across_threads_and_prompt_batching() {
+    let prompt = [5, 9, 3, 200, 17, 5, 42, 8];
+    let mut reference: Option<Vec<f32>> = None;
+    for threads in [1, 2, 4] {
+        let mut model = open(&Spec::lfm2moe()).unwrap();
+        let batched = {
+            let mut request = model.open_request(16, 8, threads, 0).unwrap();
+            request.evaluate(&prompt).unwrap();
+            request.logits().unwrap().to_vec()
+        };
+        let stepped = {
+            let mut request = model.open_request(16, 1, threads, 0).unwrap();
+            for id in prompt {
+                request.evaluate(&[id]).unwrap();
+            }
+            request.logits().unwrap().to_vec()
+        };
+        assert_eq!(
+            batched, stepped,
+            "batch versus one token, threads {threads}"
+        );
+        match &reference {
+            Some(first) => assert_eq!(*first, batched, "threads {threads}"),
+            None => reference = Some(batched),
+        }
+    }
+    assert!(reference.unwrap().iter().all(|v| v.is_finite()));
 }
