@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 pub(super) fn arch(m: &HashMap<&str, Value<'_>>) -> Option<&'static str> {
     match m.get("general.architecture") {
-        Some(Value::Text(name)) => ["qwen3", "qwen2", "lfm2", "lfm2moe", "llama"]
+        Some(Value::Text(name)) => ["qwen3", "qwen2", "gemma3", "lfm2", "lfm2moe", "llama"]
             .into_iter()
             .find(|known| known == name),
         _ => None,
@@ -37,6 +37,17 @@ pub(super) fn metadata(
     if blocks == 0 || blocks > tensors {
         return Err("block count disagrees with the tensor table".into());
     }
+    // The 27B model (62 blocks) scales attention by its embedding width, not
+    // by the head size. Refuse it rather than guess. The sliding window is
+    // required: a file without one is not read as all-global by guess.
+    if arch == "gemma3" {
+        if blocks == 62 {
+            return Err("Gemma 3 27B is not supported: its attention scale differs".into());
+        }
+        if !matches!(m.get("gemma3.attention.sliding_window"), Some(Value::Uint(n)) if *n > 0) {
+            return Err("Gemma 3 file has no sliding window".into());
+        }
+    }
     // A setting stored as an array or an exotic integer type cannot be
     // compared with what the decoder implements, so it is not ignored.
     for key in opaque {
@@ -51,10 +62,31 @@ pub(super) fn metadata(
             continue;
         };
         let supported = match name {
+            // Gemma 3: the local base, the global linear scale, and the window.
+            "rope.freq_base_swa" if arch == "gemma3" => {
+                matches!(value, Value::Float(v) if v.is_finite() && *v > 0.)
+            }
+            "rope.scaling.factor" if arch == "gemma3" => {
+                matches!(value, Value::Float(v) if v.is_finite() && *v > 0.)
+            }
+            "attention.sliding_window" if arch == "gemma3" => {
+                matches!(value, Value::Uint(n) if *n > 0)
+            }
+            // The 5:1 local/global pattern is fixed by the code, not read.
+            "attention.sliding_window_pattern" if arch == "gemma3" => {
+                matches!(value, Value::Uint(6))
+            }
+            // Gemma 3 has no logit cap. A non-zero cap would change the logits.
+            "final_logit_softcapping" if arch == "gemma3" => {
+                matches!(value, Value::Float(v) if *v == 0.)
+            }
             "rope.dimension_count" | "attention.key_length" | "attention.value_length" => {
                 matches!(value, Value::Uint(n) if *n as usize == head)
             }
-            "rope.scaling.type" => matches!(value, Value::Text("none")),
+            "rope.scaling.type" => {
+                matches!(value, Value::Text("none"))
+                    || (arch == "gemma3" && matches!(value, Value::Text("linear")))
+            }
             // Only the three-tap window is implemented.
             "shortconv.l_cache" => matches!(value, Value::Uint(3)),
             // Expert routing is implemented for sigmoid gating with the bias
@@ -70,7 +102,8 @@ pub(super) fn metadata(
             }
             // Qwen3 sizes heads by key_length. Elsewhere the heads must tile
             // the embedding exactly, or the head size would be a rounded one.
-            "attention.head_count" if arch != "qwen3" => {
+            // Gemma 3 sizes heads by key_length, which is not the embedding over heads.
+            "attention.head_count" if arch != "qwen3" && arch != "gemma3" => {
                 matches!(value, Value::Uint(n) if (*n as usize).checked_mul(head) == Some(width))
             }
             // Any other expert setting (weight norm or scale, group limits)
@@ -98,6 +131,8 @@ pub(super) enum Frame {
     ChatMl { system: bool },
     /// `<|start_header_id|>role<|end_header_id|>` ... `<|eot_id|>` (Llama 3).
     Llama3,
+    /// `<start_of_turn>role` ... `<end_of_turn>` (Gemma 3).
+    Gemma,
 }
 
 /// The default system message of the official Qwen2 template.
@@ -140,6 +175,14 @@ pub(super) fn chat(m: &HashMap<&str, Value<'_>>, tokenizer: &Tokenizer) -> Resul
             return Ok(None);
         };
         (Frame::Llama3, eot)
+    } else if template.contains("<start_of_turn>") && template.contains("<end_of_turn>") {
+        let (Ok(_), Ok(end)) = (
+            tokenizer.control_id("<start_of_turn>"),
+            tokenizer.control_id("<end_of_turn>"),
+        ) else {
+            return Ok(None);
+        };
+        (Frame::Gemma, end)
     } else {
         return Ok(None);
     };
@@ -207,8 +250,14 @@ pub(super) fn shapes(
         )?;
         used += 1;
     }
+    // Gemma 3 is the only family with post-norms. Its heads are 256 wide.
+    let gemma = plan.blocks.first().is_some_and(|b| b.post_mixer.is_some());
     for b in &plan.blocks {
         check(vector(b.norm, width) && vector(b.ffn_norm, width), "norm")?;
+        for post in [b.post_mixer, b.post_ffn].into_iter().flatten() {
+            check(vector(post, width), "post norm")?;
+            used += 1;
+        }
         match b.ffn {
             Ffn::Dense { gate, up, down } => {
                 let hidden = gate.rows;
@@ -276,7 +325,12 @@ pub(super) fn shapes(
             }
             Mixer::Attention(a) => {
                 // The attention kernels are written for these head sizes.
-                check(matches!(head, 64 | 128), "attention head size")?;
+                // Gemma 3 runs every layer through the generic windowed kernel,
+                // which takes any head size. The other kernels need 64 or 128.
+                check(
+                    matches!(head, 64 | 128) || (gemma && head == 256),
+                    "attention head size",
+                )?;
                 check(
                     a.query.cols == width
                         && a.key.cols == width

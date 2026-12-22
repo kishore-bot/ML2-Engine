@@ -19,9 +19,17 @@ pub(super) struct Plan {
 pub(super) struct Block {
     pub norm: Span,
     pub mixer: Mixer,
+    /// Gemma 3: RMS norm of the attention output, before the residual add.
+    pub post_mixer: Option<Span>,
     pub ffn_norm: Span,
     pub ffn: Ffn,
+    /// Gemma 3: RMS norm of the feed-forward output, before the residual add.
+    pub post_ffn: Option<Span>,
 }
+
+/// Gemma 3 puts one local (sliding-window) layer before every global one
+/// in each group of six: layers 0 to 4 are local, layer 5 is global.
+pub(super) const GEMMA_PATTERN: usize = 6;
 #[derive(Clone, Copy)]
 pub(super) enum Ffn {
     Dense { gate: Span, up: Span, down: Span },
@@ -86,6 +94,9 @@ pub(super) struct Attention {
     /// Query, key and value biases, F32 (Qwen2).
     pub bias: Option<[Span; 3]>,
     pub output: Span,
+    /// Gemma 3 local layer: keys more than the window back are masked, and
+    /// the layer uses the local RoPE base.
+    pub local: bool,
 }
 
 impl Experts {
@@ -137,6 +148,15 @@ impl Plan {
         if head == 0 || !head.is_multiple_of(2) {
             return Err("unsupported rotary head shape".into());
         }
+        // Image tensors come from a separate projector. A text-only decoder
+        // would ignore them, so refuse them by name.
+        if arch == "gemma3"
+            && spans
+                .keys()
+                .any(|k| k.starts_with("v.") || k.starts_with("mm."))
+        {
+            return Err("vision tensors are not supported; use the text-only file".into());
+        }
         let mut blocks = Vec::with_capacity(count);
         let mut projection_rows = 0;
         let mut kv_rows = 0;
@@ -185,6 +205,7 @@ impl Plan {
                         None
                     },
                     output: get("attn_output")?,
+                    local: arch == "gemma3" && i % GEMMA_PATTERN < GEMMA_PATTERN - 1,
                 })
             };
             // A block is an expert block exactly when the file says so and the
@@ -230,11 +251,22 @@ impl Plan {
                     }
                 }
             };
+            let gemma = arch == "gemma3";
             blocks.push(Block {
                 norm: get("attn_norm")?,
                 mixer,
+                post_mixer: if gemma {
+                    Some(get("post_attention_norm")?)
+                } else {
+                    None
+                },
                 ffn_norm: get("ffn_norm")?,
                 ffn,
+                post_ffn: if gemma {
+                    Some(get("post_ffw_norm")?)
+                } else {
+                    None
+                },
             });
         }
         let embedding = resolve("token_embd")?;

@@ -14,6 +14,13 @@ pub(super) fn silu_mul(g: f32, u: f32) -> f32 {
     g / (1. + gate_exp(-g)) * u
 }
 
+/// GELU with the tanh approximation, times `u`. Gemma 3's gated feed-forward.
+#[inline]
+pub(super) fn gelu_mul(g: f32, u: f32) -> f32 {
+    let inner = (2. / std::f32::consts::PI).sqrt() * (g + 0.044715 * g * g * g);
+    0.5 * g * (1. + inner.tanh()) * u
+}
+
 impl Model {
     pub(super) fn feed_forward_residual(
         &mut self,
@@ -27,13 +34,19 @@ impl Model {
         self.residual(d, gate, x)
     }
 
-    fn feed_forward(
+    pub(super) fn feed_forward(
         &mut self,
         g: Span,
         u: Span,
         z: &[Vec<f32>],
         gate: &mut [Vec<f32>],
     ) -> Result<()> {
+        // Gemma 3 uses GELU in place of SiLU. Every other family is unchanged.
+        let act: fn(f32, f32) -> f32 = if self.gemma.is_some() {
+            gelu_mul
+        } else {
+            silu_mul
+        };
         if z.len() == 1
             && self.reader.held_rows(g).is_some()
             && self.reader.held_rows(u).is_some()
@@ -46,14 +59,20 @@ impl Model {
             && self.pool.config.split_decode
         {
             gate[0].resize(g.rows, 0.);
-            return self.fused_rows(g, u, &z[0], &mut gate[0]);
+            return self.fused_rows(g, u, &z[0], &mut gate[0], act);
         }
         self.linear(g, z, gate)?;
-        self.reader
-            .project_batch(&mut self.pool, u, z, gate, silu_mul)
+        self.reader.project_batch(&mut self.pool, u, z, gate, act)
     }
 
-    fn fused_rows(&mut self, g: Span, u: Span, x: &[f32], out: &mut [f32]) -> Result<()> {
+    fn fused_rows(
+        &mut self,
+        g: Span,
+        u: Span,
+        x: &[f32],
+        out: &mut [f32],
+        act: fn(f32, f32) -> f32,
+    ) -> Result<()> {
         let start = self.reader.timer.start();
         let (Some(left), Some(right)) = (self.reader.held_rows(g), self.reader.held_rows(u)) else {
             return Err("short matrix".into());
@@ -72,7 +91,7 @@ impl Model {
                     let span = first..first + dest.len() * g.stride;
                     a.dot_rows(g.kind, &left[span.clone()], g.stride, |j, y| dest[j] = y)?;
                     a.dot_rows(u.kind, &right[span], u.stride, |j, y| {
-                        dest[j] = silu_mul(dest[j], y)
+                        dest[j] = act(dest[j], y)
                     })?;
                     Ok(())
                 })?;

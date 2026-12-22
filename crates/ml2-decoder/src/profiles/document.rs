@@ -35,6 +35,25 @@ fn user_ids(t: &Tokenizer, user: &str, frame: Frame, drop_missing: bool) -> Resu
             ids.extend(t.encode_part("assistant\n", false)?);
             Ok(ids)
         }
+        Frame::Gemma => {
+            // As llama.cpp's Gemma template: the content is trimmed, and the
+            // reply starts after `model`. Gemma has no separate system turn.
+            let escaped = t.neutralize(user.trim_ascii());
+            let start = t.control_id("<start_of_turn>")?;
+            let end = t.control_id("<end_of_turn>")?;
+            let mut ids = vec![start];
+            let turn = format!("user\n{escaped}");
+            ids.extend(if drop_missing {
+                t.encode_special_with_fallback(&turn, true)?
+            } else {
+                t.encode_special(&turn)?
+            });
+            ids.push(end);
+            ids.extend(t.encode_part("\n", false)?);
+            ids.push(start);
+            ids.extend(t.encode_part("model\n", false)?);
+            Ok(ids)
+        }
         Frame::Llama3 => {
             // Llama 3 trims the message, as llama.cpp does.
             let escaped = t.neutralize(user.trim_ascii());
@@ -88,5 +107,10 @@ pub(super) fn close_turn_ids(t: &Tokenizer, frame: Frame) -> Result<Vec<usize>> 
             Ok(ids)
         }
         Frame::Llama3 => Ok(vec![t.control_id("<|eot_id|>")?]),
+        Frame::Gemma => {
+            let mut ids = vec![t.control_id("<end_of_turn>")?];
+            ids.extend(t.encode_part("\n", false)?);
+            Ok(ids)
+        }
     }
 }

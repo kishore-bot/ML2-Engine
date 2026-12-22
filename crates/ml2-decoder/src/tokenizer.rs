@@ -7,6 +7,83 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
 };
+
+// SentencePiece words: one run of text, merged by score, with byte fallback.
+impl Tokenizer {
+    fn spm_words(spm: &Spm, text: &str, result: &mut Vec<usize>) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut escaped = text.replace(' ', "▁");
+        // llama.cpp adds the prefix even when the text already starts with a space.
+        if spm.space_prefix {
+            escaped.insert(0, '▁');
+        }
+        // One symbol per character: (start, length). A merged-away symbol has length 0.
+        let mut spans: Vec<(usize, usize)> = escaped
+            .char_indices()
+            .map(|(i, c)| (i, c.len_utf8()))
+            .collect();
+        let n = spans.len();
+        let mut prev: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
+        let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+        let mut queue = BinaryHeap::new();
+        let try_add = |left: usize,
+                       right: usize,
+                       spans: &[(usize, usize)],
+                       queue: &mut BinaryHeap<Bigram>| {
+            let size = spans[left].1 + spans[right].1;
+            let piece = &escaped[spans[left].0..spans[left].0 + size];
+            if let Some(&id) = spm.ids.get(piece) {
+                queue.push(Bigram {
+                    score: spm.scores[id],
+                    left,
+                    right,
+                    size,
+                });
+            }
+        };
+        for i in 1..n {
+            try_add(i - 1, i, &spans, &mut queue);
+        }
+        while let Some(bigram) = queue.pop() {
+            let (left, right) = (bigram.left, bigram.right);
+            if spans[left].1 == 0
+                || spans[right].1 == 0
+                || spans[left].1 + spans[right].1 != bigram.size
+            {
+                continue;
+            }
+            spans[left].1 += spans[right].1;
+            spans[right].1 = 0;
+            next[left] = next[right];
+            if let Some(after) = next[right] {
+                prev[after] = Some(left);
+            }
+            if let Some(before) = prev[left] {
+                try_add(before, left, &spans, &mut queue);
+            }
+            if let Some(after) = next[left] {
+                try_add(left, after, &spans, &mut queue);
+            }
+        }
+        let mut at = (n > 0).then_some(0);
+        while let Some(i) = at {
+            let (start, len) = spans[i];
+            let piece = &escaped[start..start + len];
+            match spm.ids.get(piece) {
+                Some(&id) => result.push(id),
+                None => {
+                    for byte in piece.bytes() {
+                        result.push(spm.bytes[byte as usize].ok_or("missing byte token")?);
+                    }
+                }
+            }
+            at = next[i];
+        }
+        Ok(())
+    }
+}
 pub struct Tokenizer {
     pieces: Pieces,
     hidden_pieces: Vec<bool>,
@@ -18,6 +95,91 @@ pub struct Tokenizer {
     special: Vec<(String, usize, bool)>,
     /// Newline runs have their own alternative in the split pattern.
     newline_runs: bool,
+    /// SentencePiece scores and lookups, for files whose model is `llama`.
+    spm: Option<Spm>,
+}
+
+/// SentencePiece vocabulary. Adjacent pieces merge by score, not by rank.
+struct Spm {
+    /// Piece text as stored, with `▁` for a space, to its id. First wins.
+    ids: HashMap<String, usize>,
+    scores: Vec<f32>,
+    /// The byte-fallback piece `<0xNN>` for each byte.
+    bytes: [Option<usize>; 256],
+    /// Whether a raw run of text gets a leading space marker.
+    space_prefix: bool,
+}
+
+/// A candidate merge. The highest score goes first, then the leftmost pair.
+#[derive(Clone, Copy)]
+struct Bigram {
+    score: f32,
+    left: usize,
+    right: usize,
+    size: usize,
+}
+
+impl PartialEq for Bigram {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Bigram {}
+impl PartialOrd for Bigram {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Bigram {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+/// `<0xNN>`, the byte-fallback piece for `NN`.
+fn byte_piece(text: &str) -> Option<u8> {
+    let hex = text.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// The bytes a SentencePiece piece stands for in output.
+fn spm_piece(out: &mut Vec<u8>, text: &str) {
+    match byte_piece(text) {
+        Some(byte) => out.push(byte),
+        None => out.extend_from_slice(text.replace('▁', " ").as_bytes()),
+    }
+}
+
+impl Spm {
+    fn load(header: &ml_tensor::gguf::Header<'_>, table: &[&str]) -> Result<Self, String> {
+        let scores = header.float32s("tokenizer.ggml.scores")?;
+        if scores.len() != table.len() {
+            return Err("SentencePiece scores disagree with the vocabulary".into());
+        }
+        let mut ids = HashMap::with_capacity(table.len());
+        let mut bytes = [None; 256];
+        for (id, text) in table.iter().enumerate() {
+            ids.entry((*text).to_string()).or_insert(id);
+            if let Some(byte) = byte_piece(text) {
+                bytes[byte as usize] = Some(id);
+            }
+        }
+        let space_prefix = !matches!(
+            header.metadata().get("tokenizer.ggml.add_space_prefix"),
+            Some(ml_tensor::gguf::Value::Bool(false))
+        );
+        Ok(Self {
+            ids,
+            scores,
+            bytes,
+            space_prefix,
+        })
+    }
 }
 // GPT-style byte tokens use Latin-1 plus replacement code points starting
 // at 256. Avoid hashing every character of the vocabulary and merge table.
@@ -113,19 +275,31 @@ impl Vocabulary {
 
 impl Tokenizer {
     pub(crate) fn load(header: &ml_tensor::gguf::Header<'_>) -> Result<Self, String> {
-        let table = header.strings("tokenizer.ggml.tokens")?;
-        let merges = header.strings("tokenizer.ggml.merges")?;
-        #[cfg(feature = "ablation")]
-        let vocabulary = if crate::ablation::disabled("tokenizer") {
-            Vocabulary::baseline(&table, &merges)?
-        } else {
-            Vocabulary::build(&table, &merges)?
-        };
-        #[cfg(not(feature = "ablation"))]
-        let vocabulary = Vocabulary::build(&table, &merges)?;
-        let Vocabulary { pieces, ranks } = vocabulary;
         use ml_tensor::gguf::Value;
+        let table = header.strings("tokenizer.ggml.tokens")?;
         let meta = header.metadata();
+        // A SentencePiece file names its model `llama` and has scores, not merges.
+        let (pieces, ranks, spm) =
+            if matches!(meta.get("tokenizer.ggml.model"), Some(Value::Text("llama"))) {
+                let spm = Spm::load(header, &table)?;
+                (
+                    Pieces::build_with(&table, spm_piece)?,
+                    Ranks::new(),
+                    Some(spm),
+                )
+            } else {
+                let merges = header.strings("tokenizer.ggml.merges")?;
+                #[cfg(feature = "ablation")]
+                let vocabulary = if crate::ablation::disabled("tokenizer") {
+                    Vocabulary::baseline(&table, &merges)?
+                } else {
+                    Vocabulary::build(&table, &merges)?
+                };
+                #[cfg(not(feature = "ablation"))]
+                let vocabulary = Vocabulary::build(&table, &merges)?;
+                let Vocabulary { pieces, ranks } = vocabulary;
+                (pieces, ranks, None)
+            };
         let bos = match meta.get("tokenizer.ggml.add_bos_token") {
             Some(Value::Bool(true)) => match meta.get("tokenizer.ggml.bos_token_id") {
                 Some(Value::Uint(id)) => Some(*id as usize),
@@ -133,12 +307,12 @@ impl Tokenizer {
             },
             _ => None,
         };
-        let pattern=match meta.get("tokenizer.ggml.pre"){
+        let pattern=if spm.is_some(){Regex::new(r"(?s).")}else{match meta.get("tokenizer.ggml.pre"){
             Some(Value::Text("smollm"))=>Regex::new(r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+"),
             Some(Value::Text("qwen2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"),
             // Digits in groups of up to three. `\s+(?!\S)` is applied in split_words.
             Some(Value::Text("llama-bpe"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"),
-            Some(Value::Text("lfm2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"), _=>return Err("unsupported tokenizer".into())}.map_err(|e|e.to_string())?;
+            Some(Value::Text("lfm2"))=>Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"), _=>return Err("unsupported tokenizer".into())}}.map_err(|e|e.to_string())?;
         // GGUF token types: 2 unknown, 3 control, 4 user-defined.
         let types = header
             .int32s("tokenizer.ggml.token_type")
@@ -161,6 +335,7 @@ impl Tokenizer {
             ranks,
             pattern,
             bos,
+            spm,
         })
     }
     pub(crate) fn control_id(&self, marker: &str) -> Result<usize, String> {
@@ -271,6 +446,9 @@ impl Tokenizer {
         drop_missing: bool,
         result: &mut Vec<usize>,
     ) -> Result<(), String> {
+        if let Some(spm) = &self.spm {
+            return Self::spm_words(spm, text, result);
+        }
         // Keep unrepresentable bytes in place until merges finish so their
         // neighbors never form pairs that did not occur in the input.
         let mut rest = text;
@@ -503,7 +681,7 @@ mod tests {
         let Some(dir) = std::env::var_os("ML2_VOCAB_DIR") else {
             return;
         };
-        for name in ["qwen2", "llama-bpe"] {
+        for name in ["qwen2", "llama-bpe", "llama-spm"] {
             let path = std::path::Path::new(&dir).join(format!("ggml-vocab-{name}.gguf"));
             let bytes = std::fs::read(&path).unwrap();
             let header = ml_tensor::gguf::Header::parse(&bytes).unwrap();

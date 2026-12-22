@@ -98,6 +98,7 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 |---|---|
 | Architectures | `qwen3`, `lfm2`, `llama` (tested with Qwen3, LFM2.5 and SmolLM2) |
 | Added, synthetic tests only | `qwen2` (Qwen 2.5 Instruct) and Llama 3.2 Instruct 1B/3B (`llama` with `rope_freqs` and the llama-bpe tokenizer). Not yet run on a real checkpoint. |
+| Added, synthetic tests only | Gemma 3 1B and 4B text models (`gemma3`, SentencePiece tokenizer). Vision tensors are refused and 27B is refused. Not yet run on a real checkpoint. |
 | Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
 | Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
 | Context | Up to 8,192 tokens |
@@ -148,7 +149,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 ~~~
 
-Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25` or `ML2_LLAMA32` to the matching GGUF file and add `-- --ignored --test-threads=1`.
+Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` or `ML2_GEMMA3` to the matching GGUF file and add `-- --ignored --test-threads=1`.
 
 ## Known limits
 
