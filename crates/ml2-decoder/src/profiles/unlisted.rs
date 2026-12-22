@@ -1,14 +1,14 @@
 //! Checks for GGUF files outside the digest list. A digest vouched for the
 //! shapes and math of a listed file. Here the metadata and tensors must, so
 //! anything the decoder would silently ignore is rejected.
-use super::{Result, plan::Mixer, plan::Plan};
+use super::{Result, plan::Ffn, plan::Mixer, plan::Plan};
 use crate::Tokenizer;
 use ml_tensor::gguf::{Kind, Span, Value};
 use std::collections::HashMap;
 
 pub(super) fn arch(m: &HashMap<&str, Value<'_>>) -> Option<&'static str> {
     match m.get("general.architecture") {
-        Some(Value::Text(name)) => ["qwen3", "lfm2", "llama"]
+        Some(Value::Text(name)) => ["qwen3", "lfm2", "lfm2moe", "llama"]
             .into_iter()
             .find(|known| known == name),
         _ => None,
@@ -57,6 +57,13 @@ pub(super) fn metadata(
             "rope.scaling.type" => matches!(value, Value::Text("none")),
             // Only the three-tap window is implemented.
             "shortconv.l_cache" => matches!(value, Value::Uint(3)),
+            // Expert routing is implemented for sigmoid gating with the bias
+            // added to the probabilities for selection only.
+            "expert_gating_func" => matches!(value, Value::Uint(2)),
+            "expert_count"
+            | "expert_used_count"
+            | "expert_feed_forward_length"
+            | "leading_dense_block_count" => matches!(value, Value::Uint(n) if *n > 0),
             "rope.freq_base" => matches!(value, Value::Float(v) if v.is_finite() && *v > 0.),
             "attention.layer_norm_rms_epsilon" => {
                 matches!(value, Value::Float(v) if v.is_finite() && *v > 0.)
@@ -66,10 +73,14 @@ pub(super) fn metadata(
             "attention.head_count" if arch != "qwen3" => {
                 matches!(value, Value::Uint(n) if (*n as usize).checked_mul(head) == Some(width))
             }
+            // Any other expert setting (weight norm or scale, group limits)
+            // changes the routing math, which is not implemented.
             _ => {
                 !name.starts_with("rope.scaling")
                     && !name.contains("sliding_window")
                     && !name.ends_with("_scale")
+                    && !name.starts_with("expert")
+                    && !name.contains("router")
             }
         };
         if !supported {
@@ -163,18 +174,50 @@ pub(super) fn shapes(
     }
     for b in &plan.blocks {
         check(vector(b.norm, width) && vector(b.ffn_norm, width), "norm")?;
-        let hidden = b.gate.rows;
-        check(
-            matrix(b.gate, hidden, width)
-                && matrix(b.up, hidden, width)
-                && matrix(b.down, width, hidden),
-            "feed-forward",
-        )?;
-        check(
-            [b.gate, b.up, b.down].into_iter().all(projectable),
-            "feed-forward type",
-        )?;
-        used += 5;
+        match b.ffn {
+            Ffn::Dense { gate, up, down } => {
+                let hidden = gate.rows;
+                check(
+                    matrix(gate, hidden, width)
+                        && matrix(up, hidden, width)
+                        && matrix(down, width, hidden),
+                    "feed-forward",
+                )?;
+                check(
+                    [gate, up, down].into_iter().all(projectable),
+                    "feed-forward type",
+                )?;
+                used += 5;
+            }
+            Ffn::Experts(e) => {
+                // The router is F32, one row of logits per expert. The bias
+                // is F32 with one value per expert.
+                check(
+                    matrix(e.router, e.count, width) && e.router.kind == Kind::F32,
+                    "router",
+                )?;
+                check(
+                    vector(e.bias, e.count) && e.bias.kind == Kind::F32,
+                    "expert bias",
+                )?;
+                check(
+                    matrix(e.gate, e.hidden * e.count, width)
+                        && matrix(e.up, e.hidden * e.count, width)
+                        && e.gate.kind == e.up.kind
+                        && matrix(e.down, width * e.count, e.hidden),
+                    "expert stacks",
+                )?;
+                check(
+                    [e.gate, e.up, e.down].into_iter().all(projectable),
+                    "expert type",
+                )?;
+                check(
+                    e.used >= 1 && e.used <= e.count && e.count >= 1,
+                    "expert counts",
+                )?;
+                used += 7;
+            }
+        }
         match b.mixer {
             Mixer::Convolution {
                 input,
@@ -309,8 +352,9 @@ mod tests {
             ("blk.0.shortconv.conv.weight".to_string(), f(32, 3)),
             ("blk.0.shortconv.out_proj.weight".to_string(), q(32, 32)),
         ]);
-        let compile =
-            |spans: &HashMap<String, Span>| Plan::compile(spans.clone(), "lfm2", 1, 32).unwrap();
+        let compile = |spans: &HashMap<String, Span>| {
+            Plan::compile(spans.clone(), "lfm2", 1, 32, None).unwrap()
+        };
         assert!(shapes(&compile(&spans), 10, 32, 32, 10).is_ok());
         for (name, bad) in [
             ("blk.0.shortconv.conv.weight", f(3, 32)),
@@ -350,7 +394,7 @@ mod tests {
             ("token_embd.weight".to_string(), span(10, 16)),
             ("output_norm.weight".to_string(), span(1, 16)),
         ]);
-        let plan = Plan::compile(spans, "llama", 0, 8).unwrap();
+        let plan = Plan::compile(spans, "llama", 0, 8, None).unwrap();
         assert!(shapes(&plan, 2, 16, 8, 10).is_ok());
         assert!(shapes(&plan, 3, 16, 8, 10).is_err());
         assert!(shapes(&plan, 2, 32, 8, 10).is_err());

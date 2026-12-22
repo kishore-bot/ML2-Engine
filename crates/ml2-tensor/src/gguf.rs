@@ -93,11 +93,18 @@ fn tensor_index(
             return Err("invalid tensor rank");
         }
         let cols = r.size()?;
-        let rows = if rank > 1 { r.size()? } else { 1 };
-        // Singleton trailing dimensions are equivalent to a matrix.
-        for _ in 2..rank {
-            if r.size()? != 1 {
-                return Err("unsupported tensor shape");
+        let mut rows = if rank > 1 { r.size()? } else { 1 };
+        // Singleton trailing dimensions are equivalent to a matrix. An expert
+        // stack (`*_exps.weight`) keeps its experts one after another, so the
+        // third dimension is folded into the rows: expert `e` is the run of
+        // rows starting at `e * rows / experts`.
+        for dim in 2..rank {
+            match r.size()? {
+                1 => {}
+                n if dim == 2 && name.ends_with("_exps.weight") => {
+                    rows = rows.checked_mul(n).ok_or("tensor shape overflow")?;
+                }
+                _ => return Err("unsupported tensor shape"),
             }
         }
         let (kind, block, width) = match r.u32()? {
@@ -483,6 +490,34 @@ mod hostile {
         for offset in [1 << 40, u64::MAX - 31, u64::MAX / 32 * 32] {
             assert!(hostile(1, &tensor([4, 4], offset)).is_err(), "{offset}");
         }
+    }
+
+    #[test]
+    fn expert_stacks_fold_into_rows_and_other_rank_three_tensors_are_rejected() {
+        let stack = |name: &str, dims: [u64; 3]| {
+            let mut t = key(name);
+            t.extend(3u32.to_le_bytes());
+            for d in dims {
+                t.extend(d.to_le_bytes());
+            }
+            t.extend(0u32.to_le_bytes());
+            t.extend(0u64.to_le_bytes());
+            let mut b = file(&[], 0, &t);
+            b[8..16].copy_from_slice(&1u64.to_le_bytes());
+            Header::parse(&b).and_then(|h| h.index(1 << 30))
+        };
+        let spans = stack("blk.2.ffn_gate_exps.weight", [256, 8, 4]).unwrap();
+        let span = spans["blk.2.ffn_gate_exps.weight"];
+        assert_eq!((span.cols, span.rows), (256, 32));
+        assert_eq!(span.stride, 256 * 4);
+        // Singleton third dimensions still describe a plain matrix.
+        assert!(stack("blk.2.attn_q.weight", [256, 8, 1]).is_ok());
+        // Only expert stacks may hold more than one matrix.
+        assert!(stack("blk.2.attn_q.weight", [256, 8, 4]).is_err());
+        assert!(stack("blk.2.ffn_gate_exps.weight", [256, 8, 4 << 40]).is_err());
+        assert!(stack("blk.2.ffn_gate_exps.weight", [256, 1 << 31, 4]).is_err());
+        assert!(stack("blk.2.ffn_gate_exps.weight", [256, 8, 0]).is_err());
+        assert!(stack("blk.2.ffn_gate_exps.weight", [256, 8, 4]).is_ok());
     }
 
     #[test]

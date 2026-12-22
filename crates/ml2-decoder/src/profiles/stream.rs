@@ -794,6 +794,32 @@ impl Reader {
         p.kernel[kind_index(s.kind)] += total.saturating_sub(pack + wait);
         Timer::threads(&mut p.projection_calls, threads);
     }
+    /// One expert's projection, always read in file layout. Expert stacks are
+    /// never listed for repacking, so no copy may overlap them. Finding one
+    /// means the layout is wrong, and the read fails rather than guessing.
+    pub(super) fn project_file(
+        &mut self,
+        pool: &mut Pool,
+        s: Span,
+        inputs: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        update: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<(), String> {
+        let end = s.start + s.rows * s.stride;
+        if self.panels.contains(s.start) || self.holes.iter().any(|&(a, b)| a < end && s.start < b)
+        {
+            return Err("expert matrix overlaps a repacked copy".into());
+        }
+        if out.len() != inputs.len()
+            || out.iter().any(|y| y.len() != s.rows)
+            || inputs.is_empty()
+            || inputs.iter().any(|x| x.len() != s.cols)
+        {
+            return Err("projection batch shape mismatch".into());
+        }
+        self.project_cpu(pool, [s], inputs, [out], update)
+    }
+
     // Input rows are prompt positions. Consume each file row once for the
     // whole microbatch. Each dot retains the single-token accumulation order.
     // Threads split the weight rows and tokens run innermost, so a weight row

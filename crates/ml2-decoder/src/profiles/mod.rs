@@ -3,6 +3,7 @@ mod attention;
 mod audit;
 mod cache;
 mod document;
+mod experts;
 mod fusion;
 mod kernels;
 mod kv;
@@ -14,7 +15,7 @@ pub use math::MathProfile;
 mod phases;
 mod plan;
 mod workspace;
-use plan::{Attention, Mixer, Plan};
+use plan::{Attention, Ffn, Mixer, Moe, Plan};
 use workspace::{BatchWorkspace, Workspace, append_angles, rotate};
 mod pool;
 pub use phases::Phases;
@@ -351,7 +352,18 @@ impl Model {
         }
         // Only a file outside the digest list may carry its own output head.
         let output = spans.get("output.weight").copied();
-        let mut plan = Plan::compile(spans, arch, blocks, head)?;
+        // Expert settings are required for `lfm2moe` and absent otherwise.
+        let moe = (arch == "lfm2moe")
+            .then(|| -> Result<Moe> {
+                Ok(Moe {
+                    leading: uint(&format!("{arch}.leading_dense_block_count"))?,
+                    count: uint(&format!("{arch}.expert_count"))?,
+                    used: uint(&format!("{arch}.expert_used_count"))?,
+                    hidden: uint(&format!("{arch}.expert_feed_forward_length"))?,
+                })
+            })
+            .transpose()?;
+        let mut plan = Plan::compile(spans, arch, blocks, head, moe)?;
         let mut chat = None;
         let instruct = if listed.is_none() {
             if let Some(output) = output {
@@ -835,7 +847,7 @@ impl Model {
                     let m = &mut self.reader.timer.phases.math;
                     // The reference already computes only one final FFN row.
                     m.skipped_ffn_rows += 1;
-                    for span in [layer.gate, layer.up, layer.down] {
+                    for span in layer.ffn.dense_spans() {
                         m.skip(span, 1);
                     }
                 }
@@ -857,11 +869,16 @@ impl Model {
             if self.audit {
                 audit::row(i, "ffn_norm", &z[z.len() - 1])?;
             }
-            self.feed_forward_residual([layer.gate, layer.up, layer.down], z, gate, x)?;
+            match layer.ffn {
+                Ffn::Dense { gate: g, up, down } => {
+                    self.feed_forward_residual([g, up, down], z, gate, x)?;
+                }
+                Ffn::Experts(experts) => self.expert_residual(experts, z, x)?,
+            }
             if let Some(t) = started {
                 let m = &mut self.reader.timer.phases.math;
                 m.feed_forward += t.elapsed();
-                for span in [layer.gate, layer.up, layer.down] {
+                for span in layer.ffn.dense_spans() {
                     m.projection(span, z.len());
                 }
             }
@@ -975,7 +992,12 @@ impl Model {
             };
             transient = transient
                 .max(mixing)
-                .max(layer.gate.rows as u128)
+                .max(match layer.ffn {
+                    Ffn::Dense { gate, .. } => gate.rows as u128,
+                    // Per token: the normalized input, its hidden row and the
+                    // expert output, while one expert's tokens are gathered.
+                    Ffn::Experts(e) => e.hidden as u128 + 2 * width,
+                })
                 .max(width);
         }
         // Per-token projection + K/V allocations coexist with temporary
