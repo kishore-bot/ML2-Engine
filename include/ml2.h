@@ -157,6 +157,10 @@ int32_t ml2_conversation_v1(ml2_handle handle, const ml2_request *request,
 int32_t ml2_calibrate_v1(ml2_handle handle, const ml2_request *request,
                          const uint8_t *text, uint32_t length);
 int32_t ml2_poll_v1(ml2_handle handle, ml2_event *event);
+/* As ml2_poll_v1, but blocks up to timeout_ms for an event (0 polls once).
+ * Returns AGAIN on timeout, or when ml2_cancel_v1 wakes the wait first. */
+int32_t ml2_wait_event_v1(ml2_handle handle, uint32_t timeout_ms,
+                          ml2_event *event);
 int32_t ml2_cancel_v1(ml2_handle handle, uint64_t request_id);
 int32_t ml2_trim_v1(ml2_handle handle);
 int32_t ml2_close_v1(ml2_handle handle);

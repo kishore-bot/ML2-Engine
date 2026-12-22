@@ -520,6 +520,26 @@ pub unsafe extern "C" fn ml2_poll_v1(handle: u64, event: *mut Event) -> i32 {
     })
 }
 
+/// Copy one event, waiting up to `timeout_ms` for it. Same arguments and
+/// initialization rules as `ml2_poll_v1`. Returns AGAIN on timeout, and also
+/// when `ml2_cancel_v1` wakes the wait before an event; call again then.
+/// # Safety
+/// The caller must initialize size and version and provide writable event storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_wait_event_v1(handle: u64, timeout_ms: u32, event: *mut Event) -> i32 {
+    boundary(|| {
+        unsafe {
+            check(event)?;
+        }
+        let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+        let next = find(handle)?.wait(timeout)?;
+        unsafe {
+            event.write(next);
+        }
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ml2_cancel_v1(handle: u64, request_id: u64) -> i32 {
     boundary(|| find(handle)?.cancel(request_id))

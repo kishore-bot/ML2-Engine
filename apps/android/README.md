@@ -44,7 +44,7 @@ adb logcat -s ML2Sample
 | `model` | File name. The first model found is used without it |
 | `repeat`, `runs`, `limit` | Prompt length in sentences, number of requests and reply tokens |
 | `threads`, `context` | Session settings |
-| `poll` | Milliseconds between checks for new text, 2 by default |
+| `wait_ms` | Longest wait per `awaitEvent` call in milliseconds, 100 by default. Events wake the wait at once; this only bounds how long a close takes to notice |
 | `log` | With `--ez log true` the engine writes its diagnostics to `engine.log` beside the models |
 | `env` | [Engine settings](../../docs/SETTINGS.md) as `NAME=value`, separated by commas |
 

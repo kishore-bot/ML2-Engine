@@ -133,14 +133,9 @@ JNI_METHOD(jint, setPrefixReuse)(JNIEnv*, jobject, jlong handle, jboolean enable
     return ml2_set_prefix_reuse_v1(handle, enabled ? 1 : 0);
 }
 
-JNI_METHOD(jint, poll)(JNIEnv* env, jobject, jlong handle, jlongArray info,
-                       jbyteArray payload) noexcept {
-    if (!info || !payload || env->GetArrayLength(info) < 8 ||
-        env->GetArrayLength(payload) < static_cast<jsize>(ML2_EVENT_BYTES)) return ML2_INVALID;
-    ml2_event event{};
-    event.size = sizeof(event);
-    event.version = ML2_ABI_VERSION;
-    const auto rc = ml2_poll_v1(handle, &event);
+// Copies a successful event into the Kotlin arrays. Shared by poll and awaitEvent.
+static jint publish(JNIEnv* env, jint rc, const ml2_event& event, jlongArray info,
+                    jbyteArray payload) noexcept {
     if (rc != ML2_OK) return rc;
     if (event.length > ML2_EVENT_BYTES) return ML2_INTERNAL;
     const std::array<jlong, 8> fields{
@@ -151,6 +146,30 @@ JNI_METHOD(jint, poll)(JNIEnv* env, jobject, jlong handle, jlongArray info,
     if (env->ExceptionCheck()) return ML2_INTERNAL;
     env->SetByteArrayRegion(payload, 0, event.length, reinterpret_cast<const jbyte*>(event.bytes));
     return ML2_OK;
+}
+
+JNI_METHOD(jint, poll)(JNIEnv* env, jobject, jlong handle, jlongArray info,
+                       jbyteArray payload) noexcept {
+    if (!info || !payload || env->GetArrayLength(info) < 8 ||
+        env->GetArrayLength(payload) < static_cast<jsize>(ML2_EVENT_BYTES)) return ML2_INVALID;
+    ml2_event event{};
+    event.size = sizeof(event);
+    event.version = ML2_ABI_VERSION;
+    const auto rc = ml2_poll_v1(handle, &event);
+    return publish(env, rc, event, info, payload);
+}
+
+// Blocks up to timeoutMs (negative counts as 0). AGAIN means timeout or cancel.
+JNI_METHOD(jint, awaitEvent)(JNIEnv* env, jobject, jlong handle, jint timeoutMs,
+                             jlongArray info, jbyteArray payload) noexcept {
+    if (!info || !payload || env->GetArrayLength(info) < 8 ||
+        env->GetArrayLength(payload) < static_cast<jsize>(ML2_EVENT_BYTES)) return ML2_INVALID;
+    ml2_event event{};
+    event.size = sizeof(event);
+    event.version = ML2_ABI_VERSION;
+    const auto timeout = static_cast<uint32_t>(timeoutMs < 0 ? 0 : timeoutMs);
+    const auto rc = ml2_wait_event_v1(handle, timeout, &event);
+    return publish(env, rc, event, info, payload);
 }
 
 JNI_METHOD(jint, cancel)(JNIEnv*, jobject, jlong handle, jlong id) noexcept {
