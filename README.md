@@ -47,7 +47,7 @@ The first token of the reply also arrives sooner:
 | LFM2.5 1.2B | 922 | **4.14 s** | 5.29 s |
 | 4B model | 177 | **2.82 s** | 3.64 s |
 
-This is one device. No phone has been compared with a current llama.cpp yet. See [all results and the method](docs/BENCHMARKS.md).
+This is one tablet. A partial comparison on a Nothing Phone (3a) Pro (SM7635) is also in the benchmarks: there ML2 led on the 881- and 3,521-token prompts and was about equal on the 177-token prompt. See [all results, caveats and the method](docs/BENCHMARKS.md).
 
 ## Quick start
 
@@ -96,9 +96,12 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 
 | | |
 |---|---|
-| Architectures | `qwen3`, `lfm2`, `llama` (tested with Qwen3, LFM2.5 and SmolLM2) |
-| Added, synthetic tests only | `qwen2` (Qwen 2.5 Instruct) and Llama 3.2 Instruct 1B/3B (`llama` with `rope_freqs` and the llama-bpe tokenizer). Not yet run on a real checkpoint. |
-| Added, synthetic tests only | Gemma 3 1B and 4B text models (`gemma3`, SentencePiece tokenizer). Vision tensors are refused and 27B is refused. Not yet run on a real checkpoint. |
+| Architectures | `qwen3`, `lfm2`, `lfm2moe` (LFM2-8B-A1B), `llama` (Llama 3.2 and SmolLM2), `qwen2` (Qwen 2.5), `gemma3` (Gemma 3 text) |
+| Run on a phone or tablet | Qwen3 and LFM2.5 (benchmarks), SmolLM2 (connector test) |
+| Run on a computer against llama.cpp | Llama 3.2 1B, Qwen 2.5 1.5B, Gemma 3 1B, LFM2-8B-A1B. Llama 3.2 1B matches llama.cpp byte for byte with repacking off; the others are within llama.cpp's own spread. Not yet run on a phone. |
+| Synthetic tests only | Llama 3.2 3B and Gemma 3 4B. Gemma 3 vision tensors and the 27B model are refused. |
+
+The [guide](docs/GUIDE.md#supported-devices-and-models) has the status of each family.
 | Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
 | Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
 | Context | Up to 8,192 tokens |
@@ -136,6 +139,7 @@ flowchart TD
 
 | Topic | Read |
 |---|---|
+| Start | [User guide](docs/GUIDE.md), [index of all docs](docs/README.md) |
 | Use | [Settings](docs/SETTINGS.md), [Kotlin connector](docs/ANDROID_CONNECTOR.md), [C interface](docs/C_API.md), [sample app](apps/android/README.md) |
 | Results | [Benchmarks and method](docs/BENCHMARKS.md), [changelog](CHANGELOG.md) |
 | Design | [Architecture](docs/ARCHITECTURE.md), [attention and history](docs/ATTENTION_KV.md), [profile-guided builds](docs/ANDROID_PGO.md) |
@@ -154,7 +158,9 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_Q
 ## Known limits
 
 - All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments and are never chosen automatically.
-- The speed lead is measured on one tablet. No phone has been compared with a current llama.cpp.
+- The main speed comparison is on one tablet. The phone comparison is partial (single runs) and does not cover every prompt length.
+- LFM2-8B-A1B (`lfm2moe`) matched llama.cpp on a computer but decodes about 2x slower there, because its experts are read without repacking. It has not run on a phone.
+- Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. The chat screen of the sample app has not been run on a device.
 - Chat remembers earlier turns only after the caller opens a conversation (`begin_conversation`, `ml2_conversation_v1` or `beginConversation`). Otherwise each question starts fresh.
 - A conversation has no sliding window. A turn that would not fit the context fails and changes nothing, so start a new chat to go on.
 - A cancelled turn is rolled back. Send the same message again.

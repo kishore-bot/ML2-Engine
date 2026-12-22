@@ -8,7 +8,7 @@ The defaults are the fastest settings measured. The environment variables below 
 |---|---|
 | `ML2_PREFILL_THREADS`, `ML2_DECODE_THREADS` | Threads for the prompt and for the reply, up to the thread count of the run |
 | `ML2_BATCH` | Prompt tokens per batch |
-| `ML2_SPEC_NGRAM` | Most guess-ahead tokens per step. 15 by default, 0 turns it off |
+| `ML2_SPEC_NGRAM` | Most guess-ahead tokens per step. 15 by default, 0 turns it off. Whether a pass is worth it uses costs measured during calibration on the device, or built-in defaults when calibration did not run |
 | `ML2_PROFILE=1` | Prints timings and kernel counts as JSON. Slower, so do not time with it |
 | `ML2_PROGRESS=1` | Prints the thread count and batch of every step |
 | `ML2_AUTO_PLAN=1` | C and Kotlin only. Chooses threads from battery, heat and memory before each request |
