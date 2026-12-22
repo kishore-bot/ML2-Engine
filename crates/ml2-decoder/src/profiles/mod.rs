@@ -16,7 +16,7 @@ mod phases;
 mod plan;
 mod workspace;
 use plan::{Attention, Ffn, Mixer, Moe, Plan};
-use workspace::{BatchWorkspace, Workspace, append_angles, rotate};
+use workspace::{BatchWorkspace, Workspace, append_angles, append_angles_at, rotate};
 mod pool;
 pub use phases::Phases;
 pub use pool::Parallelism;
@@ -113,11 +113,26 @@ pub struct Model {
     rope_factors: Option<Span>,
     /// NEOX pairing (element `j` with `j + half`). Llama pairs neighbors.
     split_rope: bool,
+    /// Gemma 3 settings. None for every other family.
+    gemma: Option<Gemma>,
 
     /// The caller's weight budget covers the file. The copy may be released
     /// under pressure or by a trim, and is read again when memory allows.
     retain_weights: bool,
 }
+/// Gemma 3 settings that the shared decoder does not use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Gemma {
+    /// Keys more than `window` positions back are masked on local layers.
+    window: usize,
+    /// Applied to each embedding row, never to the output head.
+    embed_scale: f32,
+    /// Rotary increment of local layers, from `rope.freq_base_swa` (10000 if absent).
+    local_inc: f32,
+    /// Position scale of global layers: 1 / `rope.scaling.factor`, or 1.
+    global_scale: f32,
+}
+
 // Range-reduced exponential for SwiGLU. Match the polynomial coefficients
 // of ggml-cpu vec.cpp so small errors do not move Q8_K rounding boundaries.
 fn gate_exp(x: f32) -> f32 {
@@ -337,8 +352,8 @@ impl Model {
             return Err("checkpoint architecture mismatch".into());
         }
         let width = uint(&format!("{arch}.embedding_length"))?;
-        let head = if arch == "qwen3" {
-            uint("qwen3.attention.key_length")?
+        let head = if matches!(arch, "qwen3" | "gemma3") {
+            uint(&format!("{arch}.attention.key_length"))?
         } else {
             width
                 .checked_div(uint(&format!("{arch}.attention.head_count"))?)
@@ -377,6 +392,24 @@ impl Model {
             .transpose()?;
         let mut plan = Plan::compile(spans, arch, blocks, head, moe)?;
         let rope_factors = plan.rope_freqs;
+        let gemma = (arch == "gemma3")
+            .then(|| -> Result<Gemma> {
+                let global_scale = match m.get("gemma3.rope.scaling.factor") {
+                    Some(Value::Float(factor)) => 1. / factor,
+                    _ => 1.,
+                };
+                let base = match m.get("gemma3.rope.freq_base_swa") {
+                    Some(Value::Float(base)) => *base,
+                    _ => 10000.,
+                };
+                Ok(Gemma {
+                    window: uint("gemma3.attention.sliding_window")?,
+                    embed_scale: (width as f32).sqrt(),
+                    local_inc: base.powf(-2. / head as f32),
+                    global_scale,
+                })
+            })
+            .transpose()?;
         let mut chat = None;
         let instruct = if listed.is_none() {
             if let Some(output) = output {
@@ -428,6 +461,7 @@ impl Model {
             rope_factors,
             // Llama pairs neighbors. The other families here use NEOX pairing.
             split_rope: arch != "llama",
+            gemma,
 
             retain_weights: decision != Retention::Stream,
         };
@@ -501,9 +535,30 @@ impl Model {
         self.reader
             .project_batch(&mut self.pool, s, input, x, |a, b| a + b)
     }
+    /// Output projection plus residual. Gemma 3 normalizes the projection first.
+    fn residual_normed(
+        &mut self,
+        out: Span,
+        post: Span,
+        input: &[Vec<f32>],
+        x: &mut [Vec<f32>],
+    ) -> Result<()> {
+        let mut y = vec![vec![0.; self.width]; input.len()];
+        self.linear(out, input, &mut y)?;
+        let weights = self.tensor(post)?;
+        for (row, dst) in y.iter_mut().zip(x.iter_mut()) {
+            norm(row, &weights, self.eps);
+            for (d, s) in dst.iter_mut().zip(row.iter()) {
+                *d += *s;
+            }
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         &mut self,
         (layer_index, layer): (usize, Attention),
+        post: Option<Span>,
         z: &[Vec<f32>],
         cache: &mut kv::PagedKv,
         scratch: &mut Workspace,
@@ -515,6 +570,7 @@ impl Model {
             keys,
             values,
             angles: rotations,
+            local_angles,
             outputs,
         } = scratch;
         let qkv_start = self.reader.timer.start();
@@ -580,14 +636,23 @@ impl Model {
                 Some(s) => Some(self.tensor(s)?),
                 None => None,
             };
+            // Gemma 3 global layers scale positions; local layers use their own base.
+            let (global_scale, local_inc) = match self.gemma {
+                Some(g) => (g.global_scale, Some(g.local_inc)),
+                None => (1., None),
+            };
+            local_angles.clear();
             for pos in cache.len()..cache.len() + queries.len() {
-                append_angles(
+                append_angles_at(
                     rotations,
                     self.head,
-                    pos,
+                    pos as f32 * global_scale,
                     self.rotary_inc,
                     factors.as_deref(),
                 );
+                if let Some(inc) = local_inc {
+                    append_angles(local_angles, self.head, pos, inc, None);
+                }
             }
         }
         // Positions are independent until the cache takes them in order.
@@ -597,7 +662,12 @@ impl Model {
             self.reader.ggml_repack,
             self.split_rope,
         );
-        let (qw, kw, angles) = (qw.as_deref(), kw.as_deref(), &*rotations);
+        let (qw, kw) = (qw.as_deref(), kw.as_deref());
+        let angles: &[(f32, f32)] = if layer.local {
+            &local_angles[..]
+        } else {
+            &rotations[..]
+        };
         let mut rows: Vec<_> = queries.iter_mut().zip(keys.iter_mut()).collect();
         let parallel = rows.len() > 1;
         self.pool.for_each(parallel, &mut rows, |i, (q, k)| {
@@ -639,22 +709,38 @@ impl Model {
             }
         }
         cache.profile(started.is_some());
-        let threads = attention::prefill(
-            queries,
-            cache,
-            self.head,
-            width,
-            &mut self.pool,
-            parallel,
-            outputs,
-        )?;
+        let threads = match self.gemma {
+            // Every Gemma 3 layer uses the windowed kernel. Global layers have
+            // no window. Its head sizes are not the SIMD kernels' sizes.
+            Some(gemma) => {
+                let window = if layer.local {
+                    gemma.window
+                } else {
+                    usize::MAX
+                };
+                attention::windowed(queries, cache, self.head, width, window, outputs)?;
+                1
+            }
+            None => attention::prefill(
+                queries,
+                cache,
+                self.head,
+                width,
+                &mut self.pool,
+                parallel,
+                outputs,
+            )?,
+        };
         if started.is_some() {
             Timer::threads(&mut self.reader.timer.phases.attention_calls, threads);
             self.reader.timer.phases.attention += since(started);
             cache.finish_profile(&mut self.reader.timer.phases);
         }
         let start = self.reader.timer.start();
-        self.residual(layer.output, outputs, &mut x[first..])?;
+        match post {
+            Some(post) => self.residual_normed(layer.output, post, outputs, &mut x[first..])?,
+            None => self.residual(layer.output, outputs, &mut x[first..])?,
+        }
         if let Some(t) = start {
             let m = &mut self.reader.timer.phases.math;
             m.attention_output += t.elapsed();
@@ -812,6 +898,9 @@ impl Model {
         for (&id, row) in ids.iter().zip(x.iter_mut()) {
             self.reader
                 .rows(emb, id, 1, |_, src| row.copy_from_slice(src))?;
+            if let Some(gemma) = self.gemma {
+                row.iter_mut().for_each(|v| *v *= gemma.embed_scale);
+            }
         }
         if let Some(t) = start {
             let m = &mut self.reader.timer.phases.math;
@@ -869,7 +958,7 @@ impl Model {
                     }
                 }
                 (Mixer::Attention(a), Cache::Attention(cache)) => {
-                    self.attend((i, a), z, cache, scratch, x, first)?;
+                    self.attend((i, a), layer.post_mixer, z, cache, scratch, x, first)?;
                     if self.audit {
                         audit::row(i, "attention", &scratch.outputs[ids.len() - 1])?;
                     }
@@ -909,9 +998,14 @@ impl Model {
                 audit::row(i, "ffn_norm", &z[z.len() - 1])?;
             }
             match layer.ffn {
-                Ffn::Dense { gate: g, up, down } => {
-                    self.feed_forward_residual([g, up, down], z, gate, x)?;
-                }
+                Ffn::Dense { gate: g, up, down } => match layer.post_ffn {
+                    // Gemma 3 normalizes the feed-forward output before the add.
+                    Some(post) => {
+                        self.feed_forward(g, up, z, gate)?;
+                        self.residual_normed(down, post, gate, x)?;
+                    }
+                    None => self.feed_forward_residual([g, up, down], z, gate, x)?,
+                },
                 Ffn::Experts(experts) => self.expert_residual(experts, z, x)?,
             }
             if let Some(t) = started {
@@ -1005,7 +1099,11 @@ impl Model {
                         Cache::Convolution(vec![0.; self.width], vec![0.; self.width])
                     }
                     Mixer::Attention(a) => {
-                        let cache = kv::PagedKv::new(a.key.rows, positions, batch)?;
+                        // The windowed Gemma kernel reads FP16 rows only.
+                        let cache = match self.gemma {
+                            Some(_) => kv::PagedKv::with_bits(a.key.rows, positions, 16, batch)?,
+                            None => kv::PagedKv::new(a.key.rows, positions, batch)?,
+                        };
                         Cache::Attention(attention::arrange(cache, self.head))
                     }
                 })

@@ -11,6 +11,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - `scripts/csv_total.py` prints the total of one CSV column.
 - The documentation names the test device correctly: a Xiaomi Pad 7 tablet, not a phone.
 - Qwen 2.5 Instruct (`qwen2`): Q/K/V biases, ChatML with the official default system message. Llama 3.2 Instruct 1B and 3B (`llama` with `rope_freqs.weight`, the llama-bpe tokenizer and header-id chat turns). Both are tested on synthetic models only, until a real checkpoint is run. Multi-turn chat framing for both templates is checked on synthetic models only.
+- Gemma 3 1B and 4B text models (`gemma3`). Sliding-window and full layers, extra norms, scaled embeddings, linear RoPE scaling, GELU feed-forward, SentencePiece tokenizer and Gemma chat turns. Tested on synthetic models only, not yet run on a real checkpoint. Vision tensors and the 27B model are refused. The windowed attention kernel is scalar and serial, so it is slow. Gemma 3 forces FP16 KV cache.
 - Multi-turn chat. `ml2_conversation_v1` (C), `beginConversation`, `sendTurn` and `endConversation` (Kotlin) keep a transcript on one session. Each turn is byte-identical to a fresh evaluation of the whole transcript. A cancelled turn is rolled back, and a turn that would not fit the context fails without changes. The sample app keeps its conversation and has a "New chat" button.
 
 ## 0.1.0 (2026-12-20)

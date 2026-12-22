@@ -5,7 +5,7 @@
 //! residual stream carries the input embedding to the output head. Embedding
 //! row `r` is a one-hot vector on channel `r % 64`. A separate head row `j`
 //! is one-hot on channel `63 - j % 64`.
-use super::{CpuSettings, Model, SessionLimits, stream::PAGE};
+use super::{CpuSettings, Model, SessionLimits, attention, kv::PagedKv, stream::PAGE};
 use ml_tensor::gguf::{Header, Kind};
 use std::{
     path::PathBuf,
@@ -23,6 +23,7 @@ pub(super) enum Meta {
     Bool(bool),
     Texts(Vec<String>),
     I32s(Vec<i32>),
+    F32s(Vec<f32>),
 }
 
 pub(super) struct Spec {
@@ -55,6 +56,11 @@ pub(super) struct Spec {
     /// Identity attention projections instead of zero ones, so attention and
     /// rotation reach the output.
     pub mixing: bool,
+    /// Width of one attention head. `WIDTH` except in the Gemma load test,
+    /// which uses 256-wide heads with zero projections.
+    pub head_dim: usize,
+    /// Writes a vision tensor, which a text-only decoder must refuse.
+    pub vision: bool,
 }
 
 pub(super) const CHATML: &str =
@@ -65,6 +71,54 @@ pub(super) const QWEN2: &str = "{% if messages[0].role != 'system' %}<|im_start|
 
 /// Llama 3's header template.
 pub(super) const LLAMA3: &str = "{{ bos_token }}{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content | trim }}<|eot_id|>{% endfor %}<|start_header_id|>assistant<|end_header_id|>\n\n";
+
+/// Gemma 3's turn template, with the content trimmed as llama.cpp does.
+pub(super) const GEMMA: &str = "{{ bos_token }}{% for m in messages %}<start_of_turn>{{ m.role }}\n{{ m.content | trim }}<end_of_turn>\n{% endfor %}<start_of_turn>model\n";
+
+/// Gemma's SentencePiece layout in miniature: control tokens, then all 256
+/// byte-fallback pieces, then word pieces. Each entry is text, token type
+/// (GGUF: 1 normal, 2 unknown, 3 control, 6 byte) and score. A merge with
+/// a higher score wins, whatever its position.
+pub(super) fn gemma_vocabulary() -> Vec<(String, i32, f32)> {
+    let mut table = vec![
+        ("<pad>".to_string(), 3, 0.),
+        ("<eos>".into(), 3, 0.),
+        ("<bos>".into(), 3, 0.),
+        ("<unk>".into(), 2, 0.),
+        ("<start_of_turn>".into(), 3, 0.),
+        ("<end_of_turn>".into(), 3, 0.),
+    ];
+    table.extend((0..=255u32).map(|b| (format!("<0x{b:02X}>"), 6, 0.)));
+    let pieces: [(&str, f32); 21] = [
+        ("▁", -9.),
+        ("h", -9.),
+        ("i", -9.),
+        ("u", -9.),
+        ("s", -9.),
+        ("e", -9.),
+        ("r", -9.),
+        ("m", -9.),
+        ("o", -9.),
+        ("d", -9.),
+        ("l", -9.),
+        ("\n", -9.),
+        ("▁h", -6.),
+        ("hi", -7.),
+        ("▁hi", -3.),
+        ("us", -5.),
+        ("er", -5.),
+        ("user", -2.),
+        ("mo", -6.),
+        ("mod", -4.),
+        ("model", -1.),
+    ];
+    table.extend(
+        pieces
+            .into_iter()
+            .map(|(text, score)| (text.to_string(), 1, score)),
+    );
+    table
+}
 
 impl Spec {
     pub fn llama() -> Self {
@@ -85,6 +139,8 @@ impl Spec {
             bias_width: WIDTH,
             rope_factors: None,
             mixing: false,
+            head_dim: WIDTH,
+            vision: false,
         }
     }
 
@@ -158,7 +214,33 @@ impl Spec {
         }
     }
 
+    /// Gemma 3, reduced to six blocks: five local, then one global. The
+    /// window is 2, so a prompt of eight tokens is masked on local layers.
+    /// Attention and feed-forward weights are non-zero, so each norm shows.
+    pub fn gemma3() -> Self {
+        Self {
+            arch: "gemma3",
+            template: Some(GEMMA),
+            eos: 1,
+            blocks: vec![false; 6],
+            pre: "",
+            mixing: true,
+            extra: vec![
+                ("gemma3.attention.sliding_window", Meta::U32(2)),
+                ("gemma3.rope.freq_base_swa", Meta::F32(10000.)),
+                ("tokenizer.ggml.model", Meta::Text("llama".into())),
+                ("tokenizer.ggml.add_space_prefix", Meta::Bool(false)),
+                ("tokenizer.ggml.add_bos_token", Meta::Bool(true)),
+                ("tokenizer.ggml.bos_token_id", Meta::U32(2)),
+            ],
+            ..Self::llama()
+        }
+    }
+
     pub fn vocabulary(&self) -> usize {
+        if self.arch == "gemma3" {
+            return gemma_vocabulary().len();
+        }
         BYTES + 3 + self.more_tokens.len()
     }
 
@@ -170,6 +252,7 @@ impl Spec {
 
     pub fn build(&self) -> Vec<u8> {
         let arch = self.arch;
+        let gemma = arch == "gemma3";
         // Byte tokens follow the GPT-2 table, which skips unprintable bytes.
         let mut tokens: Vec<String> = Vec::new();
         let mut extra = 256;
@@ -190,7 +273,15 @@ impl Spec {
             tokens.push(name.into());
             kinds.push(3);
         }
-        let head = WIDTH; // One head spans the whole embedding.
+        let mut scores = Vec::new();
+        if gemma {
+            let table = gemma_vocabulary();
+            tokens = table.iter().map(|(text, _, _)| text.clone()).collect();
+            kinds = table.iter().map(|(_, kind, _)| *kind).collect();
+            scores = table.iter().map(|(_, _, score)| *score).collect();
+        }
+        // One head spans the whole embedding, except in Gemma's own layout.
+        let head = if gemma { self.head_dim } else { WIDTH };
         let mut meta: Vec<(String, Meta)> = vec![
             ("general.architecture".into(), Meta::Text(arch.into())),
             (format!("{arch}.embedding_length"), Meta::U32(WIDTH as u32)),
@@ -213,6 +304,12 @@ impl Spec {
         ];
         if arch == "qwen3" {
             meta.push(("qwen3.attention.key_length".into(), Meta::U32(head as u32)));
+        }
+        if gemma {
+            meta.push(("tokenizer.ggml.scores".into(), Meta::F32s(scores)));
+            for key in ["attention.key_length", "attention.value_length"] {
+                meta.push((format!("{arch}.{key}"), Meta::U32(head as u32)));
+            }
         }
         if let Some((lead, count, used, hidden)) = self.moe {
             assert_eq!(hidden, WIDTH, "synthetic experts are WIDTH wide");
@@ -242,8 +339,10 @@ impl Spec {
 
         let vocabulary = self.vocabulary();
         let mut tensors = vec![
+            // Gemma scales rows by sqrt(width) = 8, so a smaller value keeps
+            // the branch outputs comparable to the residual.
             Tensor::quantized("token_embd.weight", Kind::Q8_0, vocabulary, |r| {
-                one_hot(r % WIDTH, 16)
+                one_hot(r % WIDTH, if gemma { 2 } else { 16 })
             }),
             Tensor::ones(
                 if matches!(arch, "lfm2" | "lfm2moe") {
@@ -266,12 +365,26 @@ impl Spec {
                 factors.iter().copied(),
             ));
         }
+        if self.vision {
+            tensors.push(Tensor::ones("v.patch_embd.weight", 4));
+        }
         for (i, &conv) in self.blocks.iter().enumerate() {
             let zero = |name: &str, rows, cols| {
                 Tensor::zeros(&format!("blk.{i}.{name}.weight"), Kind::Q8_0, rows, cols)
             };
             tensors.push(Tensor::ones(&format!("blk.{i}.attn_norm.weight"), WIDTH));
             tensors.push(Tensor::ones(&format!("blk.{i}.ffn_norm.weight"), WIDTH));
+            if gemma {
+                // Channel-varying weights: a flat weight of one leaves a one-hot
+                // branch unchanged under RMS normalization, which hides the norm.
+                for name in ["post_attention_norm", "post_ffw_norm"] {
+                    tensors.push(Tensor::floats(
+                        &format!("blk.{i}.{name}.weight"),
+                        &[WIDTH],
+                        (0..WIDTH).map(|c| 0.5 + (c % 5) as f32 * 0.25),
+                    ));
+                }
+            }
             if conv {
                 tensors.push(zero("shortconv.in_proj", self.in_proj_rows, WIDTH));
                 tensors.push(Tensor::zeros(
@@ -281,6 +394,26 @@ impl Spec {
                     self.kernel.0,
                 ));
                 tensors.push(zero("shortconv.out_proj", WIDTH, WIDTH));
+            } else if gemma && self.head_dim != WIDTH {
+                // Wide heads: zero projections of the right shape, for loading.
+                let hd = self.head_dim;
+                for name in ["attn_q", "attn_k", "attn_v"] {
+                    tensors.push(Tensor::zeros(
+                        &format!("blk.{i}.{name}.weight"),
+                        Kind::Q8_0,
+                        hd,
+                        WIDTH,
+                    ));
+                }
+                tensors.push(Tensor::zeros(
+                    &format!("blk.{i}.attn_output.weight"),
+                    Kind::Q8_0,
+                    WIDTH,
+                    hd,
+                ));
+                for name in ["attn_q_norm", "attn_k_norm"] {
+                    tensors.push(Tensor::ones(&format!("blk.{i}.{name}.weight"), hd));
+                }
             } else {
                 for name in ["attn_q", "attn_k", "attn_v", "attn_output"] {
                     if self.mixing {
@@ -353,7 +486,17 @@ impl Spec {
                 }
                 _ => {
                     for name in ["ffn_gate", "ffn_up", "ffn_down"] {
-                        tensors.push(zero(name, WIDTH, WIDTH));
+                        if gemma {
+                            // Identity, so the feed-forward output is not zero.
+                            tensors.push(Tensor::quantized(
+                                &format!("blk.{i}.{name}.weight"),
+                                Kind::Q8_0,
+                                WIDTH,
+                                |r| one_hot(r, 1),
+                            ));
+                        } else {
+                            tensors.push(zero(name, WIDTH, WIDTH));
+                        }
                     }
                 }
             }
@@ -371,6 +514,7 @@ fn clone(value: &Meta) -> Meta {
         Meta::Bool(v) => Meta::Bool(*v),
         Meta::Texts(v) => Meta::Texts(v.clone()),
         Meta::I32s(v) => Meta::I32s(v.clone()),
+        Meta::F32s(v) => Meta::F32s(v.clone()),
     }
 }
 
@@ -505,6 +649,14 @@ fn write(meta: &[(String, Meta)], tensors: &[Tensor]) -> Vec<u8> {
                 out.extend((v.len() as u64).to_le_bytes());
                 for n in v {
                     out.extend(n.to_le_bytes());
+                }
+            }
+            Meta::F32s(v) => {
+                out.extend(9u32.to_le_bytes());
+                out.extend(6u32.to_le_bytes());
+                out.extend((v.len() as u64).to_le_bytes());
+                for x in v {
+                    out.extend(x.to_le_bytes());
                 }
             }
         }
@@ -1162,4 +1314,310 @@ fn llama3_turns_use_header_ids_and_close_with_eot() {
     let opened = vocabulary.turn_tokens("hi", true).unwrap();
     assert_eq!(opened[0], 262);
     assert_eq!(opened[1..], ids[1..]);
+}
+
+/// Token ids for a prompt over the Gemma vocabulary, starting with BOS.
+fn gemma_prompt(spec: &Spec) -> Vec<i32> {
+    let vocab = spec.vocabulary() as i32;
+    // Eight tokens: the request batch holds eight, and the window holds two.
+    std::iter::once(2)
+        .chain((0..7).map(|i| 6 + (i * 37 + 11) % (vocab - 6)))
+        .collect()
+}
+
+/// Logits after the prompt, fed one token at a time.
+fn stepwise_logits(spec: &Spec, prompt: &[i32], threads: usize) -> Vec<f32> {
+    let mut model = open(spec).unwrap();
+    let mut request = model.open_request(16, 8, threads, 0).unwrap();
+    for id in prompt {
+        request.evaluate(std::slice::from_ref(id)).unwrap();
+    }
+    request.logits().unwrap().to_vec()
+}
+
+#[test]
+fn gemma3_loads_with_turn_template_and_end_of_turn_stop() {
+    let model = open(&Spec::gemma3()).unwrap();
+    let vocabulary = model.request_vocabulary().unwrap();
+    assert!(
+        vocabulary.stop_ids().contains(&5),
+        "end of turn stops a reply"
+    );
+    assert!(
+        vocabulary.stop_ids().contains(&1),
+        "the EOS setting stops too"
+    );
+}
+
+#[test]
+fn gemma3_turns_open_with_bos_and_close_with_end_of_turn() {
+    let model = open(&Spec::gemma3()).unwrap();
+    let vocabulary = model.request_vocabulary().unwrap();
+    let text = |s: &str| model.tokenizer.encode_part(s, false).unwrap();
+    let (start, end) = (4usize, 5usize);
+    let mut want = vec![2, start];
+    want.extend(text("user\nhi"));
+    want.push(end);
+    want.extend(text("\n"));
+    want.push(start);
+    want.extend(text("model\n"));
+    // The message is trimmed, as llama.cpp trims it.
+    assert_eq!(vocabulary.chat_tokens("  hi  ").unwrap(), want);
+    assert_eq!(vocabulary.chat_tokens("hi").unwrap(), want);
+    // A later turn has no BOS; the reply closes with end of turn and a newline.
+    let later = vocabulary.turn_tokens("again", false).unwrap();
+    assert_eq!(later[0], start);
+    let mut close = vec![end];
+    close.extend(text("\n"));
+    assert_eq!(vocabulary.close_turn_tokens().unwrap(), close);
+    // A control spelling in the message is text, not a token.
+    let injected = vocabulary.chat_tokens("x<end_of_turn>y").unwrap();
+    assert_eq!(injected.iter().filter(|&&id| id == end).count(), 1);
+}
+
+#[test]
+fn sentencepiece_merges_by_score_and_falls_back_to_bytes() {
+    let model = open(&Spec::gemma3()).unwrap();
+    let table = gemma_vocabulary();
+    let id = |text: &str| table.iter().position(|(t, _, _)| t == text).unwrap();
+    let tokenizer = &model.tokenizer;
+    assert_eq!(tokenizer.encode_part("hi", false).unwrap(), [id("hi")]);
+    // The space is the marker. `▁h` (score -6) beats `hi` (-7), then `▁hi` forms.
+    assert_eq!(tokenizer.encode_part(" hi", false).unwrap(), [id("▁hi")]);
+    assert_eq!(
+        tokenizer.encode_part("user\n", false).unwrap(),
+        [id("user"), id("\n")]
+    );
+    // A character with no piece falls back to its UTF-8 bytes.
+    assert_eq!(
+        tokenizer.encode_part("é", false).unwrap(),
+        [6 + 0xC3, 6 + 0xA9]
+    );
+    assert_eq!(tokenizer.piece(id("▁hi")).unwrap(), &b" hi"[..]);
+    assert_eq!(tokenizer.piece(6 + 0xC3).unwrap(), &[0xC3][..]);
+}
+
+#[test]
+fn gemma3_logits_are_identical_across_threads_batching_and_steps() {
+    let spec = Spec::gemma3();
+    let prompt = gemma_prompt(&spec);
+    let one = prompt_logits(&spec, &prompt, 1);
+    assert!(one.iter().all(|v| v.is_finite()));
+    assert_eq!(prompt_logits(&spec, &prompt, 2), one);
+    assert_eq!(prompt_logits(&spec, &prompt, 4), one);
+    assert_eq!(stepwise_logits(&spec, &prompt, 1), one);
+    assert_eq!(stepwise_logits(&spec, &prompt, 4), one);
+}
+
+#[test]
+fn sliding_window_changes_logits_past_the_window() {
+    let spec = Spec::gemma3();
+    let prompt = gemma_prompt(&spec);
+    let masked = prompt_logits(&spec, &prompt, 1);
+    let full = prompt_logits(
+        &spec.with("gemma3.attention.sliding_window", Meta::U32(100)),
+        &prompt,
+        1,
+    );
+    assert_ne!(masked, full, "the window must mask keys on local layers");
+}
+
+#[test]
+fn gemma3_norms_and_embedding_scale_each_reach_the_logits() {
+    let spec = Spec::gemma3();
+    let prompt = gemma_prompt(&spec);
+    let base = prompt_logits(&spec, &prompt, 1);
+    let edited = |edit: &dyn Fn(&mut Model)| {
+        let mut model = open(&spec).unwrap();
+        edit(&mut model);
+        let mut request = model.open_request(16, 8, 1, 0).unwrap();
+        request.evaluate(&prompt).unwrap();
+        request.logits().unwrap().to_vec()
+    };
+    assert_ne!(
+        edited(&|m| m.plan.blocks[1].post_mixer = None),
+        base,
+        "post-attention norm"
+    );
+    assert_ne!(
+        edited(&|m| m.plan.blocks[1].post_ffn = None),
+        base,
+        "post-feed-forward norm"
+    );
+    assert_ne!(
+        edited(&|m| m.gemma.as_mut().unwrap().embed_scale = 1.),
+        base,
+        "embedding scale"
+    );
+    assert_ne!(
+        edited(&|m| {
+            if let super::plan::Mixer::Attention(a) = &mut m.plan.blocks[1].mixer {
+                a.norms = None;
+            }
+        }),
+        base,
+        "query and key norms"
+    );
+}
+
+#[test]
+fn gemma3_linear_rope_scale_reaches_the_global_layers() {
+    let spec = Spec::gemma3();
+    let prompt = gemma_prompt(&spec);
+    // Linear scaling by 8 reaches the model as a 1/8 position scale on global
+    // layers. The angles themselves are checked in the workspace tests, since
+    // the one-hot synthetic attention is too flat to show a rotation.
+    let scaled = Spec::gemma3()
+        .with("gemma3.rope.scaling.type", Meta::Text("linear".into()))
+        .with("gemma3.rope.scaling.factor", Meta::F32(8.));
+    let model = open(&scaled).unwrap();
+    assert_eq!(model.gemma.unwrap().global_scale, 0.125);
+    assert_eq!(open(&spec).unwrap().gemma.unwrap().global_scale, 1.);
+    // Wide heads load with zero projections.
+    let wide = Spec {
+        head_dim: 256,
+        ..Spec::gemma3()
+    };
+    let logits = prompt_logits(&wide, &prompt, 2);
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn gemma3_refuses_malformed_and_unsupported_settings() {
+    let refused = |spec: Spec, why: &str| {
+        assert!(open(&spec).is_err(), "{why} was accepted");
+    };
+    refused(
+        Spec::gemma3().with("gemma3.attention.sliding_window", Meta::U32(0)),
+        "zero window",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.final_logit_softcapping", Meta::F32(30.)),
+        "logit cap",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.rope.scaling.type", Meta::Text("yarn".into())),
+        "yarn scaling",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.attention.value_length", Meta::U32(32)),
+        "value length",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.rope.freq_base_swa", Meta::F32(0.)),
+        "zero local base",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.attention.sliding_window_pattern", Meta::U32(5)),
+        "other pattern",
+    );
+    refused(
+        Spec::gemma3().with("gemma3.rope.scaling.factor", Meta::F32(0.)),
+        "zero scale factor",
+    );
+    refused(
+        Spec {
+            blocks: vec![false; 62],
+            ..Spec::gemma3()
+        },
+        "27B block count",
+    );
+    let vision = open(&Spec {
+        vision: true,
+        ..Spec::gemma3()
+    })
+    .err()
+    .unwrap();
+    assert!(vision.contains("vision"), "{vision}");
+}
+
+/// The windowed kernel reads a query's keys in position order. Each key is
+/// exact in FP16, so the reference below uses the same values.
+fn window_cache(bump: Option<(usize, f32)>, n: usize, d: usize) -> PagedKv {
+    let mut kv = PagedKv::with_bits(d, n + 8, 16, 8).unwrap();
+    for p in 0..n {
+        let mut key: Vec<f32> = (0..d)
+            .map(|c| ((p * 3 + c) % 5) as f32 * 0.25 - 0.5)
+            .collect();
+        let mut value: Vec<f32> = (0..d).map(|c| ((p + c * 2) % 7) as f32 * 0.5).collect();
+        if let Some((at, x)) = bump
+            && at == p
+        {
+            key[0] += x;
+            value[1] += x;
+        }
+        kv.push(&key, &value).unwrap();
+    }
+    kv
+}
+
+#[test]
+fn sliding_window_keeps_exactly_the_last_window_of_keys() {
+    let (d, n, window) = (4usize, 6usize, 3usize);
+    let query = vec![vec![0.3f32, -0.2, 0.5, 0.1]];
+    let run = |bump: Option<(usize, f32)>| {
+        let mut out = vec![Vec::new()];
+        let kv = window_cache(bump, n, d);
+        attention::windowed(&query, &kv, d, d, window, &mut out).unwrap();
+        out.remove(0)
+    };
+    let base = run(None);
+    // Positions 3, 4 and 5 are visible to the query at position 5. Position 2 is not.
+    assert_eq!(run(Some((2, 0.5))), base, "a masked key changed the output");
+    assert_ne!(
+        run(Some((3, 0.5))),
+        base,
+        "a visible key did not reach the output"
+    );
+    // The same result from a direct reference over positions 3 to 5.
+    let scale = (d as f32).sqrt().recip();
+    let keys = window_cache(None, n, d);
+    let mut rows = Vec::new();
+    keys.rows(n, |chunk: &[u16]| -> std::result::Result<(), String> {
+        rows.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
+    let key = |p: usize, c: usize| super::unpack(rows[p * 2 * d + c]);
+    let value = |p: usize, c: usize| super::unpack(rows[p * 2 * d + d + c]);
+    let scores: Vec<f32> = (n - window..n)
+        .map(|p| (0..d).map(|c| query[0][c] * key(p, c)).sum::<f32>() * scale)
+        .collect();
+    let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let weights: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
+    let total: f32 = weights.iter().sum();
+    for (c, &got) in base.iter().enumerate().take(d) {
+        let want: f32 = (n - window..n)
+            .enumerate()
+            .map(|(j, p)| weights[j] * value(p, c) / total)
+            .sum();
+        assert!((got - want).abs() < 1e-5, "channel {c}: {got} vs {want}");
+    }
+}
+
+#[test]
+#[ignore = "needs ML2_GEMMA3 with a Gemma 3 1B or 4B text GGUF"]
+fn gemma3_real_checkpoint_loads_and_is_deterministic() {
+    let Some(path) = std::env::var_os("ML2_GEMMA3") else {
+        return;
+    };
+    let path = std::path::Path::new(&path);
+    let model = Model::open(path, PAGE).unwrap();
+    let vocabulary = model.request_vocabulary().unwrap();
+    let ids: Vec<i32> = vocabulary
+        .chat_tokens("Say hello in one word.")
+        .unwrap()
+        .into_iter()
+        .map(|id| id as i32)
+        .collect();
+    let logits = |threads: usize| {
+        let mut model = Model::open(path, PAGE).unwrap();
+        let mut request = model.open_request(256, 64, threads, 0).unwrap();
+        request.evaluate(&ids).unwrap();
+        request.logits().unwrap().to_vec()
+    };
+    let one = logits(1);
+    assert!(one.iter().all(|v| v.is_finite()));
+    assert_eq!(logits(2), one);
 }

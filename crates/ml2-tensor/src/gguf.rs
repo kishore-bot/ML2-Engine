@@ -328,6 +328,20 @@ impl<'a> Header<'a> {
             .map(|&v| i32::from_le_bytes(v))
             .collect())
     }
+    /// An F32 array, such as SentencePiece token scores.
+    pub fn float32s(&self, key: &str) -> Result<Vec<f32>> {
+        let a = self
+            .arrays
+            .get(key)
+            .filter(|a| a.kind == 6)
+            .ok_or("missing GGUF float array")?;
+        Ok(a.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| f32::from_le_bytes(v))
+            .collect())
+    }
 }
 
 pub fn metadata(bytes: &[u8]) -> Result<HashMap<&str, Value<'_>>> {

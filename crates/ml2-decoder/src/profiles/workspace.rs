@@ -33,6 +33,7 @@ impl BatchWorkspace {
         resize(&mut self.scratch.keys, batch, kv_rows, false);
         resize(&mut self.scratch.values, batch, kv_rows, false);
         self.scratch.angles.clear();
+        self.scratch.local_angles.clear();
         self.scratch.angles.reserve_exact(batch * (head / 2));
         self.scratch.outputs.resize_with(batch, Vec::new);
     }
@@ -51,6 +52,8 @@ pub(super) struct Workspace {
     pub keys: Vec<Vec<f32>>,
     pub values: Vec<Vec<f32>>,
     pub angles: Vec<(f32, f32)>,
+    /// Gemma 3 local layers' rotations. Built with `angles`, empty otherwise.
+    pub local_angles: Vec<(f32, f32)>,
     pub outputs: Vec<Vec<f32>>,
 }
 
@@ -65,7 +68,18 @@ pub(super) fn append_angles(
     inc: f32,
     factors: Option<&[f32]>,
 ) {
-    let mut angle = pos as f32;
+    append_angles_at(out, head, pos as f32, inc, factors);
+}
+
+/// The same at a float position. Gemma 3 global layers pass `pos * scale`.
+pub(super) fn append_angles_at(
+    out: &mut Vec<(f32, f32)>,
+    head: usize,
+    position: f32,
+    inc: f32,
+    factors: Option<&[f32]>,
+) {
+    let mut angle = position;
     for j in 0..head / 2 {
         let a = match factors {
             Some(f) => angle / f[j],
@@ -157,6 +171,19 @@ fn refresh_memory_on_expiry_or_pressure() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_scale_gives_the_same_angles_as_a_scaled_position() {
+        // Gemma 3 global layers at position 8 with a 1/8 scale rotate as position 1.
+        let (mut scaled, mut plain) = (Vec::new(), Vec::new());
+        append_angles_at(&mut scaled, 8, 8. * 0.125, 0.5, None);
+        append_angles(&mut plain, 8, 1, 0.5, None);
+        assert_eq!(scaled, plain);
+        // A different increment, such as the local base, gives different angles.
+        let mut local = Vec::new();
+        append_angles(&mut local, 8, 1, 0.25, None);
+        assert_ne!(local, plain);
+    }
 
     #[test]
     fn direct_norm_matches_copy_then_norm_on_reused_rows() {

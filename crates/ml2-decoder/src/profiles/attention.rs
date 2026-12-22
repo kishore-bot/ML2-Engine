@@ -587,6 +587,112 @@ pub(super) fn prefill(
     Ok(if parallel { workers.min(q.len()) } else { 1 })
 }
 
+/// Causal attention with a sliding window, for any head size. Query `t` sees
+/// the keys at positions `[p + 1 - window, p]`, where `p` is its position.
+/// The cache keeps every position, so the window only masks. Each query's
+/// keys are read in position order, so the result does not depend on the
+/// batch the query arrives in or on the thread count.
+pub(super) fn windowed(
+    q: &[Vec<f32>],
+    cache: &PagedKv,
+    d: usize,
+    width: usize,
+    window: usize,
+    out: &mut [Vec<f32>],
+) -> Result<()> {
+    let base = cache.len().checked_sub(q.len()).ok_or("short KV prefix")?;
+    if q.is_empty() || q.len() != out.len() || window == 0 || d == 0 || width == 0 {
+        return Err("windowed attention shape mismatch".into());
+    }
+    let row_width = q[0].len();
+    if row_width == 0
+        || !row_width.is_multiple_of(d)
+        || !width.is_multiple_of(d)
+        || q.iter().any(|r| r.len() != row_width)
+    {
+        return Err("windowed attention head shape mismatch".into());
+    }
+    let heads = row_width / d;
+    let groups = width / d;
+    if groups == 0 || !heads.is_multiple_of(groups) {
+        return Err("windowed attention group shape mismatch".into());
+    }
+    let ratio = heads / groups;
+    let scale = (d as f32).sqrt().recip();
+    let count = q.len();
+    // One online softmax per query and head: peak, mass and the weighted sum.
+    let mut peak = vec![f32::NEG_INFINITY; count * heads];
+    let mut mass = vec![0f32; count * heads];
+    let mut acc = vec![0f32; count * heads * d];
+    let mut position = 0usize;
+    let end = base + count;
+    let read = cache.rows(end, |chunk: &[u16]| -> std::result::Result<(), String> {
+        for row in chunk.chunks_exact(2 * width) {
+            let pos = position;
+            position += 1;
+            let (keys, values) = row.split_at(width);
+            for (t, q_row) in q.iter().enumerate() {
+                let visible = base + t + 1;
+                let first = visible.saturating_sub(window);
+                if pos >= visible || pos < first {
+                    continue;
+                }
+                for h in 0..heads {
+                    let g = h / ratio;
+                    let query = &q_row[h * d..(h + 1) * d];
+                    let key = &keys[g * d..(g + 1) * d];
+                    let mut dot = 0f32;
+                    for (&x, &k) in query.iter().zip(key) {
+                        dot += x * unpack(k);
+                    }
+                    let score = dot * scale;
+                    if !score.is_finite() {
+                        return Err("non-finite attention score".into());
+                    }
+                    let slot = t * heads + h;
+                    let value = &values[g * d..(g + 1) * d];
+                    let sum = &mut acc[slot * d..(slot + 1) * d];
+                    if score <= peak[slot] {
+                        let b = (score - peak[slot]).exp();
+                        mass[slot] += b;
+                        for (s, &v) in sum.iter_mut().zip(value) {
+                            *s += b * unpack(v);
+                        }
+                    } else {
+                        let a = (peak[slot] - score).exp();
+                        mass[slot] = mass[slot] * a + 1.;
+                        for (s, &v) in sum.iter_mut().zip(value) {
+                            *s = *s * a + unpack(v);
+                        }
+                        peak[slot] = score;
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    match read {
+        Some(result) => result?,
+        None => return Err("windowed attention needs an FP16 KV cache".into()),
+    }
+    for (t, row) in out.iter_mut().enumerate() {
+        row.clear();
+        row.resize(row_width, 0.);
+        for h in 0..heads {
+            let slot = t * heads + h;
+            // Every query sees its own position, so the mass is positive.
+            let m = mass[slot];
+            for (o, &s) in row[h * d..(h + 1) * d]
+                .iter_mut()
+                .zip(&acc[slot * d..(slot + 1) * d])
+            {
+                *o = if m > 0. { s / m } else { 0. };
+            }
+        }
+    }
+    Ok(())
+}
+
 fn exact_chunk(
     src: &[Vec<f32>],
     cache: &PagedKv,
