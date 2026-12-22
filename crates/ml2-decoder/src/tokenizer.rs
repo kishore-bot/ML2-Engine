@@ -300,12 +300,25 @@ impl Tokenizer {
                 let Vocabulary { pieces, ranks } = vocabulary;
                 (pieces, ranks, None)
             };
-        let bos = match meta.get("tokenizer.ggml.add_bos_token") {
-            Some(Value::Bool(true)) => match meta.get("tokenizer.ggml.bos_token_id") {
-                Some(Value::Uint(id)) => Some(*id as usize),
-                _ => return Err("missing BOS".into()),
-            },
+        let bos_id = match meta.get("tokenizer.ggml.bos_token_id") {
+            Some(Value::Uint(id)) => Some(*id as usize),
             _ => None,
+        };
+        // Without the key, llama.cpp adds BOS for SentencePiece and for the
+        // llama-bpe and lfm2 pre-tokenizers, and only when the file names a BOS
+        // token. An explicit true still needs the id.
+        let bos_default = spm.is_some()
+            || matches!(
+                meta.get("tokenizer.ggml.pre"),
+                Some(Value::Text("llama-bpe" | "lfm2"))
+            );
+        let bos = match meta.get("tokenizer.ggml.add_bos_token") {
+            Some(Value::Bool(true)) => match bos_id {
+                Some(id) => Some(id),
+                None => return Err("missing BOS".into()),
+            },
+            Some(Value::Bool(false)) => None,
+            _ => bos_id.filter(|_| bos_default),
         };
         let pattern=if spm.is_some(){Regex::new(r"(?s).")}else{match meta.get("tokenizer.ggml.pre"){
             Some(Value::Text("smollm"))=>Regex::new(r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+|\s+"),
@@ -568,6 +581,13 @@ mod tests {
 
     /// Byte tokens, then specials, as a GGUF header without merges.
     fn tokenizer(pre: &str, special: &[(&str, i32)]) -> Tokenizer {
+        // BOS off, so the byte-level expectations of these tests stay as written.
+        header_tokenizer(pre, special, Some(false))
+    }
+
+    /// As `tokenizer`. `add_bos` writes `tokenizer.ggml.add_bos_token` when
+    /// given. The BOS id is always written as byte token 0.
+    fn header_tokenizer(pre: &str, special: &[(&str, i32)], add_bos: Option<bool>) -> Tokenizer {
         fn text(out: &mut Vec<u8>, s: &str) {
             out.extend((s.len() as u64).to_le_bytes());
             out.extend(s.as_bytes());
@@ -583,7 +603,7 @@ mod tests {
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
         out.extend(0u64.to_le_bytes());
-        out.extend(4u64.to_le_bytes());
+        out.extend((5 + u64::from(add_bos.is_some())).to_le_bytes());
         for (key, strings) in [
             (
                 "tokenizer.ggml.tokens",
@@ -609,6 +629,14 @@ mod tests {
         text(&mut out, "tokenizer.ggml.pre");
         out.extend(8u32.to_le_bytes());
         text(&mut out, pre);
+        text(&mut out, "tokenizer.ggml.bos_token_id");
+        out.extend(4u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        if let Some(flag) = add_bos {
+            text(&mut out, "tokenizer.ggml.add_bos_token");
+            out.extend(7u32.to_le_bytes());
+            out.push(u8::from(flag));
+        }
         Tokenizer::load(&ml_tensor::gguf::Header::parse(&out).unwrap()).unwrap()
     }
     fn bytes(s: &str) -> Vec<usize> {
@@ -723,5 +751,19 @@ mod tests {
         assert_eq!(grouped.pattern.find("1234567").unwrap().as_str(), "123");
         let single = tokenizer("qwen2", &[]);
         assert_eq!(single.pattern.find("1234567").unwrap().as_str(), "1");
+    }
+
+    #[test]
+    fn absent_add_bos_key_follows_llama_cpp_pre_tokenizer() {
+        // llama-bpe and lfm2 add BOS without the key; qwen2 does not.
+        assert_eq!(header_tokenizer("llama-bpe", &[], None).bos(), Some(0));
+        assert_eq!(header_tokenizer("lfm2", &[], None).bos(), Some(0));
+        assert_eq!(header_tokenizer("qwen2", &[], None).bos(), None);
+    }
+
+    #[test]
+    fn explicit_add_bos_key_wins_over_the_default() {
+        assert_eq!(header_tokenizer("llama-bpe", &[], Some(false)).bos(), None);
+        assert_eq!(header_tokenizer("qwen2", &[], Some(true)).bos(), Some(0));
     }
 }
