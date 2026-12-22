@@ -794,30 +794,43 @@ impl Reader {
         p.kernel[kind_index(s.kind)] += total.saturating_sub(pack + wait);
         Timer::threads(&mut p.projection_calls, threads);
     }
-    /// One expert's projection, always read in file layout. Expert stacks are
-    /// never listed for repacking, so no copy may overlap them. Finding one
-    /// means the layout is wrong, and the read fails rather than guessing.
+    /// One or two expert projections over the same inputs, always read in
+    /// file layout. Expert stacks are never listed for repacking, so no copy
+    /// may overlap them. Finding one means the layout is wrong, and the read
+    /// fails rather than guessing.
     pub(super) fn project_file(
         &mut self,
         pool: &mut Pool,
-        s: Span,
+        spans: &[Span],
         inputs: &[Vec<f32>],
-        out: &mut [Vec<f32>],
+        outs: &mut [&mut [Vec<f32>]],
         update: impl Fn(f32, f32) -> f32 + Sync,
     ) -> Result<(), String> {
-        let end = s.start + s.rows * s.stride;
-        if self.panels.contains(s.start) || self.holes.iter().any(|&(a, b)| a < end && s.start < b)
-        {
-            return Err("expert matrix overlaps a repacked copy".into());
+        if spans.is_empty() || spans.len() > 2 || spans.len() != outs.len() {
+            return Err("projection span count mismatch".into());
         }
-        if out.len() != inputs.len()
-            || out.iter().any(|y| y.len() != s.rows)
-            || inputs.is_empty()
-            || inputs.iter().any(|x| x.len() != s.cols)
-        {
-            return Err("projection batch shape mismatch".into());
+        for (s, out) in spans.iter().zip(outs.iter()) {
+            let end = s.start + s.rows * s.stride;
+            if self.panels.contains(s.start)
+                || self.holes.iter().any(|&(a, b)| a < end && s.start < b)
+            {
+                return Err("expert matrix overlaps a repacked copy".into());
+            }
+            if out.len() != inputs.len()
+                || out.iter().any(|y| y.len() != s.rows)
+                || inputs.is_empty()
+                || inputs.iter().any(|x| x.len() != s.cols)
+            {
+                return Err("projection batch shape mismatch".into());
+            }
         }
-        self.project_cpu(pool, [s], inputs, [out], update)
+        match (spans, outs) {
+            ([a], [o]) => self.project_cpu(pool, [*a], inputs, [&mut **o], update),
+            ([a, b], [o, p]) => {
+                self.project_cpu(pool, [*a, *b], inputs, [&mut **o, &mut **p], update)
+            }
+            _ => Err("projection span count mismatch".into()),
+        }
     }
 
     // Input rows are prompt positions. Consume each file row once for the

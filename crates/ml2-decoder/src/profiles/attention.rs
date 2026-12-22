@@ -197,6 +197,8 @@ fn exact_block<const FP32: bool, const N: usize>(
     let end = visible + (N - 1);
     cache.visit(groups, end, 0, 0);
     for (position, (k, v)) in cache.iter().take(end).enumerate() {
+        // Each KV page is a separate allocation. Warm the next one.
+        cache.prefetch_next(position);
         // Exclude queries before this position in the triangular causal tail.
         let first_query = if N == 1 {
             0
@@ -587,12 +589,188 @@ pub(super) fn prefill(
     Ok(if parallel { workers.min(q.len()) } else { 1 })
 }
 
+/// Positions per span of the windowed kernel. Fixed, so the partial sums and
+/// their merge order depend only on the query's position and the window.
+const SPAN: usize = 64;
+
 /// Causal attention with a sliding window, for any head size. Query `t` sees
 /// the keys at positions `[p + 1 - window, p]`, where `p` is its position.
 /// The cache keeps every position, so the window only masks. Each query's
-/// keys are read in position order, so the result does not depend on the
-/// batch the query arrives in or on the thread count.
+/// visible keys form fixed spans of `SPAN` positions. Each span gives an
+/// online-softmax partial, and the partials merge in position order. Every
+/// query takes the same arithmetic whatever the batch or the thread count.
+/// Threads split whole queries when there are enough, else the spans of one.
 pub(super) fn windowed(
+    q: &[Vec<f32>],
+    cache: &PagedKv,
+    d: usize,
+    width: usize,
+    window: usize,
+    pool: Option<&mut Pool>,
+    out: &mut [Vec<f32>],
+) -> Result<usize> {
+    let base = cache.len().checked_sub(q.len()).ok_or("short KV prefix")?;
+    if q.is_empty() || q.len() != out.len() || window == 0 || d == 0 || width == 0 {
+        return Err("windowed attention shape mismatch".into());
+    }
+    let row_width = q[0].len();
+    if row_width == 0
+        || !row_width.is_multiple_of(d)
+        || !width.is_multiple_of(d)
+        || q.iter().any(|r| r.len() != row_width)
+    {
+        return Err("windowed attention head shape mismatch".into());
+    }
+    let heads = row_width / d;
+    let groups = width / d;
+    if groups == 0 || !heads.is_multiple_of(groups) {
+        return Err("windowed attention group shape mismatch".into());
+    }
+    let ctx = WindowCtx {
+        cache,
+        d,
+        width,
+        window,
+        ratio: heads / groups,
+        heads,
+        scale: (d as f32).sqrt().recip(),
+    };
+    let workers = pool.as_deref().map_or(1, Pool::threads);
+    match pool {
+        Some(pool) if workers > 1 && q.len() < workers => {
+            // Few queries: each query's spans run on the pool.
+            for (t, row) in out.iter_mut().enumerate() {
+                ctx.query(&q[t], base + t + 1, Some(&mut *pool), row)?;
+            }
+            return Ok(workers);
+        }
+        Some(pool) if workers > 1 => {
+            pool.for_each(true, out, |t, row| {
+                ctx.query(&q[t], base + t + 1, None, row)
+            })?;
+            return Ok(workers.min(q.len()));
+        }
+        _ => {}
+    }
+    for (t, row) in out.iter_mut().enumerate() {
+        ctx.query(&q[t], base + t + 1, None, row)?;
+    }
+    Ok(1)
+}
+
+struct WindowCtx<'a> {
+    cache: &'a PagedKv,
+    d: usize,
+    width: usize,
+    window: usize,
+    ratio: usize,
+    heads: usize,
+    scale: f32,
+}
+
+impl WindowCtx<'_> {
+    /// One query row: `visible` is the number of positions it can see.
+    fn query(
+        &self,
+        q_row: &[f32],
+        visible: usize,
+        pool: Option<&mut Pool>,
+        row: &mut Vec<f32>,
+    ) -> Result<()> {
+        let (d, heads) = (self.d, self.heads);
+        let first = visible.saturating_sub(self.window);
+        let (s0, s1) = (first / SPAN, (visible - 1) / SPAN);
+        // Per head: peak, mass, then the weighted sum of d values.
+        let slot = heads * (d + 2);
+        let mut parts = vec![0f32; (s1 - s0 + 1) * slot];
+        let fill = |i: usize, part: &mut [f32]| {
+            let span = s0 + i;
+            let (a, b) = (first.max(span * SPAN), visible.min((span + 1) * SPAN));
+            self.span(q_row, a, b, part)
+        };
+        match pool {
+            Some(pool) => pool.for_chunks(true, &mut parts, slot, fill)?,
+            None => {
+                for (i, part) in parts.chunks_mut(slot).enumerate() {
+                    fill(i, part)?;
+                }
+            }
+        }
+        row.clear();
+        row.resize(heads * d, 0.);
+        for h in 0..heads {
+            let (mut peak, mut mass) = (f32::NEG_INFINITY, 0f32);
+            let acc = &mut row[h * d..(h + 1) * d];
+            for part in parts.chunks_exact(slot) {
+                let src = &part[h * (d + 2)..(h + 1) * (d + 2)];
+                let next = peak.max(src[0]);
+                let a = (peak - next).exp();
+                let b = (src[0] - next).exp();
+                mass = mass * a + src[1] * b;
+                for (o, &x) in acc.iter_mut().zip(&src[2..]) {
+                    *o = *o * a + x * b;
+                }
+                peak = next;
+            }
+            // Every query sees its own position, so the mass is positive.
+            for o in acc {
+                *o /= mass;
+            }
+        }
+        Ok(())
+    }
+
+    /// The online-softmax partial of positions `start..end` for every head.
+    fn span(&self, q_row: &[f32], start: usize, end: usize, part: &mut [f32]) -> Result<()> {
+        let (d, width) = (self.d, self.width);
+        for state in part.chunks_exact_mut(d + 2) {
+            state[0] = f32::NEG_INFINITY;
+            state[1..].fill(0.);
+        }
+        let read = self.cache.rows_span(start, end, |_, row| -> Result<()> {
+            let (keys, values) = row.split_at(width);
+            for (h, state) in part.chunks_exact_mut(d + 2).enumerate() {
+                let g = h / self.ratio;
+                let query = &q_row[h * d..(h + 1) * d];
+                let key = &keys[g * d..(g + 1) * d];
+                let mut dot = 0f32;
+                for (&x, &k) in query.iter().zip(key) {
+                    dot += x * unpack(k);
+                }
+                let score = dot * self.scale;
+                if !score.is_finite() {
+                    return Err("non-finite attention score".into());
+                }
+                let value = &values[g * d..(g + 1) * d];
+                let (peak, rest) = state.split_at_mut(1);
+                let (mass, sum) = rest.split_at_mut(1);
+                if score <= peak[0] {
+                    let b = (score - peak[0]).exp();
+                    mass[0] += b;
+                    for (s, &v) in sum.iter_mut().zip(value) {
+                        *s += b * unpack(v);
+                    }
+                } else {
+                    let a = (peak[0] - score).exp();
+                    mass[0] = mass[0] * a + 1.;
+                    for (s, &v) in sum.iter_mut().zip(value) {
+                        *s = *s * a + unpack(v);
+                    }
+                    peak[0] = score;
+                }
+            }
+            Ok(())
+        });
+        match read {
+            Some(result) => result,
+            None => Err("windowed attention needs an FP16 KV cache".into()),
+        }
+    }
+}
+
+/// The original serial windowed kernel, kept as the oracle for the split path.
+#[cfg(test)]
+fn windowed_serial(
     q: &[Vec<f32>],
     cache: &PagedKv,
     d: usize,
@@ -936,4 +1114,155 @@ fn eight_query_tile_is_causal_and_exact() {
             }
         }
     }
+}
+
+// FP16 cache of `n` positions and `m` queries that end at the last position.
+#[cfg(test)]
+fn window_fixture(d: usize, groups: usize, n: usize, m: usize) -> (PagedKv, Vec<Vec<f32>>) {
+    let width = d * groups;
+    let mut cache = PagedKv::with_bits(width, n, 16, 32).unwrap();
+    for t in 0..n {
+        let key: Vec<f32> = (0..width)
+            .map(|j| ((t * 7 + j * 3) % 89) as f32 / 31. - 1.)
+            .collect();
+        let value: Vec<f32> = (0..width)
+            .map(|j| ((t * 3 + j * 5) % 61) as f32 / 33. - 1.)
+            .collect();
+        cache.push(&key, &value).unwrap();
+    }
+    let q = (0..m)
+        .map(|t| {
+            (0..4 * d)
+                .map(|i| ((i * 13 + t * 7) as f32 * 0.11).sin())
+                .collect()
+        })
+        .collect();
+    (cache, q)
+}
+
+#[cfg(test)]
+fn pool_of(threads: usize) -> Pool {
+    Pool::new(super::pool::Parallelism {
+        threads,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+fn pool_arg(pool: &mut Pool, on: bool) -> Option<&mut Pool> {
+    on.then_some(pool)
+}
+
+#[test]
+fn windowed_split_matches_serial_within_tolerance() {
+    for (d, groups, n, window) in [
+        (64, 2, 700, 100),
+        (256, 1, 300, 512),
+        (128, 4, 1500, 512),
+        (64, 1, 200, usize::MAX),
+    ] {
+        let m = 5;
+        let (cache, q) = window_fixture(d, groups, n, m);
+        let mut expected = vec![Vec::new(); m];
+        windowed_serial(&q, &cache, d, d * groups, window, &mut expected).unwrap();
+        for threads in [1, 2, 4, 8] {
+            for parallel in [false, true] {
+                let mut actual = vec![Vec::new(); m];
+                windowed(
+                    &q,
+                    &cache,
+                    d,
+                    d * groups,
+                    window,
+                    pool_arg(&mut pool_of(threads), parallel),
+                    &mut actual,
+                )
+                .unwrap();
+                for (a, e) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                    assert!(
+                        (a - e).abs() <= 1e-5 * e.abs().max(1.),
+                        "d={d} window={window} threads={threads} got {a} want {e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn windowed_split_is_identical_across_threads_and_batches() {
+    let (d, groups, n, m) = (64, 2, 1500, 6);
+    let (cache, q) = window_fixture(d, groups, n, m);
+    let width = d * groups;
+    for window in [512, 65, usize::MAX] {
+        let mut reference = vec![Vec::new(); m];
+        windowed(&q, &cache, d, width, window, None, &mut reference).unwrap();
+        for threads in [1, 2, 4, 8] {
+            for parallel in [false, true] {
+                let mut actual = vec![Vec::new(); m];
+                windowed(
+                    &q,
+                    &cache,
+                    d,
+                    width,
+                    window,
+                    pool_arg(&mut pool_of(threads), parallel),
+                    &mut actual,
+                )
+                .unwrap();
+                assert_eq!(actual, reference, "window={window} threads={threads}");
+            }
+        }
+        // The last query alone is the same computation as the batch's last row.
+        let mut single = vec![Vec::new()];
+        windowed(
+            &q[m - 1..],
+            &cache,
+            d,
+            width,
+            window,
+            Some(&mut pool_of(8)),
+            &mut single,
+        )
+        .unwrap();
+        assert_eq!(single[0], reference[m - 1], "window={window}");
+    }
+}
+
+#[test]
+fn windowed_masks_positions_outside_the_window_across_spans() {
+    let (d, n, window) = (64, 300, 100);
+    let (_, q) = window_fixture(d, 1, n, 1);
+    let run = |bump: Option<(usize, f32)>| {
+        let mut kv = PagedKv::with_bits(d, n, 16, 32).unwrap();
+        for t in 0..n {
+            let key: Vec<f32> = (0..d)
+                .map(|j| ((t * 7 + j * 3) % 89) as f32 / 31. - 1.)
+                .collect();
+            let mut value: Vec<f32> = (0..d)
+                .map(|j| ((t * 3 + j * 5) % 61) as f32 / 33. - 1.)
+                .collect();
+            if let Some((at, x)) = bump
+                && at == t
+            {
+                value[0] += x;
+            }
+            kv.push(&key, &value).unwrap();
+        }
+        let mut out = vec![Vec::new()];
+        windowed(&q, &kv, d, d, window, None, &mut out).unwrap();
+        out.remove(0)
+    };
+    let all = run(None);
+    // The query at 299 sees positions 200..=299. Position 199 is masked.
+    assert_eq!(
+        run(Some((199, 0.5))),
+        all,
+        "a masked value changed the output"
+    );
+    assert_ne!(
+        run(Some((200, 0.5))),
+        all,
+        "the window edge did not reach the output"
+    );
 }

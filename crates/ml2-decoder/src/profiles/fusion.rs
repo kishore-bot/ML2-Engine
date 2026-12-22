@@ -85,12 +85,26 @@ impl Model {
         z: &[Vec<f32>],
         gate: &mut [Vec<f32>],
     ) -> Result<()> {
-        // Gemma 3 uses GELU in place of SiLU. Every other family is unchanged.
-        let act: fn(f32, f32) -> f32 = if self.gemma.is_some() {
-            gelu_mul
+        // Gemma 3 uses GELU in place of SiLU. Branch once here, so the row
+        // loops below are compiled for one activation each.
+        if self.gemma.is_some() {
+            self.feed_forward_with(g, u, z, gate, gelu_mul)
         } else {
-            silu_mul
-        };
+            self.feed_forward_with(g, u, z, gate, silu_mul)
+        }
+    }
+
+    fn feed_forward_with<F>(
+        &mut self,
+        g: Span,
+        u: Span,
+        z: &[Vec<f32>],
+        gate: &mut [Vec<f32>],
+        act: F,
+    ) -> Result<()>
+    where
+        F: Fn(f32, f32) -> f32 + Sync + Copy,
+    {
         if z.len() == 1
             && self.reader.held_rows(g).is_some()
             && self.reader.held_rows(u).is_some()
@@ -109,14 +123,10 @@ impl Model {
         self.reader.project_batch(&mut self.pool, u, z, gate, act)
     }
 
-    fn fused_rows(
-        &mut self,
-        g: Span,
-        u: Span,
-        x: &[f32],
-        out: &mut [f32],
-        act: fn(f32, f32) -> f32,
-    ) -> Result<()> {
+    fn fused_rows<F>(&mut self, g: Span, u: Span, x: &[f32], out: &mut [f32], act: F) -> Result<()>
+    where
+        F: Fn(f32, f32) -> f32 + Sync + Copy,
+    {
         let start = self.reader.timer.start();
         let (Some(left), Some(right)) = (self.reader.held_rows(g), self.reader.held_rows(u)) else {
             return Err("short matrix".into());

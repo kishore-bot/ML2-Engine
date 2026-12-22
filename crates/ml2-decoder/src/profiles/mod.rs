@@ -23,7 +23,7 @@ pub use pool::Parallelism;
 mod repack;
 mod repack_cache;
 mod request;
-pub use request::{ExactPrefix, PrefixIdentity, SavedPrefix, StateMemory};
+pub use request::{ExactPrefix, PREFIX_PAGE, PrefixIdentity, SavedPrefix, StateMemory};
 mod residency;
 use pool::Pool;
 pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
@@ -718,8 +718,15 @@ impl Model {
                 } else {
                     usize::MAX
                 };
-                attention::windowed(queries, cache, self.head, width, window, outputs)?;
-                1
+                attention::windowed(
+                    queries,
+                    cache,
+                    self.head,
+                    width,
+                    window,
+                    if parallel { Some(&mut self.pool) } else { None },
+                    outputs,
+                )?
             }
             None => attention::prefill(
                 queries,
@@ -1131,9 +1138,9 @@ impl Model {
                 .max(mixing)
                 .max(match layer.ffn {
                     Ffn::Dense { gate, .. } => gate.rows as u128,
-                    // Per token: the normalized input, its hidden row and the
-                    // expert output, while one expert's tokens are gathered.
-                    Ffn::Experts(e) => e.hidden as u128 + 2 * width,
+                    // Per token: the gathered input, its gate and up rows, and
+                    // the expert output, while one expert's tokens are gathered.
+                    Ffn::Experts(e) => 2 * e.hidden as u128 + 2 * width,
                 })
                 .max(width);
         }

@@ -35,10 +35,62 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).fold(0., |sum, (x, y)| sum + x * y)
 }
 
+/// Scalar reference for the router: one dot per expert row.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn scalar_logits(router: &[f32], count: usize, width: usize, row: &[f32]) -> Vec<f32> {
+    (0..count)
+        .map(|e| dot(&router[e * width..(e + 1) * width], row))
+        .collect()
+}
+
+/// NEON router: four experts per pass, one per lane. Each lane adds its
+/// products in column order, as `dot` does. Multiply and add are separate
+/// instructions, so no fused rounding.
+#[cfg(target_arch = "aarch64")]
+fn router_logits(router: &[f32], count: usize, width: usize, row: &[f32]) -> Vec<f32> {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+    let mut out = vec![0f32; count];
+    let blocks = count / 4 * 4;
+    for e in (0..blocks).step_by(4) {
+        let mut lanes = [0f32; 4];
+        // SAFETY: the loads read `lanes`, and the store writes `out[e..e + 4]`,
+        // which is inside `out` because `e + 4 <= blocks <= count`.
+        unsafe {
+            let mut acc = vdupq_n_f32(0.);
+            for (c, &x) in row.iter().enumerate() {
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    *lane = router[(e + l) * width + c];
+                }
+                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(lanes.as_ptr()), vdupq_n_f32(x)));
+            }
+            vst1q_f32(out[e..e + 4].as_mut_ptr(), acc);
+        }
+    }
+    for e in blocks..count {
+        out[e] = dot(&router[e * width..(e + 1) * width], row);
+    }
+    out
+}
+
+/// Off aarch64 the router uses the scalar path.
+#[cfg(not(target_arch = "aarch64"))]
+fn router_logits(router: &[f32], count: usize, width: usize, row: &[f32]) -> Vec<f32> {
+    scalar_logits(router, count, width, row)
+}
+
+/// Resize `buf` to `rows` zeroed rows of `width`, keeping row allocations.
+fn shape(buf: &mut Vec<Vec<f32>>, rows: usize, width: usize) {
+    buf.resize_with(rows, Vec::new);
+    for row in buf.iter_mut() {
+        row.clear();
+        row.resize(width, 0.);
+    }
+}
+
 /// Add the expert mixture to `x` for each row of `z` (already normalized).
-/// `project(span, inputs, out, gated)` computes `out = span · input`, or with
-/// `gated` multiplies the activation already in `out` by it (SwiGLU). Every
-/// projection reads one expert's rows in file layout.
+/// `project(spans, inputs, outs)` computes `outs[i] = spans[i] · input` for
+/// one or two spans that share the same inputs, reading each expert's rows in
+/// file layout. Gate and up go in one call, so the input is packed once.
 pub(super) fn mixture<P>(
     layer: &Experts,
     router: &[f32],
@@ -48,7 +100,7 @@ pub(super) fn mixture<P>(
     project: &mut P,
 ) -> Result<()>
 where
-    P: FnMut(Span, &[Vec<f32>], &mut [Vec<f32>], bool) -> Result<()>,
+    P: FnMut(&[Span], &[Vec<f32>], &mut [&mut [Vec<f32>]]) -> Result<()>,
 {
     let width = layer.router.cols;
     if z.len() != x.len()
@@ -61,7 +113,7 @@ where
     // Route each token from its own logits, with experts in index order.
     let mut routes = Vec::with_capacity(z.len());
     for row in z {
-        let logits: Vec<f32> = router.chunks_exact(width).map(|r| dot(r, row)).collect();
+        let logits = router_logits(router, layer.count, width, row);
         let mut picks = route(&logits, bias, layer.used)?;
         picks.sort_by_key(|&(e, _)| e);
         routes.push(picks);
@@ -75,19 +127,36 @@ where
     // Expert outputs are summed per token in ascending expert order, then
     // added to the residual once.
     let mut acc = vec![vec![0f32; width]; z.len()];
+    // Scratch rows reused by every expert in this call.
+    let (mut inputs, mut gate_rows, mut up_rows, mut outputs) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (e, group) in groups.iter().enumerate() {
         if group.is_empty() {
             continue;
         }
-        let inputs: Vec<Vec<f32>> = group.iter().map(|&(t, _)| z[t].clone()).collect();
         let gate = layer.part(layer.gate, e);
         let up = layer.part(layer.up, e);
         let down = layer.part(layer.down, e);
-        let mut hidden = vec![vec![0f32; gate.rows]; group.len()];
-        project(gate, &inputs, &mut hidden, false)?;
-        project(up, &inputs, &mut hidden, true)?;
-        let mut outputs = vec![vec![0f32; down.rows]; group.len()];
-        project(down, &hidden, &mut outputs, false)?;
+        let n = group.len();
+        shape(&mut inputs, n, width);
+        for (dst, &(t, _)) in inputs.iter_mut().zip(group) {
+            dst.copy_from_slice(&z[t]);
+        }
+        shape(&mut gate_rows, n, gate.rows);
+        shape(&mut up_rows, n, up.rows);
+        project(
+            &[gate, up],
+            &inputs,
+            &mut [gate_rows.as_mut_slice(), up_rows.as_mut_slice()],
+        )?;
+        // SwiGLU: gate row activated, then multiplied by the up row.
+        for (g, u) in gate_rows.iter_mut().zip(&up_rows) {
+            for (a, &b) in g.iter_mut().zip(u) {
+                *a = silu_mul(*a, b);
+            }
+        }
+        shape(&mut outputs, n, down.rows);
+        project(&[down], &gate_rows, &mut [outputs.as_mut_slice()])?;
         for (&(t, w), y) in group.iter().zip(&outputs) {
             for (a, v) in acc[t].iter_mut().zip(y) {
                 *a += w * v;
@@ -115,20 +184,9 @@ impl super::Model {
         let bias = self.tensor(layer.bias)?;
         let reader = &mut self.reader;
         let pool = &mut self.pool;
-        mixture(
-            &layer,
-            &router,
-            &bias,
-            z,
-            x,
-            &mut |span, input, out, gated| {
-                if gated {
-                    reader.project_file(pool, span, input, out, silu_mul)
-                } else {
-                    reader.project_file(pool, span, input, out, |_, v| v)
-                }
-            },
-        )
+        mixture(&layer, &router, &bias, z, x, &mut |spans, input, outs| {
+            reader.project_file(pool, spans, input, outs, |_, v| v)
+        })
     }
 }
 
@@ -172,6 +230,20 @@ mod tests {
         assert!(route(&[f32::NAN, 0.0], &[0.0; 2], 1).is_err());
         assert!(route(&[0.0, 0.0], &[0.0, f32::INFINITY], 1).is_err());
         assert!(route(&[0.0, 0.0], &[0.0; 2], 3).is_err());
+    }
+
+    #[test]
+    fn router_logits_match_the_scalar_dot_bit_for_bit() {
+        // Counts that are not multiples of four exercise the scalar tail.
+        let mut state = 11u64;
+        for (count, width) in [(1usize, 3usize), (4, 8), (6, 13), (32, 64)] {
+            let router: Vec<f32> = (0..count * width).map(|_| lcg(&mut state) * 9.).collect();
+            let row: Vec<f32> = (0..width).map(|_| lcg(&mut state) * 3.).collect();
+            let want = scalar_logits(&router, count, width, &row);
+            let got = router_logits(&router, count, width, &row);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "count {count} width {width}");
+        }
     }
 
     /// A row-major f32 matrix standing in for one expert projection.
@@ -295,12 +367,13 @@ mod tests {
         let start: Vec<Vec<f32>> = (0..z.len()).map(|t| vec![t as f32 * 0.01; width]).collect();
         let mut got = start.clone();
         let mut project =
-            |s: Span, input: &[Vec<f32>], out: &mut [Vec<f32>], gated: bool| -> Result<()> {
-                let m = &mats[&s.start];
-                for (x, y) in input.iter().zip(out.iter_mut()) {
-                    for (r, slot) in y.iter_mut().enumerate() {
-                        let v: f32 = (0..s.cols).map(|c| m[r * s.cols + c] * x[c]).sum();
-                        *slot = if gated { silu_mul(*slot, v) } else { v };
+            |spans: &[Span], input: &[Vec<f32>], outs: &mut [&mut [Vec<f32>]]| -> Result<()> {
+                for (s, out) in spans.iter().zip(outs.iter_mut()) {
+                    let m = &mats[&s.start];
+                    for (x, y) in input.iter().zip(out.iter_mut()) {
+                        for (r, slot) in y.iter_mut().enumerate() {
+                            *slot = (0..s.cols).map(|c| m[r * s.cols + c] * x[c]).sum();
+                        }
                     }
                 }
                 Ok(())

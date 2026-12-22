@@ -14,7 +14,7 @@ pub use config::Config;
 use control::Control;
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
-use ml2_decoder::{CpuSelection, Model, RequestVocabulary, SavedPrefix};
+use ml2_decoder::{CpuSelection, Model, PREFIX_PAGE, RequestVocabulary, SavedPrefix};
 pub use ml2_decoder::{LoadProfile, Phases, arm_isa, dispatch::KernelProfile};
 use std::{
     fmt,
@@ -263,9 +263,11 @@ impl Session {
     pub fn model_hash(&self) -> &str {
         self.model.model_sha256()
     }
-    /// Let a later request skip the leading whole prompt batches it shares
-    /// with the last successful one. Off by default. While on, KV is admitted
-    /// for the full context when the batch and memory allow it, and the state
+    /// Let a later request skip the leading tokens it shares with the last
+    /// successful one: any token for attention-only models, and whole
+    /// `PREFIX_PAGE` pages for models with convolution layers. Off by default.
+    /// While on, KV is admitted for the full context when the batch and memory
+    /// allow it, and the state
     /// stays allocated between requests. A request that fails or is cancelled
     /// after validating its prompt leaves nothing behind. Only `generate`
     /// reuses or keeps state; `generate_ids` and calibration release it.
@@ -276,9 +278,10 @@ impl Session {
         }
     }
     /// Make the shared start of later prompts ready, such as a system prompt.
-    /// `input` is that text in the form later prompts have. Its whole prompt
-    /// batches come from the file at `path` if it holds them for this model
-    /// and these settings. Otherwise they are evaluated now and stored there.
+    /// `input` is that text in the form later prompts have. Its leading
+    /// `PREFIX_PAGE` multiples come from the file at `path` if it holds them
+    /// for this model and these settings. Otherwise they are evaluated now and
+    /// stored there.
     /// Needs `set_prefix_reuse`. A failed write is reported, and the state is
     /// still ready. The file holds the tokens of `input`, so pass only text
     /// that may stay on the device.
@@ -293,7 +296,7 @@ impl Session {
         }
         let ids = self.prompt_ids(input, 1)?;
         let (context, batch) = (self.config.context, self.config.batch);
-        let tokens = (ids.len() - 1) / batch * batch;
+        let tokens = (ids.len() - 1) / PREFIX_PAGE * PREFIX_PAGE;
         let mut out = PreparedPrefix {
             tokens,
             loaded: false,
@@ -312,8 +315,8 @@ impl Session {
         // Heat or short memory can shorten the batches. That state serves this
         // session at most, so it is not kept for the next one.
         let saved = self.prefix.as_ref();
-        match saved.filter(|s| s.reusable(&ids, context, batch) == tokens) {
-            Some(saved) => match saved.store(&self.model, path) {
+        match saved.filter(|s| s.reusable(&ids, context) >= tokens) {
+            Some(saved) => match saved.store(&self.model, path, tokens) {
                 Ok(()) => out.stored = true,
                 Err(e) => eprintln!("ml2: {e}"),
             },
@@ -623,7 +626,7 @@ impl Session {
         }
         let record = reuse && context == cfg.context;
         // Release a state that cannot be used before allocating this request.
-        let saved = saved.filter(|s| record && s.reusable(&ids, context, batch) != 0);
+        let saved = saved.filter(|s| record && s.reusable(&ids, context) != 0);
         if self.tuning.has_imported_profile()
             && (!self.control.unrestricted() || self.phase_threads != [cfg.threads; 2])
         {
@@ -647,7 +650,7 @@ impl Session {
         let setup = profile.as_ref().map(|_| Instant::now());
         let reused = saved
             .as_ref()
-            .map_or(0, |s| s.reusable(&ids, context, batch));
+            .map_or(0, |s| s.reusable(&ids, context));
         self.model.expect_prompt(ids.len().saturating_sub(reused));
         let mut ctx = self
             .model
@@ -673,7 +676,9 @@ impl Session {
         };
         let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
-        let mut drafter = speculate::Drafter::default();
+        // Calibrated costs when this device was measured, else the defaults.
+        let mut drafter =
+            speculate::Drafter::with_costs(self.tuning.costs().unwrap_or_default());
         let stats = spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some());
         // Time and number of plain steps, then of passes by tiles of four rows.
         let mut spent = [(Duration::ZERO, 0u32); 5];
@@ -730,7 +735,9 @@ impl Session {
                 None
             };
             let token = pending.take();
-            let end = (offset + budget.batch.min(batch)).min(ids.len());
+            // A chunk stops at a page boundary when the convolution state at
+            // that boundary is to be saved. Chunk layout does not change logits.
+            let end = ctx.chunk_end((offset + budget.batch.min(batch)).min(ids.len()));
             // Copy drafts from earlier text. The verify pass emits at most
             // drafts + 1 tokens, which must fit the limit and the context.
             let drafts = match token {
@@ -979,11 +986,13 @@ mod prefix_reuse_tests {
                 let warm = run(&mut session, prompt, 4);
                 assert_eq!(warm.output, cold[i].output, "{name} case {i}");
                 assert_eq!(warm.hashes, cold[i].hashes, "{name} case {i}");
-                let whole = (warm.prompt - 1) / 8 * 8;
+                // Attention reuses any token; a convolution model, whole pages.
+                let grain = if name == "ML2_LFM" { PREFIX_PAGE } else { 1 };
+                let whole = (warm.prompt - 1) / grain * grain;
                 match i {
                     0 => assert_eq!(warm.reused, whole),
-                    1 | 4 => assert!(warm.reused >= (first.prompt - 1) / 8 * 8),
-                    2 => assert!(warm.reused > 0 && warm.reused < (first.prompt - 1) / 8 * 8),
+                    1 | 4 => assert!(warm.reused >= (first.prompt - 1) / grain * grain),
+                    2 => assert!(warm.reused > 0 && warm.reused < (first.prompt - 1) / grain * grain),
                     _ => assert_eq!(warm.reused, 0),
                 }
             }

@@ -1558,7 +1558,7 @@ fn sliding_window_keeps_exactly_the_last_window_of_keys() {
     let run = |bump: Option<(usize, f32)>| {
         let mut out = vec![Vec::new()];
         let kv = window_cache(bump, n, d);
-        attention::windowed(&query, &kv, d, d, window, &mut out).unwrap();
+        attention::windowed(&query, &kv, d, d, window, None, &mut out).unwrap();
         out.remove(0)
     };
     let base = run(None);

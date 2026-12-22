@@ -1,8 +1,11 @@
 //! Per-session tuning on an explicit representative prompt. Keep the user's
 //! thread cap, memory policy and thermal governor active for every candidate.
-use super::{Error, Input, Session};
+use super::{Error, Input, Session, speculate};
 use ml2_decoder::CpuSettings;
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Trial {
@@ -40,6 +43,9 @@ pub(super) struct Cache {
     base: Option<CpuSettings>,
     imported: Option<((usize, usize, usize, usize), CpuSettings)>,
     entries: Vec<Sample>,
+    /// Verify-pass costs for guess-ahead, measured once per device and then
+    /// frozen. None means the built-in defaults apply.
+    costs: Option<speculate::Costs>,
 }
 struct Sample {
     shape: (usize, usize, usize),
@@ -49,6 +55,9 @@ struct Sample {
 impl Cache {
     pub(super) fn has_imported_profile(&self) -> bool {
         self.imported.is_some()
+    }
+    pub(super) fn costs(&self) -> Option<speculate::Costs> {
+        self.costs
     }
     fn insert(&mut self, base: CpuSettings, sample: Sample) {
         self.imported = None;
@@ -79,6 +88,15 @@ impl Cache {
             .or(self.base)
     }
 }
+/// Middle value of an odd-length sample, the upper middle of an even one.
+fn median(mut values: Vec<f32>) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    Some(values[values.len() / 2])
+}
+
 fn choose(trials: &[Trial], observed: usize, requested: usize) -> CpuSettings {
     // Forecast first-token time plus the cost of the requested decode steps.
     // Compare only combinations measured with identical score signatures.
@@ -126,6 +144,70 @@ impl Session {
         Ok(())
     }
 
+    /// Time one decode step and verify passes over one and four tiles on the
+    /// real forward pass, with a short context and a few repeats, and return
+    /// the ratios; two and three tiles are interpolated, as the cost grows by
+    /// whole tiles. None on any failure, when guess-ahead is off, and when the
+    /// model cannot rewind or the batch is too small to verify a full draft;
+    /// the defaults then apply.
+    fn measure_costs(
+        &mut self,
+        ids: &[i32],
+        batch: usize,
+        threads: usize,
+        cancel: &AtomicBool,
+    ) -> Option<speculate::Costs> {
+        const REPEATS: usize = 3;
+        const TIMED: [usize; 2] = [1, 4];
+        if speculate::parse(std::env::var("ML2_SPEC_NGRAM").ok().as_deref()) == 0 {
+            return None;
+        }
+        let token = *ids.first()?;
+        let context = speculate::MAX_DRAFT + 2;
+        if batch <= speculate::MAX_DRAFT || context > self.config.context {
+            return None;
+        }
+        let reserve = self.config.reserve_bytes;
+        let mut decode = Vec::with_capacity(REPEATS);
+        let mut verify: [Vec<f32>; 2] = Default::default();
+        {
+            let mut ctx = self
+                .model
+                .open_request_cancellable(context, batch, threads, reserve, cancel)
+                .ok()?;
+            if !ctx.can_rewind() {
+                return None;
+            }
+            ctx.evaluate(&[token]).ok()?;
+            let base = ctx.position();
+            // Round 0 warms up and is not kept.
+            for round in 0..=REPEATS {
+                let begin = Instant::now();
+                ctx.evaluate(&[token]).ok()?;
+                let step = begin.elapsed().as_secs_f32();
+                ctx.rewind(base).ok()?;
+                if round > 0 {
+                    decode.push(step);
+                }
+                for (&tiles, samples) in TIMED.iter().zip(verify.iter_mut()) {
+                    let fed = vec![token; tiles * 4];
+                    let begin = Instant::now();
+                    ctx.verify(&fed).ok()?;
+                    let pass = begin.elapsed().as_secs_f32();
+                    ctx.rewind(base).ok()?;
+                    if round > 0 {
+                        samples.push(pass);
+                    }
+                }
+            }
+        }
+        let step = median(decode)?;
+        let [one, four] = verify;
+        let (one, four) = (median(one)? / step, median(four)? / step);
+        let per_tile = (four - one) / 3.;
+        speculate::Costs::measured([one, one + per_tile, one + 2. * per_tile, four])
+    }
+
     pub fn tuning_platform(&self) -> Option<Vec<String>> {
         ml2_hardware::snapdragon::tuning_platform()
     }
@@ -157,7 +239,8 @@ impl Session {
         }
         let original = self.model.cpu_selection().clone();
         let base = self.tuning.base.unwrap_or_else(|| original.settings());
-        let prompt = self.prompt_ids(input, limit)?.len();
+        let ids = self.prompt_ids(input, limit)?;
+        let prompt = ids.len();
         let budget = self.control.budget()?;
         let admitted = self.admission(prompt + limit, prompt, budget.batch)?;
         let mut cache = std::mem::take(&mut self.tuning);
@@ -247,10 +330,14 @@ impl Session {
                     trials: trials.clone(),
                 },
             );
-            Ok(Calibration {
-                selected: choose(&trials, steps, steps),
-                trials,
-            })
+            let selected = choose(&trials, steps, steps);
+            // Guess-ahead costs are timed here, never in the decode path, and
+            // a table that was measured once is kept for the rest of the session.
+            if cache.costs.is_none() {
+                self.model.set_cpu(selected);
+                cache.costs = self.measure_costs(&ids, admitted.batch, budget.threads, cancel);
+            }
+            Ok(Calibration { selected, trials })
         })();
         self.tuning = cache;
         if !timing {
