@@ -76,6 +76,14 @@ enum Cache {
     Attention(kv::PagedKv),
     Convolution(Vec<f32>, Vec<f32>),
 }
+/// Add a per-channel bias to every row, in f32 as llama.cpp does.
+fn add_bias(rows: &mut [Vec<f32>], bias: &[f32]) {
+    for row in rows {
+        for (x, b) in row.iter_mut().zip(bias) {
+            *x += b;
+        }
+    }
+}
 fn unpack(x: u16) -> f32 {
     ml_tensor::cpu::decode_half(x.to_le_bytes())
 }
@@ -101,6 +109,10 @@ pub struct Model {
     rotary_inc: f32,
     eps: f32,
     eos: usize,
+    /// Llama 3 frequency factors, applied to every attention layer.
+    rope_factors: Option<Span>,
+    /// NEOX pairing (element `j` with `j + half`). Llama pairs neighbors.
+    split_rope: bool,
 
     /// The caller's weight budget covers the file. The copy may be released
     /// under pressure or by a trim, and is read again when memory allows.
@@ -364,6 +376,7 @@ impl Model {
             })
             .transpose()?;
         let mut plan = Plan::compile(spans, arch, blocks, head, moe)?;
+        let rope_factors = plan.rope_freqs;
         let mut chat = None;
         let instruct = if listed.is_none() {
             if let Some(output) = output {
@@ -412,6 +425,9 @@ impl Model {
             rotary_inc: float(&format!("{arch}.rope.freq_base"))?.powf(-2. / head as f32),
             eps: float(&format!("{arch}.attention.layer_norm_rms_epsilon"))?,
             eos: uint("tokenizer.ggml.eos_token_id")?,
+            rope_factors,
+            // Llama pairs neighbors. The other families here use NEOX pairing.
+            split_rope: arch != "llama",
 
             retain_weights: decision != Retention::Stream,
         };
@@ -518,6 +534,14 @@ impl Model {
                 [queries, keys, values],
             )?;
         }
+        // Qwen2 adds a bias to each projection. Queries before `first` are
+        // not computed, so only the rows that are used take the bias.
+        if let Some([bq, bk, bv]) = layer.bias {
+            let (bq, bk, bv) = (self.tensor(bq)?, self.tensor(bk)?, self.tensor(bv)?);
+            add_bias(keys, &bk);
+            add_bias(values, &bv);
+            add_bias(&mut queries[first..], &bq);
+        }
         if self.audit && layer_index == 0 {
             let last = z.len() - 1;
             audit::row(0, "query", &queries[last])?;
@@ -552,24 +576,39 @@ impl Model {
             rotations.clear();
         }
         if rotations.is_empty() {
+            let factors = match self.rope_factors {
+                Some(s) => Some(self.tensor(s)?),
+                None => None,
+            };
             for pos in cache.len()..cache.len() + queries.len() {
-                append_angles(rotations, self.head, pos, self.rotary_inc);
+                append_angles(
+                    rotations,
+                    self.head,
+                    pos,
+                    self.rotary_inc,
+                    factors.as_deref(),
+                );
             }
         }
         // Positions are independent until the cache takes them in order.
-        let (eps, half, ggml) = (self.eps, self.head / 2, self.reader.ggml_repack);
+        let (eps, half, ggml, split) = (
+            self.eps,
+            self.head / 2,
+            self.reader.ggml_repack,
+            self.split_rope,
+        );
         let (qw, kw, angles) = (qw.as_deref(), kw.as_deref(), &*rotations);
         let mut rows: Vec<_> = queries.iter_mut().zip(keys.iter_mut()).collect();
         let parallel = rows.len() > 1;
         self.pool.for_each(parallel, &mut rows, |i, (q, k)| {
             let angles = &angles[i * half..(i + 1) * half];
             if i >= first {
-                rotate(q, qw, eps, angles, ggml);
+                rotate(q, qw, eps, angles, ggml, split);
                 for val in q.iter_mut() {
                     *val = unpack(ml_tensor::quant::encode_half(*val)?);
                 }
             }
-            rotate(k, kw, eps, angles, ggml);
+            rotate(k, kw, eps, angles, ggml, split);
             Ok(())
         })?;
         drop(rows);

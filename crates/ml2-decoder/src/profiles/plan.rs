@@ -9,6 +9,8 @@ pub(super) struct Plan {
     /// otherwise the token embedding.
     pub head: Span,
     pub output_norm: Span,
+    /// Llama 3 per-pair frequency factors, F32 `[head / 2]`, in `rope_freqs.weight`.
+    pub rope_freqs: Option<Span>,
     pub blocks: Box<[Block]>,
     pub projection_rows: usize,
     pub kv_rows: usize,
@@ -63,6 +65,9 @@ pub(super) struct Moe {
     pub used: usize,
     pub hidden: usize,
 }
+// Boxing the attention variant would end `Copy`, which the plan relies on.
+// A model has few blocks, so the extra bytes are harmless.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 pub(super) enum Mixer {
     Convolution {
@@ -78,6 +83,8 @@ pub(super) struct Attention {
     pub key: Span,
     pub value: Span,
     pub norms: Option<(Span, Span)>,
+    /// Query, key and value biases, F32 (Qwen2).
+    pub bias: Option<[Span; 3]>,
     pub output: Span,
 }
 
@@ -160,10 +167,22 @@ impl Plan {
                     query,
                     key,
                     value,
-                    norms: if arch == "llama" {
+                    norms: if matches!(arch, "llama" | "qwen2") {
                         None
                     } else {
                         Some((get("attn_q_norm")?, get("attn_k_norm")?))
+                    },
+                    bias: if arch == "qwen2" {
+                        // Bias names have no `.weight` suffix.
+                        let bias = |name: &str| {
+                            spans
+                                .get(&format!("blk.{i}.{name}.bias"))
+                                .copied()
+                                .ok_or_else(|| format!("missing blk.{i}.{name}.bias"))
+                        };
+                        Some([bias("attn_q")?, bias("attn_k")?, bias("attn_v")?])
+                    } else {
+                        None
                     },
                     output: get("attn_output")?,
                 })
@@ -227,6 +246,13 @@ impl Plan {
             } else {
                 "output_norm"
             })?,
+            // Only Llama reads this table. Other architectures leave it unused,
+            // and the tensor count check then refuses the file.
+            rope_freqs: if arch == "llama" {
+                spans.get("rope_freqs.weight").copied()
+            } else {
+                None
+            },
             blocks: blocks.into_boxed_slice(),
             projection_rows,
             kv_rows,

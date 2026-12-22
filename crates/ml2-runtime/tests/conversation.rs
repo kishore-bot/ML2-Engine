@@ -1,6 +1,7 @@
 //! Multi-turn chat. Each turn must match a fresh evaluation of the whole
 //! transcript, whatever the thread count and guess-ahead setting.
-//! The model tests need real checkpoints: set ML2_SMOL and/or ML2_LFM.
+//! The model tests need real checkpoints: set ML2_SMOL, ML2_LFM, ML2_QWEN25
+//! and/or ML2_LLAMA32, and run them with --test-threads 1.
 use ml2_runtime::{Config, Error, Metrics, Session};
 use std::sync::atomic::AtomicBool;
 
@@ -61,33 +62,47 @@ fn conversation(session: &mut Session, fresh: &mut Session, limit: usize) -> Vec
 #[ignore = "needs ML2_SMOL and ML2_LFM, real checkpoints"]
 fn conversation_turns_match_fresh_transcripts() {
     for name in ["ML2_SMOL", "ML2_LFM"] {
-        let Some(path) = std::env::var_os(name) else {
-            continue;
-        };
-        // Baseline: two threads, guess-ahead off.
-        // SAFETY: this is the only test in this binary that touches the variable.
-        unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
-        let mut session = Session::open(&path, config(2, 512)).unwrap();
-        let mut fresh = Session::open(&path, config(2, 512)).unwrap();
-        let base = conversation(&mut session, &mut fresh, 24);
-        assert!(base.iter().all(|(reply, _)| !reply.is_empty()), "{name}");
-        // Later turns resume from earlier prompt batches.
-        assert!(base[1].1 > 0 && base[2].1 > 0, "{name} reused nothing");
-
-        // Same replies with one thread, and with guess-ahead on.
-        let mut single = Session::open(&path, config(1, 512)).unwrap();
-        let mut single_fresh = Session::open(&path, config(1, 512)).unwrap();
-        let one = conversation(&mut single, &mut single_fresh, 24);
-        let replies = |v: &[(Vec<u8>, usize)]| v.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
-        assert_eq!(replies(&one), replies(&base), "{name} threads");
-        // SAFETY: as above, nothing else reads the variable in this binary.
-        unsafe { std::env::set_var("ML2_SPEC_NGRAM", "4") };
-        let mut spec = Session::open(&path, config(2, 512)).unwrap();
-        let mut spec_fresh = Session::open(&path, config(2, 512)).unwrap();
-        let guessed = conversation(&mut spec, &mut spec_fresh, 24);
-        unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
-        assert_eq!(replies(&guessed), replies(&base), "{name} guess-ahead");
+        check_checkpoint(name);
     }
+}
+
+#[test]
+#[ignore = "needs ML2_QWEN25 and ML2_LLAMA32, real checkpoints"]
+fn new_family_conversation_turns_match_fresh_transcripts() {
+    for name in ["ML2_QWEN25", "ML2_LLAMA32"] {
+        check_checkpoint(name);
+    }
+}
+
+/// Checks one checkpoint named by an environment variable. Unset means skipped.
+fn check_checkpoint(name: &str) {
+    let Some(path) = std::env::var_os(name) else {
+        return;
+    };
+    // Baseline: two threads, guess-ahead off.
+    // SAFETY: the model tests are ignored and run with --test-threads 1,
+    // so no other test reads the variable at the same time.
+    unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
+    let mut session = Session::open(&path, config(2, 512)).unwrap();
+    let mut fresh = Session::open(&path, config(2, 512)).unwrap();
+    let base = conversation(&mut session, &mut fresh, 24);
+    assert!(base.iter().all(|(reply, _)| !reply.is_empty()), "{name}");
+    // Later turns resume from earlier prompt batches.
+    assert!(base[1].1 > 0 && base[2].1 > 0, "{name} reused nothing");
+
+    // Same replies with one thread, and with guess-ahead on.
+    let mut single = Session::open(&path, config(1, 512)).unwrap();
+    let mut single_fresh = Session::open(&path, config(1, 512)).unwrap();
+    let one = conversation(&mut single, &mut single_fresh, 24);
+    let replies = |v: &[(Vec<u8>, usize)]| v.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>();
+    assert_eq!(replies(&one), replies(&base), "{name} threads");
+    // SAFETY: as above, nothing else reads the variable in this binary.
+    unsafe { std::env::set_var("ML2_SPEC_NGRAM", "4") };
+    let mut spec = Session::open(&path, config(2, 512)).unwrap();
+    let mut spec_fresh = Session::open(&path, config(2, 512)).unwrap();
+    let guessed = conversation(&mut spec, &mut spec_fresh, 24);
+    unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
+    assert_eq!(replies(&guessed), replies(&base), "{name} guess-ahead");
 }
 
 #[test]
