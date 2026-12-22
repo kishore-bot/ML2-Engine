@@ -35,6 +35,9 @@ class MainActivity : Activity() {
     private var pollMs = 2L
     private lateinit var output: TextView
     private lateinit var ask: Button
+    private lateinit var reset: Button
+    // Set once the chat has an open conversation on the model. Timed runs never open one.
+    private var chatOpen = false
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -48,16 +51,26 @@ class MainActivity : Activity() {
                 val question = input.text.toString().trim()
                 if (question.isNotEmpty()) {
                     input.text.clear()
-                    worker.execute { guarded { answer(question, Mode.CHAT, 256) } }
+                    worker.execute { guarded { converse(question, 256) } }
                 }
             }
+        }
+        reset = Button(this).apply {
+            text = "New chat"
+            isEnabled = false
+            setOnClickListener { worker.execute { guarded { newChat() } } }
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(ask, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(reset, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
             addView(ScrollView(context).apply { addView(output) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(input, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(ask, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(buttons, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         // The outer view takes the system bar insets, which would replace the padding.
         setContentView(FrameLayout(this).apply { fitsSystemWindows = true; addView(screen) })
@@ -105,7 +118,7 @@ class MainActivity : Activity() {
             is Event.Failed -> error(event.message)
             else -> return
         }
-        runOnUiThread { ask.isEnabled = true }
+        runOnUiThread { ask.isEnabled = true; reset.isEnabled = true }
         val repeat = request.getIntExtra("repeat", 0)
         if (repeat > 0) {
             for (run in 1..request.getIntExtra("runs", 1)) {
@@ -117,8 +130,46 @@ class MainActivity : Activity() {
 
     private fun answer(prompt: String, mode: Mode, limit: Int) {
         val session = model ?: return
-        if (mode == Mode.CHAT) show("\n> $prompt\n")
         session.submit(prompt, mode, limit)
+        stream(session)
+    }
+
+    /** One chat turn. The first turn after start or New chat opens the conversation. */
+    private fun converse(question: String, limit: Int) {
+        val session = model ?: return
+        if (!chatOpen) {
+            session.beginConversation()
+            finish(session)
+            chatOpen = true
+        }
+        show("\n> $question\n")
+        session.sendTurn(question, limit)
+        stream(session)
+    }
+
+    /** Discard the transcript. The next question starts from an empty chat. */
+    private fun newChat() {
+        val session = model ?: return
+        runOnUiThread { output.text = "" }
+        session.beginConversation()
+        finish(session)
+        chatOpen = true
+        show("New chat\n")
+    }
+
+    /** Waits for the end of a conversation action. A failure stops the caller. */
+    private fun finish(session: Ml2Model) {
+        while (true) {
+            when (val event = next(session)) {
+                is Event.Finished, is Event.Cancelled -> return
+                is Event.Failed -> error(event.message)
+                else -> {}
+            }
+        }
+    }
+
+    /** Shows the reply to the request or turn just sent, then reports its metrics. */
+    private fun stream(session: Ml2Model) {
         val reply = StringBuilder()
         while (true) {
             when (val event = next(session)) {

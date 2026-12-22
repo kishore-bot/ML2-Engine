@@ -10,6 +10,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - The GPU command submission test (`checkAdrenoSubmission`) also accepts the Adreno 732. Shaders still run on the Adreno 810 only.
 - `scripts/csv_total.py` prints the total of one CSV column.
 - The documentation names the test device correctly: a Xiaomi Pad 7 tablet, not a phone.
+- Multi-turn chat. `ml2_conversation_v1` (C), `beginConversation`, `sendTurn` and `endConversation` (Kotlin) keep a transcript on one session. Each turn is byte-identical to a fresh evaluation of the whole transcript. A cancelled turn is rolled back, and a turn that would not fit the context fails without changes. The sample app keeps its conversation and has a "New chat" button.
 
 ## 0.1.0 (2026-12-20)
 

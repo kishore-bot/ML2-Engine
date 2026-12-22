@@ -111,6 +111,16 @@ JNI_METHOD(jint, preparePrefix)(JNIEnv* env, jobject, jlong handle, jlong id, ji
                                  file.data(), file.size());
 }
 
+JNI_METHOD(jint, conversation)(JNIEnv* env, jobject, jlong handle, jlong id, jint action,
+                               jint limit, jbyteArray text) noexcept {
+    if (id <= 0 || action < 0 || limit < 0) return ML2_INVALID;
+    Bytes input(env, text);
+    const ml2_request request{sizeof(ml2_request), ML2_ABI_VERSION,
+                              static_cast<uint32_t>(action), static_cast<uint32_t>(limit),
+                              static_cast<uint64_t>(id)};
+    return ml2_conversation_v1(handle, &request, input.data(), input.size());
+}
+
 JNI_METHOD(jint, setCondition)(JNIEnv*, jobject, jlong handle, jint thermal,
                                jint saver) noexcept {
     if (saver < 0) return ML2_INVALID;

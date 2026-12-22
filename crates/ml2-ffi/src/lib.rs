@@ -8,7 +8,7 @@ use std::{
     thread::JoinHandle,
 };
 mod worker;
-use worker::{HostCondition, Job, Shared, Task};
+use worker::{Chat, HostCondition, Job, Shared, Task};
 
 const OK: i32 = 0;
 const AGAIN: i32 = 1;
@@ -412,6 +412,63 @@ pub unsafe extern "C" fn ml2_prepare_prefix_v1(
             return Err(INVALID);
         }
         submit(handle, request, text, length, Task::Prefix(path))
+    })
+}
+
+/// Multi-turn chat on one session. request.mode picks the action: 0 starts an
+/// empty conversation, 1 ends it, and 2 sends `text` as the next user message
+/// with request.limit as the reply budget. Starting and ending ignore text and
+/// limit. Each action occupies the session like a request and ends with
+/// FINISHED, CANCELLED or ERROR. A turn's FINISHED has generated, ended and
+/// prompt_tokens (the whole transcript this turn evaluated). A turn that would
+/// not fit the context is an ERROR and leaves the transcript unchanged.
+/// # Safety
+/// As ml2_submit_v1. For modes 0 and 1, text may be null with length 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2_conversation_v1(
+    handle: u64,
+    request: *const Request,
+    text: *const u8,
+    length: u32,
+) -> i32 {
+    boundary(|| unsafe { conversation(handle, request, text, length) })
+}
+
+unsafe fn conversation(
+    handle: u64,
+    request: *const Request,
+    text: *const u8,
+    length: u32,
+) -> Result<(), i32> {
+    let shared = find(handle)?;
+    unsafe {
+        check(request)?;
+    }
+    let r = unsafe { &*request };
+    if r.request_id == 0 {
+        return Err(INVALID);
+    }
+    let (action, limit, text) = match r.mode {
+        0 => (Chat::Begin, 0, String::new()),
+        1 => (Chat::End, 0, String::new()),
+        2 => {
+            if r.limit == 0 || r.limit as usize >= shared.context {
+                return Err(INVALID);
+            }
+            let text = unsafe { copy_text(text, length, 1 << 20)? };
+            if text.trim().is_empty() {
+                return Err(INVALID);
+            }
+            (Chat::Turn, r.limit as usize, text)
+        }
+        _ => return Err(INVALID),
+    };
+    shared.submit(Job {
+        id: r.request_id,
+        mode: 1,
+        limit,
+        text,
+        task: Task::Chat(action),
     })
 }
 

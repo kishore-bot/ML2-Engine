@@ -43,8 +43,29 @@ impl RequestVocabulary {
             return Err("NUL in document".into());
         }
         let mut ids = document::chat_ids(&self.tokenizer, user, true)?;
-        // Qwen3's bundled enable_thinking=false template appends an empty
-        // reasoning turn. Only the runtime inserts these control tokens.
+        self.push_empty_reasoning(&mut ids)?;
+        Ok(ids)
+    }
+
+    /// Tokens for one user turn of a multi-turn transcript, ending at the
+    /// generation prompt. `first` adds the beginning-of-sequence marker.
+    pub fn turn_tokens(&self, user: &str, first: bool) -> Result<Vec<usize>> {
+        if user.contains('\0') {
+            return Err("NUL in document".into());
+        }
+        let mut ids = document::turn_ids(&self.tokenizer, user, first)?;
+        self.push_empty_reasoning(&mut ids)?;
+        Ok(ids)
+    }
+
+    /// Tokens that close an assistant reply already held as token IDs.
+    pub fn close_turn_tokens(&self) -> Result<Vec<usize>> {
+        document::close_turn_ids(&self.tokenizer)
+    }
+
+    /// Qwen3's bundled enable_thinking=false template appends an empty
+    /// reasoning turn. Only the runtime inserts these control tokens.
+    fn push_empty_reasoning(&self, ids: &mut Vec<usize>) -> Result<()> {
         if let Template::Qwen {
             think, end_think, ..
         } = self.template
@@ -55,7 +76,7 @@ impl RequestVocabulary {
             ids.push(end_think);
             ids.extend(separator);
         }
-        Ok(ids)
+        Ok(())
     }
 
     pub fn tokenize(&self, text: &str, limit: usize) -> Result<Vec<usize>> {
