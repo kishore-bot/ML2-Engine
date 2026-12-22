@@ -1,6 +1,6 @@
 # Architecture
 
-ML2 answers one completion or single-turn chat request at a time. It aims at predictable CPU execution and bounded working memory.
+ML2 answers one request at a time: a completion, a single-turn chat, or a turn in a multi-turn conversation. A conversation keeps its transcript on the session, and each turn resumes from the saved prompt batches (see [C interface](C_API.md)). It aims at predictable CPU execution and bounded working memory.
 
 ~~~text
 apps/cli, ml2-ffi

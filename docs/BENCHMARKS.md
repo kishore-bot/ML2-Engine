@@ -1,6 +1,6 @@
 # Benchmarks
 
-All numbers are from one tablet: Xiaomi Pad 7 (2410CRP4CI), Snapdragon SM7675 (1 Cortex-X4, 4 Cortex-A720 and 3 Cortex-A520 cores), 20 December 2026. No phone has been compared with a current llama.cpp.
+The main tables come from one tablet: Xiaomi Pad 7 (2410CRP4CI), Snapdragon SM7675 (1 Cortex-X4, 4 Cortex-A720 and 3 Cortex-A520 cores), 20 December 2026. A partial comparison on a phone with Snapdragon SM7635 is in the [last section](#nothing-phone-3a-pro-partial). Only these two devices have been compared with a current llama.cpp.
 
 ## Against llama.cpp
 
@@ -30,6 +30,8 @@ Time for a whole program run that produces one word, with the model file read on
 - Runs of both engines were taken in turn, each started at full clock speed. Values are medians of three, or the mean of two for the 3,521 and 7,151 token prompts.
 - The first token time of ML2 includes choosing the token. The llama.cpp column is its own prompt time.
 
+The script [`scripts/android-bench.py`](../scripts/android-bench.py) now waits before each timed run until the battery is below 35 °C and every readable CPU thermal zone is below 45 °C (`--cool-battery`, `--cool-cpu`). After 600 s (`--cool-timeout`) it runs anyway and marks the run `cooled: false`. Before and after each run it records the clock limits of every CPU frequency policy, the Android thermal status and the battery temperature. A run is flagged `throttled` when a policy's limit after the run is below its hardware maximum, so a cap that lifts before that read is missed. Flagged runs stay in the medians; check the `thermal` counts in the output. The tables on this page were not measured with this wait.
+
 ## Processor or GPU
 
 ML2 on the processor against the OpenCL backend of llama.cpp on the Adreno 732, reading prompts with Qwen3 1.7B Q4_K_M. Means of two runs, taken in turn from full clock speed.
@@ -52,6 +54,23 @@ In a 40-minute run on the warm tablet all 212 ML2 requests finished. There was n
 On 336 forced steps the best-scoring token differed from llama.cpp in 9 steps with flash attention and in 10 without. llama.cpp differs from itself in 6 to 7 steps when its weight repacking is turned off. Nearly all of these are near ties. The largest score margin was 0.69. The [scoring program](../experiments/reference/scores.cpp) links to a llama.cpp build. `ML2_ATTN_HALF=0` selects the slower FP32 attention, where the largest margin was 0.62.
 
 Replies of one ML2 build are the same at every thread count, with and without guess-ahead.
+
+## Nothing Phone (3a) Pro, partial
+
+Snapdragon SM7635, Qwen3 1.7B Q4_K_M, 881-token prompt, 4 threads, device cool. This is a partial result, not a full comparison:
+
+- Each figure is a single run. There are no medians and the repeats are missing.
+- The comparison was stopped early, so the 7,151-token prompt and the other models were not run.
+- The guess-ahead setting of the ML2 runs is not recorded here. The method above (guess-ahead off) is not confirmed for this device.
+- llama.cpp was the KleidiAI build at 4 threads on the fast cores.
+
+| Prompt tokens | ML2 first token | llama.cpp prompt time | ML2 reply | llama.cpp reply |
+|---:|---:|---:|---:|---:|
+| 177 | 1.67 s | 1.57 s | not recorded | not recorded |
+| 881 | 7.6 s | 8.4 s | about 12 tok/s | about 9.5 to 10 tok/s |
+| 3,521 | 38.8 s | 44.5 s | not recorded | not recorded |
+
+On this phone ML2 is about equal on the 177-token prompt, with llama.cpp slightly faster, and faster on the 881- and 3,521-token prompts. Do not read these rows as more than that.
 
 ## Older results
 

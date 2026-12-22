@@ -46,7 +46,7 @@ export ADSP_LIBRARY_PATH="$DSP_DIR"
 
 The same CLI accepts `-` in place of the prompt file for stdin. Supply a nonempty sequence of unsigned 32-bit little-endian token IDs followed by EOF. The generation limit is a positive integer and trailing arguments are optional decimal stop IDs. The runner writes space-separated generated IDs excluding the stop token and a newline on stdout after successful inference and release. Stderr reports `backend=QNN_HTP prompt_tokens=N generated=N ended=0|1 setup_ms=... ttft_ms=... elapsed_ms=...`. Time to first prediction and total generation time exclude setup. These are internal timings. Output is buffered, so time to the first displayed token also includes the rest of generation.
 
-The supported ABI matches the sibling Ml Engine `scripts/htp/export_kv.py` SmolLM2 135M incremental graph. Compile the graph for the actual target SoC, QNN version and HTP architecture. Only use a verified context paired with its exact original checkpoint and tokenizer. Tensor shapes cannot establish model identity.
+The supported ABI matches the SmolLM2 135M incremental graph written by the export script of the sibling Ml Engine project. That script is not in this repository. Compile the graph for the actual target SoC, QNN version and HTP architecture. Only use a verified context paired with its exact original checkpoint and tokenizer. Tensor shapes cannot establish model identity.
 
 | Tensor | Shape | Representation |
 |---|---|---|

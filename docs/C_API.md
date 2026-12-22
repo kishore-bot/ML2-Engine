@@ -10,7 +10,7 @@ This page covers the basic session calls. The header also describes device condi
 |---|---|---|
 | Context | 2,048 positions | 2 to 8,192, subject to the checkpoint limit |
 | Threads | Hardware selection | 1 to 64, subject to the governor |
-| Batch | Smaller of 32 and context | 1 to the smaller of 128 and context |
+| Batch | Smaller of 48 and context | 1 to the smaller of 128 and context |
 | Output limit | 32 tokens in Kotlin and the CLI | Positive, leaving room for the formatted prompt |
 | Mode | Completion in Kotlin | Completion or chat |
 
@@ -30,7 +30,7 @@ The [C++26 adapter](../native/android/jni.cpp) borrows JNI arrays for one call. 
 
 Each action takes the session like a request and ends with FINISHED, CANCELLED or ERROR. Turns need an open conversation.
 
-- Each turn evaluates the whole transcript as token IDs. The engine resumes from the saved prompt batches, so only the unsaved tail is evaluated. The tail includes the previous reply, which is evaluated again as prompt tokens. The reply tokens are not reused from decoding. That keeps every reply byte-identical to a fresh evaluation of the same transcript.
+- Each turn evaluates the whole transcript as token IDs. The engine resumes from the state saved by the previous turn, so only the unsaved tail is evaluated. Attention-only models reuse any shared token. Models with convolution layers, such as LFM2, reuse whole 16-token pages (`PREFIX_PAGE`), so up to 15 extra tokens are evaluated. Prefill and decode give bit-identical results for any chunk size, so the reply tokens are reused from decoding too. Every reply stays byte-identical to a fresh evaluation of the same transcript.
 - A reply joins the transcript only when its turn finishes. It is closed with the end-of-turn marker even if it hit the limit. A cancelled or failed turn changes nothing, so the same message can be sent again.
 - There is no sliding window. A turn that would not fit the context fails with ERROR and changes nothing. Begin again to go on.
 - While a conversation is open, `ml2_set_prefix_reuse_v1` does not apply. Ending the conversation restores the setting from before it began.
@@ -46,6 +46,7 @@ Initialize size and ABI version on each options, request and event struct. All l
 | `ml2_submit_v1` | Accepts completion or chat, up to 1 MiB of UTF-8 and a strictly increasing positive ID. Returns BUSY until the previous terminal event is consumed. |
 | `ml2_conversation_v1` | Begins, ends or sends a turn in a multi-turn chat. See the section above. |
 | `ml2_poll_v1` | Returns AGAIN when empty. Accumulate PIECE bytes across UTF-8 boundaries. FINISHED carries counts and the stop-token or length-limit reason. ERROR carries a diagnostic. |
+| `ml2_wait_event_v1` | Same arguments and events as `ml2_poll_v1`, plus `timeout_ms`: blocks until an event arrives or the timeout passes (0 polls once). Returns AGAIN on timeout, and also when `ml2_cancel_v1` wakes the wait before an event, so call it again. Use it instead of a sleep-and-poll loop. Added in ABI v1 alongside `ml2_poll_v1`, which is unchanged. |
 | `ml2_cancel_v1` | Targets the active ID, discards queued pieces and wakes a blocked producer. Consume CANCELLED before reusing a loaded handle. |
 | `ml2_trim_v1` | Requests cache release on the session owner at the next idle boundary. Cancel abandoned work before trimming. |
 | `ml2_close_v1` | Invalidates the handle, wakes the producer and joins the owner. Call off the main thread. A stale handle returns CLOSED. |

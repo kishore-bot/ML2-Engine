@@ -10,7 +10,7 @@ Add `target/connector/ml2.jar` to the JVM classpath with a compatible Kotlin sta
 
 ## Stream one generation
 
-Use a worker thread. Opening is asynchronous, polling is nonblocking and closing cancels and joins the worker.
+Use a worker thread. Opening is asynchronous, `awaitEvent(timeoutMs)` blocks until an event or the timeout, and closing cancels and joins the worker.
 
 ~~~kotlin
 import dev.ml2.*
@@ -19,8 +19,8 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
     val options = ModelSettings(threads = 2, context = 512, batch = 8, outputLimit = 32)
     Ml2Model.open(path, options).use { model ->
         while (true) {
-            when (val event = model.poll()) {
-                null -> Thread.sleep(2)
+            when (val event = model.awaitEvent(100)) {
+                null -> Unit
                 is Event.Ready -> model.submit(prompt, Mode.CHAT)
                 is Event.Text -> write(event.text)
                 is Event.Finished -> return
@@ -33,7 +33,8 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
 ~~~
 
 * Zero threads, context or batch select runtime defaults. Pass `Mode.COMPLETE` for raw completion. Override the output cap with `submit(prompt, Mode.CHAT, limit = 16)`.
-* Use one poll consumer. The session accepts one request at a time. `submit` returns the request ID. `cancel(0)` cancels loading and `cancel(id)` cancels generation. Read the terminal event before retrying. Reopen after a failed or cancelled load.
+* `awaitEvent(timeoutMs)` returns the same events as `poll()`. It returns null on timeout, or when `cancel` wakes it before an event; call it again. Its wait holds no session lock, so `cancel`, `trim` and `close` run while it waits. Keep the timeout short (the sample app uses 100 ms) so a close is seen promptly. `poll()` remains for a single nonblocking check.
+* Use one event consumer. The session accepts one request at a time. `submit` returns the request ID. `cancel(0)` cancels loading and `cancel(id)` cancels generation. Read the terminal event before retrying. Reopen after a failed or cancelled load.
 * `Event.Ready` reports the verified digest. Text preserves split UTF-8 code points. `Event.Finished` reports token counts, stop-token versus limit, elapsed microseconds and first-token time when available. `trim()` schedules cache release. `close()` is idempotent.
 
 ## Chat with memory
@@ -50,7 +51,7 @@ model.endConversation()          // or beginConversation() for a new chat
 
 * A reply joins the transcript only when its turn finishes. A cancelled or failed turn leaves the chat as it was. Send the same message again.
 * The transcript has no sliding window. A turn that would not fit the context fails. Begin a new chat to go on.
-* Each turn evaluates the transcript again from the saved prompt batches. The reply tokens of the previous turn are evaluated again as prompt tokens. That keeps every reply byte-identical to a fresh evaluation, so the first token of a later turn is faster but not free.
+* Each turn resumes from the state the previous turn saved. Attention-only models reuse any shared token. Models with convolution layers (LFM2) reuse whole 16-token pages, so up to 15 tokens are evaluated again. The previous reply's tokens are reused from decoding. Every reply stays byte-identical to a fresh evaluation, so the first token of a later turn is faster but not free.
 * While a conversation is open, `setPrefixReuse` does not apply. Ending it restores the setting from before.
 
 ## Optional Adreno access check
