@@ -15,10 +15,54 @@ pub(super) fn silu_mul(g: f32, u: f32) -> f32 {
 }
 
 /// GELU with the tanh approximation, times `u`. Gemma 3's gated feed-forward.
+///
+/// Matches ggml's CPU build with `GGML_GELU_FP16` (its default): the gate is
+/// rounded to FP16, looked up in a table of FP16-rounded GELU values built
+/// from the f32 formula, and the table entry is used as f32. Gates at or
+/// below -10 give 0 and gates at or above 10 pass through, as in ggml.
 #[inline]
 pub(super) fn gelu_mul(g: f32, u: f32) -> f32 {
-    let inner = (2. / std::f32::consts::PI).sqrt() * (g + 0.044715 * g * g * g);
-    0.5 * g * (1. + inner.tanh()) * u
+    gelu_fp16(g) * u
+}
+
+const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+const GELU_COEF_A: f32 = 0.044715;
+
+/// ggml's `ggml_gelu_f32`, evaluated in the same f32 operation order.
+fn gelu_f32(x: f32) -> f32 {
+    0.5 * x * (1. + (SQRT_2_OVER_PI * x * (1. + GELU_COEF_A * x * x)).tanh())
+}
+
+/// ggml's `ggml_table_gelu_f16`: entry `i` is `f16(gelu(f32(f16 bits i)))`.
+fn gelu_table() -> &'static [f32] {
+    static TABLE: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|bits| {
+                let x = ml_tensor::cpu::decode_half(bits.to_le_bytes());
+                let y = gelu_f32(x);
+                match ml_tensor::quant::encode_half(y) {
+                    Ok(half) => ml_tensor::cpu::decode_half(half.to_le_bytes()),
+                    Err(_) => y,
+                }
+            })
+            .collect()
+    })
+}
+
+#[inline]
+fn gelu_fp16(g: f32) -> f32 {
+    if g <= -10. {
+        return 0.;
+    }
+    if g >= 10. {
+        return g;
+    }
+    match ml_tensor::quant::encode_half(g) {
+        Ok(bits) => gelu_table()[usize::from(bits)],
+        // NaN: ggml's table gives NaN as well.
+        Err(_) => g,
+    }
 }
 
 impl Model {
@@ -118,5 +162,30 @@ impl Model {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gelu_table_is_the_f32_gelu_rounded_to_fp16_with_ggml_cutoffs() {
+        assert_eq!(gelu_fp16(-10.), 0.);
+        assert_eq!(gelu_fp16(-12.5), 0.);
+        assert_eq!(gelu_fp16(10.), 10.);
+        assert_eq!(gelu_fp16(12.5), 12.5);
+        assert!(gelu_fp16(f32::NAN).is_nan());
+        // Inside the cutoffs the table is FP16 gelu of the FP16 gate, as ggml builds it.
+        let half = |x: f32| {
+            let bits = ml_tensor::quant::encode_half(x).unwrap();
+            ml_tensor::cpu::decode_half(bits.to_le_bytes())
+        };
+        for i in -999..1000 {
+            let g = i as f32 / 100.;
+            assert_eq!(gelu_fp16(g), half(gelu_f32(half(g))), "g={g}");
+        }
+        // The gate goes through the table and the up value multiplies after it.
+        assert_eq!(gelu_mul(1., 3.), gelu_fp16(1.) * 3.);
     }
 }
