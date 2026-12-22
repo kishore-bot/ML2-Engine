@@ -32,7 +32,8 @@ class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var model: Ml2Model? = null
     @Volatile private var closing = false
-    private var pollMs = 2L
+    // Longest block per wait, so a close from the screen is noticed promptly.
+    private var waitMs = 100
     private lateinit var output: TextView
     private lateinit var ask: Button
     private lateinit var reset: Button
@@ -99,7 +100,7 @@ class MainActivity : Activity() {
             // The engine writes its diagnostics to standard error, which apps discard.
             FileOutputStream(File(models, "engine.log")).use { Os.dup2(it.fd, 2) }
         }
-        pollMs = request.getIntExtra("poll", 2).toLong()
+        waitMs = request.getIntExtra("wait_ms", 100)
         val name = request.getStringExtra("model")
         val file = listOf(models, filesDir).flatMap { it.listFiles().orEmpty().toList() }
             .filter { it.extension == "gguf" }
@@ -192,13 +193,12 @@ class MainActivity : Activity() {
     /** Waits for the next event. Closing the screen cancels the work in progress. */
     private fun next(session: Ml2Model): Event {
         while (true) {
-            session.poll()?.let { return it }
+            session.awaitEvent(waitMs)?.let { return it }
             if (closing) {
                 session.close()
                 model = null
                 return Event.Cancelled(0, 0)
             }
-            Thread.sleep(pollMs)
         }
     }
 

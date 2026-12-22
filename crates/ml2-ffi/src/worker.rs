@@ -15,7 +15,7 @@ use std::{
         Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const PIECES: usize = 8;
@@ -67,6 +67,52 @@ mod tests {
             [&a.bytes[..], &b.bytes[..b.length as usize]].concat(),
             text.as_bytes()
         );
+    }
+
+    #[test]
+    fn wait_times_out_and_returns_a_queued_event_promptly() {
+        let shared = Arc::new(Shared::new(512));
+        let start = Instant::now();
+        assert_eq!(shared.wait(Duration::from_millis(30)).err(), Some(AGAIN));
+        assert!(start.elapsed() >= Duration::from_millis(25));
+
+        let producer = shared.clone();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(producer.emit(0, b"hi"));
+        });
+        let start = Instant::now();
+        let event = shared.wait(Duration::from_secs(30)).unwrap();
+        assert_eq!(event.kind, PIECE);
+        assert_eq!(&event.bytes[..event.length as usize], b"hi");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_and_shutdown_wake_a_blocked_wait() {
+        let shared = Arc::new(Shared::new(512));
+        let waiter = shared.clone();
+        let blocked = std::thread::spawn(move || {
+            let start = Instant::now();
+            (waiter.wait(Duration::from_secs(30)).err(), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        shared.cancel(0).unwrap();
+        let (status, elapsed) = blocked.join().unwrap();
+        assert_eq!(status, Some(AGAIN));
+        assert!(elapsed < Duration::from_secs(20));
+
+        let waiter = shared.clone();
+        let blocked = std::thread::spawn(move || {
+            let start = Instant::now();
+            (waiter.wait(Duration::from_secs(30)).err(), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        shared.shutdown();
+        let (status, elapsed) = blocked.join().unwrap();
+        assert_eq!(status, Some(CLOSED));
+        assert!(elapsed < Duration::from_secs(20));
     }
 }
 /// What a job does with its text.
@@ -218,12 +264,16 @@ struct State {
     prefix_reuse: bool,
     failed: bool,
     closed: bool,
+    // Bumped by each accepted cancel, so a blocked wait can return at once.
+    wakes: u64,
 }
 
 pub(super) struct Shared {
     pub context: usize,
     state: Mutex<State>,
+    // Producers wait on `changed` for queue space. Consumers wait on `ready`.
     changed: Condvar,
+    ready: Condvar,
     cancel: AtomicBool,
 }
 
@@ -236,6 +286,7 @@ impl Shared {
                 ..State::default()
             }),
             changed: Condvar::new(),
+            ready: Condvar::new(),
             cancel: AtomicBool::new(false),
         }
     }
@@ -265,6 +316,36 @@ impl Shared {
 
     pub fn poll(&self) -> Result<Event, i32> {
         let mut s = self.lock();
+        self.next_event(&mut s)
+    }
+
+    /// Like `poll`, but blocks up to `timeout` for an event. Returns AGAIN on
+    /// timeout, and also when a cancel wakes the wait before any event.
+    pub fn wait(&self, timeout: Duration) -> Result<Event, i32> {
+        let mut s = self.lock();
+        let wake = s.wakes;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if s.closed
+                || s.failed
+                || s.wakes != wake
+                || !s.pieces.is_empty()
+                || s.terminal.is_some()
+            {
+                return self.next_event(&mut s);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(AGAIN);
+            };
+            s = self
+                .ready
+                .wait_timeout(s, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    fn next_event(&self, s: &mut State) -> Result<Event, i32> {
         if s.closed {
             return Err(CLOSED);
         }
@@ -293,7 +374,9 @@ impl Shared {
             s.terminal = Some(Event::new(id, CANCELLED, &[]));
             s.failed |= id == 0;
         }
+        s.wakes = s.wakes.wrapping_add(1);
         self.changed.notify_one();
+        self.ready.notify_all();
         Ok(())
     }
 
@@ -330,6 +413,7 @@ impl Shared {
         s.closed = true;
         self.cancel.store(true, Ordering::Relaxed);
         self.changed.notify_one();
+        self.ready.notify_all();
     }
 
     fn emit(&self, id: u64, bytes: &[u8]) -> bool {
@@ -344,6 +428,7 @@ impl Shared {
                 return false;
             }
             s.pieces.push_back(Event::new(id, PIECE, chunk));
+            self.ready.notify_all();
         }
         true
     }
@@ -374,6 +459,7 @@ impl Shared {
         }
         s.failed |= fatal || (s.id == 0 && event.kind != READY);
         s.terminal = Some(event);
+        self.ready.notify_all();
     }
 
     pub fn run(&self, path: String, cfg: Config) {

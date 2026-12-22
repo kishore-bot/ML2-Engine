@@ -106,6 +106,7 @@ private object Native {
     external fun conversation(handle: Long, id: Long, action: Int, limit: Int, text: ByteArray): Int
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
+    external fun awaitEvent(handle: Long, timeoutMs: Int, info: LongArray, payload: ByteArray): Int
     external fun cancel(handle: Long, id: Long): Int
     external fun trim(handle: Long): Int
     external fun close(handle: Long): Int
@@ -255,12 +256,31 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
     /** Nonblocking. Null means no complete text or lifecycle event is available yet. */
     @Synchronized fun poll(): Event? {
         check(handle != 0L) { "ML2 session closed" }
-        trailing?.let {
-            trailing = null
-            ready = true
-            return it
+        takeTrailing()?.let { return it }
+        return decode(Native.poll(handle, info, bytes))
+    }
+
+    /**
+     * Waits up to [timeoutMs] for the next event. Null means the wait timed out, or
+     * that [cancel] woke it before an event: call again. The session lock is not held
+     * while waiting, so [cancel], [trim] and [close] still run. One consumer thread.
+     */
+    fun awaitEvent(timeoutMs: Int): Event? {
+        val h = synchronized(this) {
+            check(handle != 0L) { "ML2 session closed" }
+            takeTrailing()?.let { return it }
+            handle
         }
-        val code = Native.poll(handle, info, bytes)
+        val code = Native.awaitEvent(h, timeoutMs.coerceAtLeast(0), info, bytes)
+        return synchronized(this) { decode(code) }
+    }
+
+    private fun takeTrailing(): Event? = trailing?.also {
+        trailing = null
+        ready = true
+    }
+
+    private fun decode(code: Int): Event? {
         if (code == 1) return null
         checkStatus(code)
         val id = info[0]

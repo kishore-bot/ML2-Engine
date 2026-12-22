@@ -81,6 +81,29 @@ fn c_layout_and_validation() {
 }
 
 #[test]
+fn wait_event_returns_queued_failure_and_validates_arguments() {
+    let h = open("missing-ml2-ffi-fixture.gguf");
+    let mut event = Event::new(0, 0, &[]);
+    assert_eq!(
+        unsafe { ml2_wait_event_v1(h, 0, std::ptr::null_mut()) },
+        INVALID
+    );
+    let mut bad = Event::new(0, 0, &[]);
+    bad.version = 9;
+    assert_eq!(unsafe { ml2_wait_event_v1(h, 0, &mut bad) }, INVALID);
+    assert_eq!(unsafe { ml2_wait_event_v1(0, 0, &mut event) }, CLOSED);
+
+    // The failed load is already queued, so the wait returns it without sleeping.
+    let start = Instant::now();
+    assert_eq!(unsafe { ml2_wait_event_v1(h, 60_000, &mut event) }, OK);
+    assert_eq!((event.kind, event.request_id), (ERROR, 0));
+    assert!(start.elapsed() < Duration::from_secs(30));
+    // After the terminal event, a failed session reports CLOSED, not a timeout.
+    assert_eq!(unsafe { ml2_wait_event_v1(h, 60_000, &mut event) }, CLOSED);
+    assert_eq!(ml2_close_v1(h), OK);
+}
+
+#[test]
 fn failed_open_and_stale_handle() {
     let h = open("missing-ml2-ffi-fixture.gguf");
     assert_eq!(submit(h, 1, &[255], 2), INVALID);
