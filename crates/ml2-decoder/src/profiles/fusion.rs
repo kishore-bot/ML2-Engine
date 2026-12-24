@@ -1,8 +1,9 @@
 //! Share the feed-forward activation pack and a single work distribution.
 //! The contracted dimension and the reduction order of each row are unchanged.
 use super::{
-    Model, Result, Span, gate_exp,
+    GATE_RANGE, Model, Result, Span, gate_exp, gate_exp_core,
     phases::{Timer, kind_index, since},
+    stream::{Placed, PlacedToken},
 };
 use ml_tensor::{
     gguf::Kind,
@@ -12,6 +13,26 @@ use ml_tensor::{
 #[inline]
 pub(super) fn silu_mul(g: f32, u: f32) -> f32 {
     g / (1. + gate_exp(-g)) * u
+}
+
+/// The gate's part of `silu_mul` for a row: multiplying the result by `u`
+/// gives the same bits, as the division comes first there too.
+fn silu_row(row: &mut [f32]) {
+    let (chunks, tail) = row.as_chunks_mut::<16>();
+    for chunk in chunks {
+        if chunk.iter().all(|&g| GATE_RANGE.contains(&-g)) {
+            for g in chunk {
+                *g /= 1. + gate_exp_core(-*g);
+            }
+        } else {
+            for g in chunk {
+                *g /= 1. + gate_exp(-*g);
+            }
+        }
+    }
+    for g in tail {
+        *g /= 1. + gate_exp(-*g);
+    }
 }
 
 /// GELU with the tanh approximation, times `u`. Gemma 3's gated feed-forward.
@@ -88,12 +109,13 @@ impl Model {
         // Gemma 3 uses GELU in place of SiLU. Branch once here, so the row
         // loops below are compiled for one activation each.
         if self.gemma.is_some() {
-            self.feed_forward_with(g, u, z, gate, gelu_mul)
+            self.feed_forward_with(g, u, z, gate, gelu_mul, (|_| (), gelu_mul))
         } else {
-            self.feed_forward_with(g, u, z, gate, silu_mul)
+            self.feed_forward_with(g, u, z, gate, silu_mul, (silu_row, |g, u| g * u))
         }
     }
 
+    /// `act(g, u)` equals `finish(g, u)` after `prepare` went over the gate rows.
     fn feed_forward_with<F>(
         &mut self,
         g: Span,
@@ -101,6 +123,7 @@ impl Model {
         z: &[Vec<f32>],
         gate: &mut [Vec<f32>],
         act: F,
+        (prepare, finish): (impl Fn(&mut [f32]) + Sync, impl Fn(f32, f32) -> f32 + Sync),
     ) -> Result<()>
     where
         F: Fn(f32, f32) -> f32 + Sync + Copy,
@@ -119,8 +142,39 @@ impl Model {
             gate[0].resize(g.rows, 0.);
             return self.fused_rows(g, u, &z[0], &mut gate[0], act);
         }
+        if let [x] = z
+            && (g.rows, g.cols, x.len()) == (u.rows, u.cols, u.cols)
+            && self.pool.config.split_decode
+            && self.pool.threads() > 1
+            && let Some(matrices) = self.reader.placed_all([g, u])
+        {
+            // Gate, activation and product of a stripe in one job.
+            let started = self.reader.timer.start();
+            let token = PlacedToken::new(x, &matrices)?;
+            let pack = since(started);
+            let threads = self.pool.threads();
+            let chunk = Placed::chunk(g.rows, threads);
+            gate[0].resize(g.rows, 0.);
+            self.pool.for_chunks(true, &mut gate[0], chunk, |i, y| {
+                let (first, count) = (i * chunk, y.len());
+                matrices[0].dot_one(&token, first, count, |j, value| y[j] = value)?;
+                prepare(y);
+                matrices[1].dot_one(&token, first, count, |j, value| y[j] = finish(y[j], value))?;
+                Ok(())
+            })?;
+            self.reader.record_job(&[g, u], started, pack, threads);
+            if started.is_some() {
+                self.reader.timer.phases.fused_cpu_calls += 1;
+            }
+            return Ok(());
+        }
         self.linear(g, z, gate)?;
-        self.reader.project_batch(&mut self.pool, u, z, gate, act)
+        self.pool.for_each(gate.len() > 1, gate, |_, row| {
+            prepare(row);
+            Ok(())
+        })?;
+        self.reader
+            .project_batch(&mut self.pool, u, z, gate, finish)
     }
 
     fn fused_rows<F>(&mut self, g: Span, u: Span, x: &[f32], out: &mut [f32], act: F) -> Result<()>
@@ -178,6 +232,19 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silu_rows_keep_the_bits_of_single_values() {
+        let mut row: Vec<f32> = (-9000..9001).map(|i| i as f32 / 97.).collect();
+        row.extend([0., -0., 86., -86., 1e-40, f32::MAX, f32::MIN]);
+        row.extend([f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        let want: Vec<f32> = row.iter().map(|&g| silu_mul(g, -1.7)).collect();
+        silu_row(&mut row);
+        for (g, want) in row.iter().zip(want) {
+            let got = g * -1.7;
+            assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan());
+        }
+    }
 
     #[test]
     fn gelu_table_is_the_f32_gelu_rounded_to_fp16_with_ggml_cutoffs() {

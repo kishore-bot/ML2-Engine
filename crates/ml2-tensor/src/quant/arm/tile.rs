@@ -9,7 +9,7 @@ use std::arch::{aarch64::*, asm};
 
 /// Interleave two sixteen-byte vectors as two pairs of eight-byte rows.
 #[inline(always)]
-unsafe fn pair(a: int8x16_t, b: int8x16_t) -> [int8x16_t; 2] {
+pub(super) unsafe fn pair(a: int8x16_t, b: int8x16_t) -> [int8x16_t; 2] {
     unsafe {
         let a = vreinterpretq_s64_s8(a);
         let b = vreinterpretq_s64_s8(b);

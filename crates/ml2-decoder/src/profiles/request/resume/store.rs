@@ -120,8 +120,9 @@ impl Model {
             ..self.cpu.settings()
         };
         let tiled = std::env::var("ML2_ATTN_TILED").unwrap_or_default();
+        // Change the last word whenever kernel arithmetic changes.
         Sha256::digest(format!(
-            "{}|{}|{settings:?}|{}|{}|{tiled}",
+            "{}|{}|{settings:?}|{}|{}|{tiled}|q8-block-sum",
             self.digest,
             env!("CARGO_PKG_VERSION"),
             self.reader.ggml_repack,
@@ -280,8 +281,8 @@ impl SavedPrefix {
 #[cfg(test)]
 mod tests {
     use super::super::super::super::synthetic::{Spec, open};
-    use super::*;
     use super::super::PAGE;
+    use super::*;
     use std::path::PathBuf;
 
     const BATCH: usize = 8;

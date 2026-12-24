@@ -87,6 +87,23 @@ fn add_bias(rows: &mut [Vec<f32>], bias: &[f32]) {
 fn unpack(x: u16) -> f32 {
     ml_tensor::cpu::decode_half(x.to_le_bytes())
 }
+/// Round a row to FP16 values, with the bits of `encode_half` and `unpack`.
+fn round_halves(row: &mut [f32]) -> Result<()> {
+    let mut half = [0u16; 64];
+    for part in row.chunks_mut(64) {
+        let half = &mut half[..part.len()];
+        ml_tensor::quant::encode_halves(part, half)?;
+        #[cfg(target_arch = "aarch64")]
+        if part.len().is_multiple_of(4) {
+            attention::unpack_row(half, part);
+            continue;
+        }
+        for (x, &h) in part.iter_mut().zip(&*half) {
+            *x = unpack(h);
+        }
+    }
+    Ok(())
+}
 pub struct Model {
     load_profile: LoadProfile,
     audit: bool,
@@ -136,15 +153,31 @@ struct Gemma {
 // Range-reduced exponential for SwiGLU. Match the polynomial coefficients
 // of ggml-cpu vec.cpp so small errors do not move Q8_K rounding boundaries.
 fn gate_exp(x: f32) -> f32 {
-    if !(-86.0..=86.0).contains(&x) {
-        return x.exp();
+    if !GATE_RANGE.contains(&x) {
+        return far_exp(x);
     }
+    gate_exp_core(x)
+}
+
+/// Out of line: inlined, LLVM calls `expf` for every lane of a vectorized
+/// loop, although almost no gate is this large.
+#[cold]
+#[inline(never)]
+fn far_exp(x: f32) -> f32 {
+    x.exp()
+}
+
+const GATE_RANGE: std::ops::RangeInclusive<f32> = -86.0..=86.0;
+
+/// `gate_exp` inside `GATE_RANGE`, without branches so loops over it vectorize.
+#[inline(always)]
+fn gate_exp_core(x: f32) -> f32 {
     let n = (x * std::f32::consts::LOG2_E).round_ties_even();
     let r = (-n).mul_add(
         f32::from_bits(0x35bfbe8e),
         (-n).mul_add(f32::from_bits(0x3f317200), x),
     );
-    let power = f32::from_bits(((127 + n as i32) as u32) << 23);
+    let power = f32::from_bits((127i32.wrapping_add(n as i32) as u32) << 23);
     let square = r * r;
     let high = f32::from_bits(0x3c072010).mul_add(r, f32::from_bits(0x3d2b9f17));
     let middle = f32::from_bits(0x3e2aaf33).mul_add(r, f32::from_bits(0x3efffedb));
@@ -475,15 +508,12 @@ impl Model {
             && !loading::known_size(size as u64)
         {
             let context = limits.context.min(model.context);
+            // The copy is already in memory, so the free memory excludes it.
             let fits = model
                 .request_workspace(context, limits.batch.min(context))
                 .ok()
-                .and_then(|work| work.checked_add(size as u64))
                 .zip(crate::resources::available_memory())
-                .is_some_and(|(need, free)| {
-                    free.saturating_sub(limits.reserve.max(crate::resources::WEIGHT_HEADROOM))
-                        >= need
-                });
+                .is_some_and(|(work, free)| loading::session_fits(work, limits.reserve, free));
             if !fits {
                 retain = false;
                 model.load_profile.retention_reason = "insufficient_memory";
@@ -674,17 +704,13 @@ impl Model {
             let angles = &angles[i * half..(i + 1) * half];
             if i >= first {
                 rotate(q, qw, eps, angles, ggml, split);
-                for val in q.iter_mut() {
-                    *val = unpack(ml_tensor::quant::encode_half(*val)?);
-                }
+                round_halves(q)?;
             }
             rotate(k, kw, eps, angles, ggml, split);
             Ok(())
         })?;
         drop(rows);
-        for (k, v) in keys.iter().zip(values.iter()) {
-            cache.push(k, v)?;
-        }
+        cache.push_rows(&mut self.pool, keys, values)?;
         self.reader.timer.phases.kv += since(started);
         if first == z.len() {
             return Ok(());

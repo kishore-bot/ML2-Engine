@@ -91,7 +91,7 @@ pub(super) fn place<const B: usize, const G: usize, T>(
                 let group = pack(std::array::from_fn(|r| {
                     old[r * stride + i * B..].first_chunk().unwrap()
                 }))?;
-                // SAFETY: `T` has the size of `out` and no alignment. Both
+                // SAFETY: `T` has the size of `out` and no alignment. All
                 // callers pass structs of byte arrays, which have no padding.
                 unsafe { out.as_mut_ptr().cast::<T>().write(group) };
             }

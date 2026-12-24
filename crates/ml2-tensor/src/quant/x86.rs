@@ -14,6 +14,23 @@ fn reduce(v: __m256) -> f32 {
     ((a + e) + (c + g)) + ((b + f) + (d + h))
 }
 
+/// Q8_0 adds the whole block in i32 before its one FMA. Keep that sum in
+/// lane 0. The other lanes stay zero, so `reduce` returns lane 0 unchanged.
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn block_sum<const WIDTH: usize>(lanes: __m256i) -> __m256i {
+    if WIDTH != 34 {
+        return lanes;
+    }
+    let s = _mm_add_epi32(
+        _mm256_castsi256_si128(lanes),
+        _mm256_extracti128_si256::<1>(lanes),
+    );
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0x4e>(s));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0xb1>(s));
+    _mm256_zextsi128_si256(_mm_cvtsi32_si128(_mm_cvtsi128_si32(s)))
+}
+
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn dot<const WIDTH: usize>(x: &[u8], row: &[u8]) -> f32 {
     const { assert!(WIDTH == 18 || WIDTH == 22 || WIDTH == 34) }
@@ -30,7 +47,7 @@ pub(super) unsafe fn dot<const WIDTH: usize>(x: &[u8], row: &[u8]) -> f32 {
             // Packed activations are in [-127,127]. Move the sign onto them
             // so a weight of -128 is exact. Pair sums fit i16 (2*128*127).
             let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w));
-            let lanes = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+            let lanes = block_sum::<WIDTH>(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
             let d = decode_half([x[0], x[1]]) * decode_half([b[0], b[1]]);
             sum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(lanes), sum);
         }
@@ -97,7 +114,7 @@ pub(super) unsafe fn dot_f16<const WIDTH: usize, const N: usize>(
             // SAFETY: 32 packed activation bytes follow a two-byte scale.
             let a = unsafe { _mm256_loadu_si256(x.as_ptr().add(2).cast()) };
             let pairs = _mm256_maddubs_epi16(magnitude, _mm256_sign_epi8(a, w));
-            let lanes = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+            let lanes = block_sum::<WIDTH>(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
             sums[t] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(lanes), sums[t]);
         }
     }
