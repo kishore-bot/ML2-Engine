@@ -1174,7 +1174,8 @@ impl Model {
             let mixing = match layer.mixer {
                 Mixer::Convolution { .. } => {
                     // The state, and the trail of the longest pass that keeps one.
-                    state += (2 + 2 + request::UNDO_ROWS as u128) * width * 4;
+                    let rows = batch.max(request::UNDO_ROWS) as u128;
+                    state += (2 + 2 + rows) * width * 4;
                     width
                 }
                 Mixer::Attention(a) => {

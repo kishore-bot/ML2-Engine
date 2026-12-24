@@ -14,12 +14,12 @@ fn reduce(v: __m256) -> f32 {
     ((a + e) + (c + g)) + ((b + f) + (d + h))
 }
 
-/// Q8_0 adds the whole block in i32 before its one FMA. Keep that sum in
-/// lane 0. The other lanes stay zero, so `reduce` returns lane 0 unchanged.
+/// Q8_0 and Q4_0 add the whole block in i32 before its one FMA. Keep that sum
+/// in lane 0. The other lanes stay zero, so `reduce` returns lane 0 unchanged.
 #[target_feature(enable = "avx2,fma")]
 #[inline]
 fn block_sum<const WIDTH: usize>(lanes: __m256i) -> __m256i {
-    if WIDTH != 34 {
+    if WIDTH == 22 {
         return lanes;
     }
     let s = _mm_add_epi32(

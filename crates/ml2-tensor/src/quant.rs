@@ -10,7 +10,7 @@ mod narrow;
 mod packed;
 mod q4_repack;
 mod q6_repack;
-mod q8_repack;
+mod repack32;
 pub mod repacked;
 mod screen;
 mod screen8;
@@ -21,7 +21,7 @@ pub use q4_repack::{
     Q4kMatrix, Q4kRef, Q4kTokens, q4_repack_enabled, q4_repack_once_enabled, repack_by_default,
 };
 pub use q6_repack::{Q6kMatrix, Q6kRef, Q6kTokens};
-pub use q8_repack::{Q8Ref, Q8Tokens};
+pub use repack32::{Q8Tokens, Ref32};
 pub use screen::{HeadActivation, HeadScreen, ScreenToken, head_screen_enabled};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
@@ -596,37 +596,38 @@ impl Packed32 {
     }
 
     fn scalar(&self, kind: Kind, w: &[u8], width: usize) -> Result<f32, &'static str> {
-        if kind == Kind::Q8_0 {
-            // One exact i32 sum and one FMA per block, as in every Q8_0 kernel.
+        let blocks = self.0.as_chunks::<34>().0.iter().zip(w.chunks_exact(width));
+        if matches!(kind, Kind::Q8_0 | Kind::Q4_0) {
+            // One exact i32 sum and one FMA per block, as in every kernel of
+            // these two formats.
             let mut sum = 0f32;
-            for (x, b) in self.0.as_chunks::<34>().0.iter().zip(w.as_chunks::<34>().0) {
+            for (x, b) in blocks {
                 let d = decode_half([x[0], x[1]]) * decode_half([b[0], b[1]]);
+                let value = |i: usize| {
+                    if kind == Kind::Q8_0 {
+                        b[2 + i] as i8
+                    } else {
+                        ((b[2 + i % 16] >> (4 * (i / 16))) & 15) as i8 - 8
+                    }
+                };
                 let total: i32 = x[2..]
                     .iter()
-                    .zip(&b[2..])
-                    .map(|(&x, &w)| i32::from(x as i8) * i32::from(w as i8))
+                    .enumerate()
+                    .map(|(i, &x)| i32::from(x as i8) * i32::from(value(i)))
                     .sum();
                 sum = d.mul_add(total as f32, sum);
             }
             return sum.is_finite().then_some(sum).ok_or("nonfinite projection");
         }
         let mut sum = [0f32; 8];
-        for (x, b) in self.0.as_chunks::<34>().0.iter().zip(w.chunks_exact(width)) {
+        for (x, b) in blocks {
             let d = decode_half([x[0], x[1]]) * decode_half([b[0], b[1]]);
-            let hi = if kind == Kind::Q5_0 {
-                u32::from_le_bytes(b[2..6].try_into().unwrap())
-            } else {
-                0
-            };
+            let hi = u32::from_le_bytes(b[2..6].try_into().unwrap());
             for (g, lane) in sum.iter_mut().enumerate() {
                 let mut partial = 0;
                 for i in 4 * g..4 * g + 4 {
                     let low = (b[width - 16 + i % 16] >> (4 * (i / 16))) & 15;
-                    let q = if kind == Kind::Q4_0 {
-                        low as i8 - 8
-                    } else {
-                        (low | (((hi >> i) & 1) as u8) << 4) as i8 - 16
-                    };
+                    let q = (low | (((hi >> i) & 1) as u8) << 4) as i8 - 16;
                     partial += i32::from(q) * i32::from(x[2 + i] as i8);
                 }
                 *lane = d.mul_add(partial as f32, *lane);

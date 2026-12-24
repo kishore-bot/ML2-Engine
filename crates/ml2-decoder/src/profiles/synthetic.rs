@@ -1222,6 +1222,47 @@ fn a_verify_pass_is_undone_exactly_with_convolution() {
     request.rewind(28).unwrap();
 }
 
+/// A recorded prompt read in passes over several pages can be resumed at every
+/// page, with the scores of a prompt read token by token.
+#[test]
+fn a_recorded_prompt_keeps_the_pages_inside_a_pass() {
+    let bits = |scores: &[f32]| scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let ids: Vec<i32> = (0..100).map(|i| (i * 37 + 11) % 250).collect();
+    for spec in [Spec::lfm2(), Spec::lfm2moe()] {
+        let mut model = open(&spec).unwrap();
+        for passes in [&[48, 48, 4][..], &[5, 43, 20, 32], &[16, 17, 48, 19]] {
+            for page in 1..=6 {
+                // The next prompt leaves the first one inside this page.
+                let len = page * 16 + 3;
+                let mut next = ids[..len].to_vec();
+                next.extend([1, 2, 3]);
+                let cold = {
+                    let mut request = model.open_request(128, 48, 1, 0).unwrap();
+                    for id in &next {
+                        request.evaluate(&[*id]).unwrap();
+                    }
+                    bits(request.logits().unwrap())
+                };
+                let mut request = model.open_request(128, 48, 4, 0).unwrap();
+                request.record_prefix();
+                let mut at = 0;
+                for &n in passes {
+                    assert_eq!(request.chunk_end(at + n), at + n);
+                    request.append_prefix(&ids[at..at + n]).unwrap();
+                    at += n;
+                }
+                let saved = request.into_prefix().unwrap();
+                let mut request = model.open_request(128, 48, 4, 0).unwrap();
+                request.record_prefix();
+                let from = request.resume(saved, &next);
+                assert_eq!(from, page * 16);
+                request.evaluate(&next[from..]).unwrap();
+                assert_eq!(bits(request.logits().unwrap()), cold, "{passes:?} {page}");
+            }
+        }
+    }
+}
+
 /// Logits after `prompt`, read from a request with the given thread count.
 fn prompt_logits(spec: &Spec, prompt: &[i32], threads: usize) -> Vec<f32> {
     let mut model = open(spec).unwrap();

@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 mod store;
 
-/// Positions between saved convolution states. Prompt chunks stop on these
-/// boundaries while a state is recorded, so each one can be saved.
+/// Positions between saved convolution states.
 pub const PAGE: usize = 16;
 
 /// State of a completed request. Consumed by `resume`, whether or not it fits.
@@ -72,15 +71,9 @@ fn boundary(saved: &[usize], ids: &[i32], grain: usize) -> usize {
     common.min(ids.len().saturating_sub(1)) / grain * grain
 }
 
-/// Where a chunk that starts at `position` must stop so that its end can
-/// take a snapshot.
-fn cut(position: usize, end: usize) -> usize {
-    end.min((position / PAGE + 1) * PAGE)
-}
-
 /// Whether a chunk over `start..end` passes a page boundary before its last
-/// position. Such a chunk has no snapshot at that boundary.
-fn passes_page(start: usize, end: usize) -> bool {
+/// position. The state there comes from the trail of the pass.
+pub(super) fn passes_page(start: usize, end: usize) -> bool {
     (end - 1) / PAGE > start / PAGE
 }
 
@@ -123,15 +116,10 @@ impl RequestContext<'_> {
         }
     }
 
-    /// End of the next chunk of `ids` that starts at the current position,
-    /// given the caller's `end`. With a convolution state being recorded, the
-    /// chunk stops at the next page boundary, where the state is saved.
+    /// End of the next chunk that starts at the current position, given the
+    /// caller's `end`: at most one batch.
     pub fn chunk_end(&self, end: usize) -> usize {
-        if self.recording && grain(&self.states) == PAGE {
-            cut(self.position, end)
-        } else {
-            end
-        }
+        end.min(self.position + self.batch)
     }
 
     /// Restore an earlier request into this empty one and return the number of
@@ -288,11 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn chunks_stop_on_page_boundaries_and_snapshot_there() {
-        assert_eq!(cut(0, 48), 16);
-        assert_eq!(cut(10, 48), 16);
-        assert_eq!(cut(16, 48), 32);
-        assert_eq!(cut(16, 20), 20);
+    fn chunks_know_which_boundaries_they_pass() {
         // A chunk ending on a boundary takes its snapshot; one passing it does not.
         assert!(!passes_page(0, 16));
         assert!(!passes_page(16, 32));
