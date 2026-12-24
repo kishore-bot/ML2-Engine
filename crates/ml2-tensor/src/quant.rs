@@ -10,6 +10,7 @@ mod narrow;
 mod packed;
 mod q4_repack;
 mod q6_repack;
+mod q8_repack;
 pub mod repacked;
 mod screen;
 #[cfg(target_arch = "x86_64")]
@@ -19,6 +20,7 @@ pub use q4_repack::{
     Q4kMatrix, Q4kRef, Q4kTokens, q4_repack_enabled, q4_repack_once_enabled, repack_by_default,
 };
 pub use q6_repack::{Q6kMatrix, Q6kRef, Q6kTokens};
+pub use q8_repack::{Q8Ref, Q8Tokens};
 pub use screen::{Q6kScreen, ScreenToken, head_screen_enabled};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
@@ -115,6 +117,14 @@ pub fn q5_pair_enabled() -> bool {
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     false
+}
+
+/// Whether Q8_0 rows run four at a time. The decoder keeps such groups whole
+/// when it picks panel and chunk sizes. Grouping never changes a score.
+pub fn q8_rows_enabled() -> bool {
+    cfg!(all(target_arch = "aarch64", target_endian = "little"))
+        && crate::arm_isa::capabilities().dotprod
+        && !arm_reference()
 }
 
 fn scale_min(s: &[u8], g: usize) -> (u8, u8) {
@@ -225,6 +235,53 @@ fn checked_rows(
 }
 
 impl Packed32 {
+    /// Score whole groups of four Q8_0 rows. Returns the rows consumed, the
+    /// caller scores the rest one by one.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    fn q8_rows(
+        tokens: &[Self],
+        rows: &[u8],
+        stride: usize,
+        consume: &mut impl FnMut(usize, &[f32]),
+    ) -> Result<usize, &'static str> {
+        if !q8_rows_enabled() {
+            return Ok(0);
+        }
+        if tokens.iter().any(|t| t.0.len() != stride) {
+            return Err("invalid packed row length");
+        }
+        let i8mm = crate::arm_isa::capabilities().i8mm;
+        let groups = rows.chunks_exact(4 * stride);
+        let count = groups.len() * 4;
+        for (g, group) in groups.enumerate() {
+            let w = std::array::from_fn(|r| group[r * stride..][..stride].as_chunks::<34>().0);
+            let mut scores = [[0.; 4]; 4];
+            if let ([a, b, c, d], true) = (tokens, i8mm) {
+                crate::dispatch::record(Kind::Q8_0, "i8mm_smmla", 4, 4, stride);
+                let x = [a, b, c, d].map(|t| t.0.as_chunks::<34>().0);
+                // SAFETY: NEON and I8MM were detected.
+                scores = unsafe { arm::q8::tile(x, w) };
+            } else {
+                for (t, token) in tokens.iter().enumerate() {
+                    crate::dispatch::record(Kind::Q8_0, "dotprod_sdot", 4, 1, stride);
+                    // SAFETY: q8_rows_enabled checks NEON and DOTPROD.
+                    let column = unsafe { arm::q8::rows(token.0.as_chunks::<34>().0, w) };
+                    for (row, value) in scores.iter_mut().zip(column) {
+                        row[t] = value;
+                    }
+                }
+            }
+            for (r, row) in scores.iter().enumerate() {
+                let row = &row[..tokens.len()];
+                if !row.iter().all(|v| v.is_finite()) {
+                    return Err("nonfinite projection");
+                }
+                consume(4 * g + r, row);
+            }
+        }
+        Ok(count)
+    }
+
     /// Evaluate one to four tokens against each row in a panel.
     pub fn dot_tile(
         tokens: &[Self],
@@ -264,6 +321,8 @@ impl Packed32 {
                 }
             }
             chunks.len() / 2 * 2
+        } else if kind == Kind::Q8_0 {
+            Self::q8_rows(tokens, rows, stride, &mut consume)?
         } else {
             0
         };
@@ -436,7 +495,17 @@ impl Packed32 {
         stride: usize,
         mut consume: impl FnMut(usize, f32),
     ) -> Result<(), &'static str> {
-        let rows = checked_rows(rows, stride)?.enumerate();
+        let chunks = checked_rows(rows, stride)?.enumerate();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let first = if kind == Kind::Q8_0 {
+            let token = std::slice::from_ref(self);
+            Self::q8_rows(token, rows, stride, &mut |r, v| consume(r, v[0]))?
+        } else {
+            0
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let first = 0;
+        let rows = chunks.skip(first);
         #[cfg(target_arch = "x86_64")]
         let rows = {
             let mut rows = rows;
@@ -526,6 +595,20 @@ impl Packed32 {
     }
 
     fn scalar(&self, kind: Kind, w: &[u8], width: usize) -> Result<f32, &'static str> {
+        if kind == Kind::Q8_0 {
+            // One exact i32 sum and one FMA per block, as in every Q8_0 kernel.
+            let mut sum = 0f32;
+            for (x, b) in self.0.as_chunks::<34>().0.iter().zip(w.as_chunks::<34>().0) {
+                let d = decode_half([x[0], x[1]]) * decode_half([b[0], b[1]]);
+                let total: i32 = x[2..]
+                    .iter()
+                    .zip(&b[2..])
+                    .map(|(&x, &w)| i32::from(x as i8) * i32::from(w as i8))
+                    .sum();
+                sum = d.mul_add(total as f32, sum);
+            }
+            return sum.is_finite().then_some(sum).ok_or("nonfinite projection");
+        }
         let mut sum = [0f32; 8];
         for (x, b) in self.0.as_chunks::<34>().0.iter().zip(w.chunks_exact(width)) {
             let d = decode_half([x[0], x[1]]) * decode_half([b[0], b[1]]);
@@ -537,15 +620,11 @@ impl Packed32 {
             for (g, lane) in sum.iter_mut().enumerate() {
                 let mut partial = 0;
                 for i in 4 * g..4 * g + 4 {
-                    let q = if kind == Kind::Q8_0 {
-                        b[i + 2] as i8
+                    let low = (b[width - 16 + i % 16] >> (4 * (i / 16))) & 15;
+                    let q = if kind == Kind::Q4_0 {
+                        low as i8 - 8
                     } else {
-                        let low = (b[width - 16 + i % 16] >> (4 * (i / 16))) & 15;
-                        if kind == Kind::Q4_0 {
-                            low as i8 - 8
-                        } else {
-                            (low | (((hi >> i) & 1) as u8) << 4) as i8 - 16
-                        }
+                        (low | (((hi >> i) & 1) as u8) << 4) as i8 - 16
                     };
                     partial += i32::from(q) * i32::from(x[2 + i] as i8);
                 }
@@ -875,6 +954,93 @@ mod tests {
                     .is_err()
             );
             assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn q8_groups_match_scalar_bits_and_handle_tails() {
+        for blocks in [1, 3, 32] {
+            let mut state = 0x51f0a3c9u32;
+            let mut next = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            };
+            let tokens: [Packed32; 4] = std::array::from_fn(|i| {
+                let data: Vec<_> = (0..blocks * 32)
+                    .map(|_| (next() as f32 - 128.) * (i + 1) as f32 / 113.)
+                    .collect();
+                Packed32::new(&data).unwrap()
+            });
+            let stride = blocks * 34;
+            let mut rows = vec![0u8; 11 * stride];
+            rows.fill_with(&mut next);
+            let scales = [0x3555u16, 0xb7af, 0x8001, 0x0000, 0x03ff, 0x0400, 0xa289];
+            for (i, b) in rows.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+                b[..2].copy_from_slice(&scales[i % scales.len()].to_le_bytes());
+                if i % 5 == 0 {
+                    b[2..].fill(0x80);
+                }
+            }
+            let expected: Vec<_> = rows
+                .chunks_exact(stride)
+                .map(|w| {
+                    tokens
+                        .each_ref()
+                        .map(|x| x.scalar(Kind::Q8_0, w, 34).unwrap().to_bits())
+                })
+                .collect();
+            for count in [1, 3, 4, 5, 8, 11] {
+                let part = &rows[..count * stride];
+                for n in 1..=4 {
+                    let mut seen = 0;
+                    Packed32::dot_tile(&tokens[..n], Kind::Q8_0, part, stride, |r, scores| {
+                        assert_eq!((r, scores.len()), (seen, n));
+                        for (value, want) in scores.iter().zip(expected[r]) {
+                            assert_eq!(value.to_bits(), want);
+                        }
+                        seen += 1;
+                    })
+                    .unwrap();
+                    assert_eq!(seen, count);
+                }
+                let mut seen = 0;
+                tokens[1]
+                    .dot_rows(Kind::Q8_0, part, stride, |r, value| {
+                        assert_eq!((r, value.to_bits()), (seen, expected[r][1]));
+                        seen += 1;
+                    })
+                    .unwrap();
+                assert_eq!(seen, count);
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            {
+                let isa = crate::arm_isa::capabilities();
+                let x = tokens.each_ref().map(|t| t.0.as_chunks::<34>().0);
+                let w = std::array::from_fn(|r| rows[r * stride..][..stride].as_chunks::<34>().0);
+                if isa.i8mm {
+                    // SAFETY: I8MM was detected.
+                    let got = unsafe { arm::q8::tile(x, w) };
+                    assert_eq!(got.map(|r| r.map(f32::to_bits)), expected[..4]);
+                }
+                if isa.dotprod {
+                    // SAFETY: DOTPROD was detected.
+                    let got = unsafe { arm::q8::rows(x[2], w) };
+                    for (value, want) in got.iter().zip(&expected) {
+                        assert_eq!(value.to_bits(), want[2]);
+                    }
+                }
+            }
+            // An infinite scale fails inside a group and in the tail.
+            for at in [2, 10] {
+                let mut bad = rows.clone();
+                bad[at * stride..][..2].copy_from_slice(&0x7c00u16.to_le_bytes());
+                let run = Packed32::dot_tile(&tokens, Kind::Q8_0, &bad, stride, |r, _| {
+                    assert!(r < at);
+                });
+                assert!(run.is_err());
+                let run = tokens[0].dot_rows(Kind::Q8_0, &bad, stride, |r, _| assert!(r < at));
+                assert!(run.is_err());
+            }
         }
     }
 

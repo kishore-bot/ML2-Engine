@@ -8,6 +8,13 @@ mod arm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+/// FP16 values as FP32. The row length is a multiple of four.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn unpack_row(src: &[u16], dst: &mut [f32]) {
+    assert!(src.len() == dst.len() && src.len().is_multiple_of(4));
+    arm::unpack(src, dst);
+}
+
 fn dot(query: &[f32], key: &[f32]) -> f32 {
     let mut sums = [0f32; 32];
     for (i, (&q, &k)) in query.iter().zip(key).enumerate() {

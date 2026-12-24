@@ -1,6 +1,9 @@
-//! NEON kernels for Q8_0 activation packing of one 32-value block. They
-//! return the same values as the scalar kernels in `q8.rs`, to the bit.
-use std::arch::aarch64::*;
+//! NEON kernels for Q8_0: activation packing of one 32-value block and the
+//! weight projections. They return the same values as the scalar code, to the bit.
+use super::super::q8_repack::{OneBlock, TokenBlock, Wide8};
+use super::integer_add;
+use super::tile::{mmla, pair};
+use std::arch::{aarch64::*, asm};
 
 /// Largest magnitude of the block, or `None` when any value is NaN or
 /// infinite. FMAX propagates NaN, so a NaN anywhere makes the peak NaN.
@@ -44,5 +47,216 @@ unsafe fn quantize_neon(x: &[f32; 32], inv: f32, out: &mut [u8; 32]) {
             let bytes = vcombine_s8(vqmovn_s16(low), vqmovn_s16(high));
             vst1q_s8(out.as_mut_ptr().add(16 * half).cast(), bytes);
         }
+    }
+}
+
+// Q8_0 weight kernels. Every Q8_0 path, scalar included, adds the 32 products
+// of a block exactly in i32 and then does one FMA with `x_scale * w_scale`, so
+// a score has the same bits whatever the row and token grouping.
+type Row<'a> = &'a [[u8; 34]];
+
+/// The four FP16 block scales as f32.
+#[inline(always)]
+unsafe fn scales(b: [&[u8; 34]; 4]) -> float32x4_t {
+    let bits = |i: usize| u16::from_le_bytes([b[i][0], b[i][1]]);
+    let out: float32x4_t;
+    // SAFETY: FCVTL from half precision is base Armv8 Advanced SIMD.
+    unsafe {
+        let mut h = vdup_n_u16(bits(0));
+        h = vset_lane_u16::<1>(bits(1), h);
+        h = vset_lane_u16::<2>(bits(2), h);
+        h = vset_lane_u16::<3>(bits(3), h);
+        asm!("fcvtl {v:v}.4s, {h:v}.4h", v = out(vreg) out, h = in(vreg) h,
+             options(pure, nomem, nostack, preserves_flags));
+    }
+    out
+}
+
+/// Sixteen values of a block. `half` is 0 or 1.
+#[inline(always)]
+unsafe fn values(b: &[u8; 34], half: usize) -> int8x16_t {
+    debug_assert!(half < 2);
+    // SAFETY: bytes 2..18 or 18..34 of a 34-byte block.
+    unsafe { vld1q_s8(b.as_ptr().add(2 + 16 * half).cast()) }
+}
+
+/// Four rows by four tokens, read in place. Returns `[row][token]`.
+/// SAFETY: the caller checks NEON and I8MM.
+#[target_feature(enable = "neon,i8mm")]
+pub(in crate::quant) unsafe fn tile(x: [Row<'_>; 4], w: [Row<'_>; 4]) -> [[f32; 4]; 4] {
+    let n = w[0].len();
+    assert!(x.iter().chain(&w).all(|s| s.len() == n));
+    // SAFETY: all block accesses are bounds checked, `values` stays in a block.
+    unsafe {
+        // Lanes are [r0t0, r0t1, r1t0, r1t1] for each pair of rows and tokens.
+        let mut acc = [vdupq_n_f32(0.); 4];
+        for i in 0..n {
+            let a = [&x[0][i], &x[1][i], &x[2][i], &x[3][i]];
+            let b = [&w[0][i], &w[1][i], &w[2][i], &w[3][i]];
+            let mut z = [vdupq_n_s32(0); 4];
+            for half in 0..2 {
+                let w01 = pair(values(b[0], half), values(b[1], half));
+                let w23 = pair(values(b[2], half), values(b[3], half));
+                let a01 = pair(values(a[0], half), values(a[1], half));
+                let a23 = pair(values(a[2], half), values(a[3], half));
+                for k in 0..2 {
+                    z[0] = mmla(z[0], w01[k], a01[k]);
+                    z[1] = mmla(z[1], w01[k], a23[k]);
+                    z[2] = mmla(z[2], w23[k], a01[k]);
+                    z[3] = mmla(z[3], w23[k], a23[k]);
+                }
+            }
+            let (xs, ws) = (scales(a), scales(b));
+            let x01 = vcombine_f32(vget_low_f32(xs), vget_low_f32(xs));
+            let x23 = vcombine_f32(vget_high_f32(xs), vget_high_f32(xs));
+            let (r01, r23) = (vzip1q_f32(ws, ws), vzip2q_f32(ws, ws));
+            acc[0] = vfmaq_f32(acc[0], vcvtq_f32_s32(z[0]), vmulq_f32(x01, r01));
+            acc[1] = vfmaq_f32(acc[1], vcvtq_f32_s32(z[1]), vmulq_f32(x23, r01));
+            acc[2] = vfmaq_f32(acc[2], vcvtq_f32_s32(z[2]), vmulq_f32(x01, r23));
+            acc[3] = vfmaq_f32(acc[3], vcvtq_f32_s32(z[3]), vmulq_f32(x23, r23));
+        }
+        let mut out = [[0.; 4]; 4];
+        for p in 0..2 {
+            let (l, r) = (acc[2 * p], acc[2 * p + 1]);
+            let even = vcombine_f32(vget_low_f32(l), vget_low_f32(r));
+            let odd = vcombine_f32(vget_high_f32(l), vget_high_f32(r));
+            vst1q_f32(out[2 * p].as_mut_ptr(), even);
+            vst1q_f32(out[2 * p + 1].as_mut_ptr(), odd);
+        }
+        out
+    }
+}
+
+/// Four rows by one token, sharing the activation loads.
+/// SAFETY: the caller checks NEON and DOTPROD.
+#[target_feature(enable = "neon,dotprod")]
+pub(in crate::quant) unsafe fn rows(x: Row<'_>, w: [Row<'_>; 4]) -> [f32; 4] {
+    let n = x.len();
+    assert!(w.iter().all(|s| s.len() == n));
+    // SAFETY: all block accesses are bounds checked, `values` stays in a block.
+    unsafe {
+        let mut acc = vdupq_n_f32(0.);
+        for (i, a) in x.iter().enumerate() {
+            let b = [&w[0][i], &w[1][i], &w[2][i], &w[3][i]];
+            let (lo, hi) = (values(a, 0), values(a, 1));
+            let mut z = [vdupq_n_s32(0); 4];
+            for (z, b) in z.iter_mut().zip(b) {
+                *z = integer_add(*z, values(b, 0), lo);
+                *z = integer_add(*z, values(b, 1), hi);
+            }
+            let total = vpaddq_s32(vpaddq_s32(z[0], z[1]), vpaddq_s32(z[2], z[3]));
+            let scale = vmulq_n_f32(scales(b), crate::cpu::decode_half_hw(&a[..2]));
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(total), scale);
+        }
+        let mut out = [0.; 4];
+        vst1q_f32(out.as_mut_ptr(), acc);
+        out
+    }
+}
+
+/// One row by one token.
+/// SAFETY: the caller checks NEON and, when SDOT is true, DOTPROD.
+#[inline(always)]
+pub(super) unsafe fn row<const SDOT: bool>(x: Row<'_>, w: Row<'_>) -> f32 {
+    let mut sum = 0f32;
+    for (a, b) in x.iter().zip(w) {
+        // SAFETY: `values` stays inside each block.
+        let total = unsafe {
+            vaddvq_s32(vaddq_s32(
+                super::integer_dot::<SDOT>(values(b, 0), values(a, 0)),
+                super::integer_dot::<SDOT>(values(b, 1), values(a, 1)),
+            ))
+        };
+        let scale = crate::cpu::decode_half_hw(&a[..2]) * crate::cpu::decode_half_hw(&b[..2]);
+        sum = scale.mul_add(total as f32, sum);
+    }
+    sum
+}
+
+/// Eight half-precision scales as two vectors.
+#[inline(always)]
+unsafe fn wide_scales(d: &[[u8; 2]; 8]) -> [float32x4_t; 2] {
+    let (lo, hi): (float32x4_t, float32x4_t);
+    // SAFETY: the load covers the sixteen bytes of `d`. FCVTL is base Armv8.
+    unsafe {
+        let h = vld1q_u8(d.as_ptr().cast());
+        asm!("fcvtl {l:v}.4s, {h:v}.4h", "fcvtl2 {u:v}.4s, {h:v}.8h",
+             l = out(vreg) lo, u = lateout(vreg) hi, h = in(vreg) h,
+             options(pure, nomem, nostack, preserves_flags));
+    }
+    [lo, hi]
+}
+
+/// Eight interleaved rows by four interleaved tokens. Returns `[row][token]`.
+/// SAFETY: the caller checks NEON and I8MM.
+#[target_feature(enable = "neon,i8mm")]
+pub(in crate::quant) unsafe fn wide_batch(groups: &[Wide8], x: &[TokenBlock]) -> [[f32; 4]; 8] {
+    // SAFETY: every load covers one whole array of its struct.
+    unsafe {
+        // [row pair][token pair], lanes [r0t0, r0t1, r1t0, r1t1].
+        let mut acc = [[vdupq_n_f32(0.); 2]; 4];
+        for (group, a) in groups.iter().zip(x) {
+            let mut z = [[vdupq_n_s32(0); 2]; 4];
+            for (w, a) in group.w.iter().zip(&a.values) {
+                let left = vld1q_s8(a[0].as_ptr().cast());
+                let right = vld1q_s8(a[1].as_ptr().cast());
+                for (z, w) in z.iter_mut().zip(w.as_chunks::<2>().0) {
+                    let w = vld1q_s8(w.as_ptr().cast());
+                    z[0] = mmla(z[0], w, left);
+                    z[1] = mmla(z[1], w, right);
+                }
+            }
+            let xs = vld1q_f32(a.scale.as_ptr());
+            let left = vcombine_f32(vget_low_f32(xs), vget_low_f32(xs));
+            let right = vcombine_f32(vget_high_f32(xs), vget_high_f32(xs));
+            let [lo, hi] = wide_scales(&group.d);
+            let d = [
+                vzip1q_f32(lo, lo),
+                vzip2q_f32(lo, lo),
+                vzip1q_f32(hi, hi),
+                vzip2q_f32(hi, hi),
+            ];
+            for ((acc, z), d) in acc.iter_mut().zip(z).zip(d) {
+                acc[0] = vfmaq_f32(acc[0], vcvtq_f32_s32(z[0]), vmulq_f32(left, d));
+                acc[1] = vfmaq_f32(acc[1], vcvtq_f32_s32(z[1]), vmulq_f32(right, d));
+            }
+        }
+        let mut out = [[0.; 4]; 8];
+        for (rows, [l, r]) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc) {
+            let even = vcombine_f32(vget_low_f32(l), vget_low_f32(r));
+            let odd = vcombine_f32(vget_high_f32(l), vget_high_f32(r));
+            vst1q_f32(rows[0].as_mut_ptr(), even);
+            vst1q_f32(rows[1].as_mut_ptr(), odd);
+        }
+        out
+    }
+}
+
+/// Eight interleaved rows by one token.
+/// SAFETY: the caller checks NEON and DOTPROD.
+#[target_feature(enable = "neon,dotprod")]
+pub(in crate::quant) unsafe fn wide_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; 8] {
+    // SAFETY: every load covers one whole array of its struct.
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.); 2];
+        for (group, a) in groups.iter().zip(x) {
+            // [row pair], lanes [r0, r0, r1, r1].
+            let mut z = [vdupq_n_s32(0); 4];
+            for (w, a) in group.w.iter().zip(a.values.as_chunks::<8>().0) {
+                let a = vreinterpretq_s8_u64(vdupq_n_u64(u64::from_le_bytes(*a)));
+                for (z, w) in z.iter_mut().zip(w.as_chunks::<2>().0) {
+                    *z = integer_add(*z, vld1q_s8(w.as_ptr().cast()), a);
+                }
+            }
+            let [lo, hi] = wide_scales(&group.d);
+            let sums = [vpaddq_s32(z[0], z[1]), vpaddq_s32(z[2], z[3])];
+            for ((acc, sum), d) in acc.iter_mut().zip(sums).zip([lo, hi]) {
+                *acc = vfmaq_f32(*acc, vcvtq_f32_s32(sum), vmulq_n_f32(d, a.scale));
+            }
+        }
+        let mut out = [0.; 8];
+        vst1q_f32(out.as_mut_ptr(), acc[0]);
+        vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
+        out
     }
 }

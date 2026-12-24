@@ -1,5 +1,5 @@
 //! Request-local paged KV. Only complete expired pages can be quantized.
-use super::{MAX_BATCH, Result, unpack};
+use super::{MAX_BATCH, Result, pool::Pool, unpack};
 use ml_tensor::quant::encode_halves;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -567,6 +567,54 @@ impl PagedKv {
         self.len += 1;
         Ok(())
     }
+    /// `push` for several positions. One task stores one head of one page.
+    pub fn push_rows(
+        &mut self,
+        pool: &mut Pool,
+        keys: &[Vec<f32>],
+        values: &[Vec<f32>],
+    ) -> Result<()> {
+        if keys.len() < 2 || !self.split() || self.compressed() || pool.threads() == 1 {
+            for (k, v) in keys.iter().zip(values) {
+                self.push(k, v)?;
+            }
+            return Ok(());
+        }
+        let (first, count, part) = (self.len, keys.len(), self.part);
+        if count > self.limit - first
+            || values.len() != count
+            || keys.iter().chain(values).any(|row| row.len() != self.width)
+        {
+            return Err("KV capacity or row shape mismatch".into());
+        }
+        let size = 2 * PAGE * self.width;
+        while self.pages.len() < (first + count).div_ceil(PAGE) {
+            self.pages.push(reserved(size)?);
+        }
+        let mut tasks = Vec::new();
+        for (index, page) in self.pages.iter_mut().enumerate().skip(first / PAGE) {
+            page.resize(size, 0);
+            let heads = page.chunks_mut(2 * PAGE * part).enumerate();
+            tasks.extend(heads.map(|(head, place)| (index * PAGE, head * part, place)));
+        }
+        pool.for_each(true, &mut tasks, |_, (base, start, place)| {
+            let (columns, rows) = place.split_at_mut(PAGE * part);
+            let mut half = [0; 128];
+            for position in first.max(*base)..(first + count).min(*base + PAGE) {
+                let (row, from) = (position - *base, position - first);
+                let span = *start..*start + part;
+                encode_halves(&keys[from][span.clone()], &mut half[..part])?;
+                for (column, &k) in columns.as_chunks_mut::<PAGE>().0.iter_mut().zip(&half) {
+                    column[row] = k;
+                }
+                encode_halves(&values[from][span], &mut rows[row * part..][..part])?;
+            }
+            Ok(())
+        })?;
+        // Rows only count once `len` covers them.
+        self.len += count;
+        Ok(())
+    }
     /// Each query selects its own causal representation, even if later tokens
     /// in a batch have already triggered compression of its most recent page.
     pub fn group(
@@ -658,6 +706,60 @@ mod tests {
         }
         let mut packed = PagedKv::with_bits(32, 64, 4, 8).unwrap();
         assert!(packed.rewind(0).is_err());
+    }
+
+    #[test]
+    fn batches_store_the_same_bits_as_single_rows() {
+        let width = 12;
+        let row = |t: usize, shift: usize| -> Vec<f32> {
+            (0..width)
+                .map(|i| ((t * 37 + i * 11 + shift) % 101) as f32 / 7. - 6.)
+                .collect()
+        };
+        let saved = |kv: &PagedKv| {
+            let mut all = Vec::new();
+            kv.rows(kv.len(), |rows| {
+                all.extend_from_slice(rows);
+                Ok::<_, String>(())
+            })
+            .unwrap()
+            .unwrap();
+            all
+        };
+        for (threads, d) in [(1, 4), (3, 4), (3, 12)] {
+            let mut pool = Pool::new(super::super::Parallelism {
+                threads,
+                ..super::super::CpuSettings::default().into()
+            });
+            let new = || {
+                let kv = PagedKv::with_bits(width, 96, 16, 48).unwrap();
+                kv.by_head(d)
+            };
+            let (mut one, mut many) = (new(), new());
+            for count in [1, 14, 2, 48, 16, 5] {
+                let first = one.len();
+                let rows =
+                    |shift| -> Vec<_> { (first..first + count).map(|t| row(t, shift)).collect() };
+                let (keys, values) = (rows(0), rows(1));
+                for (k, v) in keys.iter().zip(&values) {
+                    one.push(k, v).unwrap();
+                }
+                many.push_rows(&mut pool, &keys, &values).unwrap();
+                assert_eq!((many.len(), saved(&many)), (one.len(), saved(&one)));
+                many.rewind(first + 1).unwrap();
+                many.push_rows(&mut pool, &keys[1..], &values[1..]).unwrap();
+                assert_eq!(saved(&many), saved(&one));
+            }
+            if many.split() && threads > 1 {
+                // Nothing counts after a value that FP16 cannot hold.
+                let len = many.len();
+                let bad = vec![row(0, 0), vec![1e9; width]];
+                assert!(many.push_rows(&mut pool, &bad, &bad).is_err());
+                assert_eq!((many.len(), saved(&many)), (len, saved(&one)));
+                let long = vec![row(0, 0); 96];
+                assert!(many.push_rows(&mut pool, &long, &long).is_err());
+            }
+        }
     }
 
     #[test]

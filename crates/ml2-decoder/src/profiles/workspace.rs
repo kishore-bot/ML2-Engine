@@ -103,20 +103,25 @@ pub(super) fn rotate(
         if let Some(w) = weights {
             super::norm(head, w, eps);
         }
-        for (j, &(s, c)) in angles.iter().enumerate() {
-            let (a, b) = if split {
-                (j, j + half)
-            } else {
-                (2 * j, 2 * j + 1)
-            };
-            let (left, right) = (head[a], head[b]);
-            // The x86 reference contracts the first product in each pair.
-            // Moving the FMA to the other product changes FP16 boundaries.
-            (head[a], head[b]) = if fused {
+        // The x86 reference contracts the first product in each pair.
+        // Moving the FMA to the other product changes FP16 boundaries.
+        let turn = |left: f32, right: f32, (s, c): (f32, f32)| {
+            if fused {
                 (left.mul_add(c, -right * s), left.mul_add(s, right * c))
             } else {
                 (left * c - right * s, left * s + right * c)
-            };
+            }
+        };
+        // Two separate halves let the compiler use vectors.
+        if split {
+            let (left, right) = head.split_at_mut(half);
+            for ((a, b), &angle) in left.iter_mut().zip(right).zip(angles) {
+                (*a, *b) = turn(*a, *b, angle);
+            }
+        } else {
+            for (pair, &angle) in head.as_chunks_mut::<2>().0.iter_mut().zip(angles) {
+                *pair = turn(pair[0], pair[1], angle).into();
+            }
         }
     }
 }

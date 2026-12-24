@@ -205,6 +205,12 @@ impl Model {
     }
 }
 
+/// Whether a session still fits beside weights that are already in memory.
+/// `free` was measured with them loaded, so their size is not added again.
+pub(super) fn session_fits(workspace: u64, reserve: u64, free: u64) -> bool {
+    free.saturating_sub(reserve.max(WEIGHT_HEADROOM)) >= workspace
+}
+
 pub(super) enum Admission {
     Session { limits: SessionLimits, stream: bool },
     Budget(usize),
@@ -293,6 +299,16 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_weights_are_not_charged_twice() {
+        let work = 480 * MIB;
+        assert!(session_fits(work, 0, work + WEIGHT_HEADROOM));
+        assert!(!session_fits(work, 0, work + WEIGHT_HEADROOM - 1));
+        let reserve = WEIGHT_HEADROOM + MIB;
+        assert!(session_fits(work, reserve, work + reserve));
+        assert!(!session_fits(work, reserve, work + reserve - 1));
+    }
 
     #[test]
     fn cancellation_precedes_io_and_unknown_digest_precedes_parsing() {

@@ -111,6 +111,75 @@ macro_rules! repacked {
         }
     };
 }
+/// A Q8_0 matrix that `Reader::place` repacked. It never has a separate copy.
+macro_rules! placed_q8 {
+    ($reader:ident, $span:expr) => {
+        ($reader.placed && $span.kind == Kind::Q8_0)
+            .then(|| placed_bytes(&$reader.resident, &$reader.holes, $span))
+            .flatten()
+            .and_then(|data| quant::Q8Ref::placed(data, $span.stride))
+    };
+}
+/// A matrix that `Reader::place` repacked, for one token.
+pub(super) enum Placed<'a> {
+    Q4(quant::Q4kRef<'a>),
+    Q6(quant::Q6kRef<'a>),
+    Q8(quant::Q8Ref<'a>),
+}
+
+/// One activation in the forms that a set of `Placed` matrices reads.
+pub(super) struct PlacedToken {
+    q4: Option<quant::Q4kTokens>,
+    q6: Option<quant::Q6kTokens>,
+    q8: Option<quant::Q8Tokens>,
+}
+
+impl PlacedToken {
+    pub(super) fn new(x: &[f32], matrices: &[Placed<'_>]) -> Result<Self, &'static str> {
+        let any = |f: fn(&Placed<'_>) -> bool| matrices.iter().any(f);
+        let q4 = any(|m| matches!(m, Placed::Q4(_)));
+        let q6 = any(|m| matches!(m, Placed::Q6(_)));
+        let q8 = any(|m| matches!(m, Placed::Q8(_)));
+        let k = (q4 || q6).then(|| quant::PackedK::new(x)).transpose()?;
+        let k = k.as_ref();
+        Ok(Self {
+            q4: k.filter(|_| q4).map(quant::Q4kTokens::single).transpose()?,
+            q6: k.filter(|_| q6).map(quant::Q6kTokens::single).transpose()?,
+            q8: q8
+                .then(|| quant::Q8Tokens::single(&quant::Packed32::new(x)?))
+                .transpose()?,
+        })
+    }
+}
+
+impl Placed<'_> {
+    /// Row groups of every repacked format. Chunks are whole groups.
+    const ROWS: usize = quant::Q8Ref::ROWS;
+
+    pub(super) fn chunk(rows: usize, threads: usize) -> usize {
+        rows.div_ceil(threads * super::pool::PARTS)
+            .next_multiple_of(Self::ROWS)
+    }
+
+    pub(super) fn dot_one(
+        &self,
+        x: &PlacedToken,
+        first: usize,
+        count: usize,
+        consume: impl FnMut(usize, f32),
+    ) -> Result<(), &'static str> {
+        const MISSING: &str = "missing repacked activation";
+        match self {
+            Self::Q4(m) => m.dot_one(x.q4.as_ref().ok_or(MISSING)?, first, count, consume),
+            Self::Q6(m) => m.dot_one(x.q6.as_ref().ok_or(MISSING)?, first, count, consume),
+            Self::Q8(m) => m.dot_one(x.q8.as_ref().ok_or(MISSING)?, first, count, consume),
+        }
+    }
+}
+
+const _: () =
+    assert!(quant::Q4kMatrix::ROWS == Placed::ROWS && quant::Q6kMatrix::ROWS == Placed::ROWS);
+
 pub(super) struct Reader {
     qkv_jobs: bool,
     pub(super) ggml_repack: bool,
@@ -186,6 +255,24 @@ impl Reader {
             span_bytes(&self.resident, &self.holes, s)
         }
     }
+    /// The matrices, if `place` repacked every one of them.
+    pub(super) fn placed_all<const N: usize>(&self, spans: [Span; N]) -> Option<[Placed<'_>; N]> {
+        let found = spans.map(|s| {
+            let data = self
+                .placed
+                .then(|| placed_bytes(&self.resident, &self.holes, s))??;
+            match s.kind {
+                Kind::Q4K => quant::Q4kRef::placed(data, s.stride).map(Placed::Q4),
+                Kind::Q6K => quant::Q6kRef::placed(data, s.stride).map(Placed::Q6),
+                Kind::Q8_0 => quant::Q8Ref::placed(data, s.stride).map(Placed::Q8),
+                _ => None,
+            }
+        });
+        if found.iter().any(Option::is_none) {
+            return None;
+        }
+        Some(found.map(Option::unwrap))
+    }
     /// Without any setting, repack for long prompts where the CPU gains.
     pub(super) fn repack_by_default(&mut self) {
         if quant::repack_by_default() {
@@ -199,6 +286,7 @@ impl Reader {
         match kind {
             Kind::Q4K | Kind::Q6K => self.placed || self.once() && self.panels.enabled(),
             Kind::Q5_0 => self.panels.decode_enabled(),
+            Kind::Q8_0 => self.placed,
             _ => false,
         }
     }
@@ -232,14 +320,13 @@ impl Reader {
             self.discard_resident();
         }
     }
-    /// The listed Q4_K and Q6_K matrices the buffer holds as in the file.
-    fn repackable(&self, spans: &[Span]) -> Result<Vec<Span>, String> {
+    /// The listed matrices of these kinds the buffer holds as in the file.
+    fn repackable(&self, spans: &[Span], kinds: &[Kind]) -> Result<Vec<Span>, String> {
         let mut found: Vec<Span> = spans
             .iter()
             .copied()
             .filter(|&s| {
-                matches!(s.kind, Kind::Q4K | Kind::Q6K)
-                    && span_bytes(&self.resident, &self.holes, s).is_some()
+                kinds.contains(&s.kind) && span_bytes(&self.resident, &self.holes, s).is_some()
             })
             .collect();
         found.sort_unstable_by_key(|s| s.start);
@@ -266,12 +353,13 @@ impl Reader {
         {
             return Ok(());
         }
-        for s in self.repackable(spans)? {
+        for s in self.repackable(spans, &[Kind::Q4K, Kind::Q6K, Kind::Q8_0])? {
             let end = s.start + s.rows * s.stride;
             let data = &mut self.resident[s.start..end];
             let done = match s.kind {
                 _ if !s.rows.is_multiple_of(quant::Q4kMatrix::ROWS) => continue,
                 Kind::Q4K => quant::Q4kMatrix::place(data, s.stride, pool),
+                Kind::Q8_0 => quant::Q8Ref::place(data, s.stride, pool),
                 _ => quant::Q6kMatrix::place(data, s.stride, pool),
             };
             if done.is_err() {
@@ -294,7 +382,7 @@ impl Reader {
         if self.resident.is_empty() || !self.q4_repack || self.placed {
             return Ok(0);
         }
-        let pending = self.repackable(spans)?;
+        let pending = self.repackable(spans, &[Kind::Q4K, Kind::Q6K])?;
         if !self.once() {
             let copies = pending
                 .iter()
@@ -501,6 +589,12 @@ impl Reader {
             && let Some(matrix) = repacked!(self, s, get_q6k, Q6kRef, &mut Serial)
         {
             let token = quant::Q6kTokens::single(&quant::PackedK::new(x)?)?;
+            return matrix
+                .dot_one(&token, 0, s.rows, consume)
+                .map_err(String::from);
+        }
+        if let Some(matrix) = placed_q8!(self, s) {
+            let token = quant::Q8Tokens::single(&quant::Packed32::new(x)?)?;
             return matrix
                 .dot_one(&token, 0, s.rows, consume)
                 .map_err(String::from);
@@ -854,16 +948,16 @@ impl Reader {
         }
         // Released matrices are only readable through their repacked copy.
         macro_rules! resident_one {
-            ($kind:expr, $get:ident, $view:ident, $matrix:ty, $tokens:expr) => {
+            ($kind:expr, $found:expr, $matrix:ty, $packed:ty, $tokens:expr) => {
                 if let [x] = inputs
                     && s.kind == $kind
                     && self.decodes_panels($kind)
                     && self.panel_ok(s)
                 {
                     let start = self.timer.start();
-                    if let Some(matrix) = repacked!(self, s, $get, $view, pool) {
+                    if let Some(matrix) = $found {
                         let repack = since(start);
-                        let token = $tokens(&quant::PackedK::new(x)?)?;
+                        let token = $tokens(&<$packed>::new(x)?)?;
                         let parallel = pool.config.split_decode
                             && pool.threads() > 1
                             && s.stride * s.rows >= PARALLEL_BYTES;
@@ -899,15 +993,26 @@ impl Reader {
                 }
             };
         }
-        resident_one!(Kind::Q4K, get_q4k, Q4kRef, quant::Q4kMatrix, |p| {
-            quant::Q4kTokens::single(p)
-        });
+        resident_one!(
+            Kind::Q4K,
+            repacked!(self, s, get_q4k, Q4kRef, pool),
+            quant::Q4kMatrix,
+            quant::PackedK,
+            quant::Q4kTokens::single
+        );
         resident_one!(
             Kind::Q6K,
-            get_q6k,
-            Q6kRef,
+            repacked!(self, s, get_q6k, Q6kRef, pool),
             quant::Q6kMatrix,
+            quant::PackedK,
             quant::Q6kTokens::single
+        );
+        resident_one!(
+            Kind::Q8_0,
+            placed_q8!(self, s),
+            quant::Q8Ref,
+            quant::Packed32,
+            quant::Q8Tokens::single
         );
         if let [x] = inputs
             && s.kind == Kind::Q5_0
@@ -996,6 +1101,32 @@ impl Reader {
                     && (!k_blocks || !self.ggml_repack || s.kind == spans[0].kind)
             })
         });
+        if let [x] = inputs
+            && pool.config.split_decode
+            && pool.threads() > 1
+            && spans.iter().map(|s| s.rows * s.stride).sum::<usize>() >= PARALLEL_BYTES
+            && !crate::ablation::disabled("qkv")
+            && let Some(matrices) = self.placed_all(spans)
+        {
+            // One job instead of three, so the threads meet once.
+            let started = self.timer.start();
+            let token = PlacedToken::new(x, &matrices)?;
+            let pack = since(started);
+            let threads = pool.threads();
+            let chunks = spans.map(|s| Placed::chunk(s.rows, threads));
+            let outputs = outputs.map(|out| out[0].as_mut_slice());
+            pool.for_three(outputs, chunks, |m, i, y| {
+                matrices[m]
+                    .dot_one(&token, i * chunks[m], y.len(), |j, value| y[j] = value)
+                    .map_err(String::from)
+            })?;
+            self.record_job(&spans, started, pack, threads);
+            if started.is_some() {
+                self.timer.phases.shared_qkv_calls += 1;
+                self.timer.phases.fused_qkv_calls += 1;
+            }
+            return Ok(());
+        }
         if special || !compatible || crate::ablation::disabled("qkv") {
             for (s, out) in spans.into_iter().zip(outputs) {
                 self.project_batch(pool, s, inputs, out, |_, value| value)?;
@@ -1048,7 +1179,14 @@ impl Reader {
             }
             *slot = self.held_rows(s).ok_or("short matrix")?;
         }
-        let chunks = spans.map(|s| projection_chunk(s.rows, threads, false, false));
+        let chunks = spans.map(|s| {
+            let rows = projection_chunk(s.rows, threads, false, false);
+            if s.kind == Kind::Q8_0 && quant::q8_rows_enabled() {
+                rows.next_multiple_of(4).min(s.rows)
+            } else {
+                rows
+            }
+        });
         let outputs = outputs.map(|out| out[0].as_mut_slice());
         macro_rules! multiply {
             ($packed:ty) => {{
@@ -1070,24 +1208,38 @@ impl Reader {
         } else {
             multiply!(quant::Packed32)
         };
+        self.record_job(&spans, started, pack, threads);
         if started.is_some() {
-            let total = since(started);
-            let p = &mut self.timer.phases;
-            p.fused_qkv_calls += 1;
-            p.pack += pack;
-            p.projection += total;
-            for s in spans {
-                p.projection_bytes += (s.rows * s.stride) as u64;
-                Timer::threads(&mut p.projection_calls, threads);
-            }
-            // Shared wall time cannot be attributed to individual formats.
-            if spans.iter().all(|s| s.kind == spans[0].kind) {
-                p.kernel[kind_index(spans[0].kind)] += total.saturating_sub(pack);
-            } else {
-                p.mixed_qkv_kernel += total.saturating_sub(pack);
-            }
+            self.timer.phases.fused_qkv_calls += 1;
         }
         Ok(())
+    }
+
+    /// Count one job that covered several matrices.
+    pub(super) fn record_job(
+        &mut self,
+        spans: &[Span],
+        started: Option<std::time::Instant>,
+        pack: std::time::Duration,
+        threads: usize,
+    ) {
+        if started.is_none() {
+            return;
+        }
+        let total = since(started);
+        let p = &mut self.timer.phases;
+        p.pack += pack;
+        p.projection += total;
+        for s in spans {
+            p.projection_bytes += (s.rows * s.stride) as u64;
+            Timer::threads(&mut p.projection_calls, threads);
+        }
+        // Shared wall time cannot be attributed to individual formats.
+        if spans.iter().all(|s| s.kind == spans[0].kind) {
+            p.kernel[kind_index(spans[0].kind)] += total.saturating_sub(pack);
+        } else {
+            p.mixed_qkv_kernel += total.saturating_sub(pack);
+        }
     }
 
     // The caller validates shapes and a common activation layout. Keep all
@@ -1142,6 +1294,7 @@ impl Reader {
                 // Built on first use and shared by every repacked span.
                 let mut interleaved = None;
                 let mut interleaved6 = None;
+                let mut interleaved8 = None;
                 for (s, out) in spans.into_iter().zip(outputs) {
                     let started = self.timer.start();
                     // A released matrix has no other copy in memory, so even a
@@ -1149,108 +1302,99 @@ impl Reader {
                     let grouped = batched && packed.len() >= TOKENS
                         || packed.len() > 1 && released(&self.holes, s);
                     let q4 = self.q4_repack && grouped && s.kind == Kind::Q4K && self.panel_ok(s);
-                    if q4
-                        && !self.ggml_repack
-                        && let Some(tokens) = KTokens::k_tokens(packed)
-                        && let Some(matrix) = repacked!(self, s, get_q4k, Q4kRef, pool)
-                    {
-                        let repack = since(started);
-                        let mut interleave = std::time::Duration::ZERO;
-                        if interleaved.is_none() {
-                            let start = self.timer.start();
-                            let count = tokens.len().div_ceil(TOKENS);
-                            interleaved = Some(collect_parallel(pool, spread, count, |i| {
-                                let group = &tokens[i * TOKENS..];
-                                quant::Q4kTokens::new(&group[..group.len().min(TOKENS)])
-                            })?);
-                            interleave = since(start);
-                        }
-                        let groups = interleaved.as_deref().unwrap_or_default();
-                        let parallel = allow_split
-                            && pool.threads() > 1
-                            && (s.rows * s.stride).saturating_mul(packed.len()) >= PARALLEL_BYTES;
-                        let threads = if parallel { pool.threads() } else { 1 };
-                        let chunk = if parallel {
-                            projection_chunk(s.rows, threads, false, layout)
-                                .next_multiple_of(quant::Q4kMatrix::ROWS)
-                                .min(s.rows)
-                        } else {
-                            s.rows
-                        };
-                        projection_views(pool, parallel, out, 0..s.rows, chunk, |i, ys| {
-                            let rows = ys[0].len();
-                            matrix.dot_rows(groups, i * chunk, rows, |r, group, scores| {
-                                let dest = ys[group * TOKENS..].iter_mut();
-                                for (&value, y) in scores.iter().zip(dest) {
-                                    y[r] = update(y[r], value);
+                    // Whole matrices in a repacked form, for groups of tokens.
+                    macro_rules! resident_rows {
+                        ($on:expr, $batch:expr, $found:expr, $cache:ident, $tokens:ident, $matrix:ident) => {
+                            if $on
+                                && !self.ggml_repack
+                                && let Some(tokens) = $batch
+                                && let Some(matrix) = $found
+                            {
+                                let repack = since(started);
+                                let mut interleave = std::time::Duration::ZERO;
+                                if $cache.is_none() {
+                                    let start = self.timer.start();
+                                    let count = tokens.len().div_ceil(TOKENS);
+                                    $cache = Some(collect_parallel(pool, spread, count, |i| {
+                                        let group = &tokens[i * TOKENS..];
+                                        quant::$tokens::new(&group[..group.len().min(TOKENS)])
+                                    })?);
+                                    interleave = since(start);
                                 }
-                            })?;
-                            Ok(())
-                        })?;
-                        if started.is_some() {
-                            self.timer.phases.repack += repack;
-                            self.timer.phases.panel_calls += 1;
-                            let total = since(started) + pack;
-                            let waited = self.timer.phases.read_wait;
-                            let packing = pack + interleave + repack;
-                            self.record(s, total, packing, waited, threads);
-                            self.timer.phases.pack -= repack;
-                            pack = std::time::Duration::ZERO;
-                        }
-                        continue;
+                                let groups = $cache.as_deref().unwrap_or_default();
+                                let parallel = allow_split
+                                    && pool.threads() > 1
+                                    && (s.rows * s.stride).saturating_mul(packed.len())
+                                        >= PARALLEL_BYTES;
+                                let threads = if parallel { pool.threads() } else { 1 };
+                                let chunk = if parallel {
+                                    projection_chunk(s.rows, threads, false, layout)
+                                        .next_multiple_of(quant::$matrix::ROWS)
+                                        .min(s.rows)
+                                } else {
+                                    s.rows
+                                };
+                                projection_views(
+                                    pool,
+                                    parallel,
+                                    out,
+                                    0..s.rows,
+                                    chunk,
+                                    |i, ys| {
+                                        let rows = ys[0].len();
+                                        matrix.dot_rows(
+                                            groups,
+                                            i * chunk,
+                                            rows,
+                                            |r, group, scores| {
+                                                let dest = ys[group * TOKENS..].iter_mut();
+                                                for (&value, y) in scores.iter().zip(dest) {
+                                                    y[r] = update(y[r], value);
+                                                }
+                                            },
+                                        )?;
+                                        Ok(())
+                                    },
+                                )?;
+                                if started.is_some() {
+                                    self.timer.phases.repack += repack;
+                                    self.timer.phases.panel_calls += 1;
+                                    let total = since(started) + pack;
+                                    let waited = self.timer.phases.read_wait;
+                                    let packing = pack + interleave + repack;
+                                    self.record(s, total, packing, waited, threads);
+                                    self.timer.phases.pack -= repack;
+                                    pack = std::time::Duration::ZERO;
+                                }
+                                continue;
+                            }
+                        };
                     }
-                    // Q6_K matrices take the same route with their own copies.
+                    resident_rows!(
+                        q4,
+                        KTokens::k_tokens(packed),
+                        repacked!(self, s, get_q4k, Q4kRef, pool),
+                        interleaved,
+                        Q4kTokens,
+                        Q4kMatrix
+                    );
                     let q6 = self.q4_repack && grouped && s.kind == Kind::Q6K && self.panel_ok(s);
-                    if q6
-                        && !self.ggml_repack
-                        && let Some(tokens) = KTokens::k_tokens(packed)
-                        && let Some(matrix) = repacked!(self, s, get_q6k, Q6kRef, pool)
-                    {
-                        let repack = since(started);
-                        let mut interleave = std::time::Duration::ZERO;
-                        if interleaved6.is_none() {
-                            let start = self.timer.start();
-                            let count = tokens.len().div_ceil(TOKENS);
-                            interleaved6 = Some(collect_parallel(pool, spread, count, |i| {
-                                let group = &tokens[i * TOKENS..];
-                                quant::Q6kTokens::new(&group[..group.len().min(TOKENS)])
-                            })?);
-                            interleave = since(start);
-                        }
-                        let groups = interleaved6.as_deref().unwrap_or_default();
-                        let parallel = allow_split
-                            && pool.threads() > 1
-                            && (s.rows * s.stride).saturating_mul(packed.len()) >= PARALLEL_BYTES;
-                        let threads = if parallel { pool.threads() } else { 1 };
-                        let chunk = if parallel {
-                            projection_chunk(s.rows, threads, false, layout)
-                                .next_multiple_of(quant::Q6kMatrix::ROWS)
-                                .min(s.rows)
-                        } else {
-                            s.rows
-                        };
-                        projection_views(pool, parallel, out, 0..s.rows, chunk, |i, ys| {
-                            let rows = ys[0].len();
-                            matrix.dot_rows(groups, i * chunk, rows, |r, group, scores| {
-                                let dest = ys[group * TOKENS..].iter_mut();
-                                for (&value, y) in scores.iter().zip(dest) {
-                                    y[r] = update(y[r], value);
-                                }
-                            })?;
-                            Ok(())
-                        })?;
-                        if started.is_some() {
-                            self.timer.phases.repack += repack;
-                            self.timer.phases.panel_calls += 1;
-                            let total = since(started) + pack;
-                            let waited = self.timer.phases.read_wait;
-                            let packing = pack + interleave + repack;
-                            self.record(s, total, packing, waited, threads);
-                            self.timer.phases.pack -= repack;
-                            pack = std::time::Duration::ZERO;
-                        }
-                        continue;
-                    }
+                    resident_rows!(
+                        q6,
+                        KTokens::k_tokens(packed),
+                        repacked!(self, s, get_q6k, Q6kRef, pool),
+                        interleaved6,
+                        Q6kTokens,
+                        Q6kMatrix
+                    );
+                    resident_rows!(
+                        grouped && s.kind == Kind::Q8_0,
+                        KTokens::q8_tokens(packed),
+                        placed_q8!(self, s),
+                        interleaved8,
+                        Q8Tokens,
+                        Q8Ref
+                    );
                     // Choose once per matrix, outside the per-worker hot loop.
                     let q5_pair = batched
                         && packed.len() >= TOKENS
@@ -1261,11 +1405,15 @@ impl Reader {
                             && panel_budget.is_some()
                             && matches!(s.kind, Kind::Q4K | Kind::Q6K)
                             && quant::ArmTiles::current().gemm);
+                    // Q8_0 rows run in groups of four, for prompts and decode.
+                    let q8 = s.kind == Kind::Q8_0 && quant::q8_rows_enabled();
                     let panel_rows = if batched {
                         let rows = weight_panel_rows(panel_budget, s.stride, activations);
                         if q4 {
                             // The stack repack takes whole groups of four rows.
                             rows.next_multiple_of(4)
+                        } else if q8 {
+                            rows.max(4) & !3
                         } else if q5_pair {
                             rows.max(2) & !1
                         } else {
@@ -1285,7 +1433,7 @@ impl Reader {
                             threads = threads.max(pool.threads());
                             // Several chunks per thread let fast cores take more.
                             let rows = projection_chunk(count, pool.threads(), pair_rows, layout);
-                            if q4 {
+                            if q4 || q8 {
                                 rows.next_multiple_of(4).min(count)
                             } else {
                                 rows
@@ -1469,9 +1617,14 @@ impl Reader {
     }
 }
 
-// Only K activations have a repacked Q4_K kernel.
+// Each activation layout has its own repacked kernels.
 trait KTokens: Sized {
-    fn k_tokens(packed: &[Self]) -> Option<&[quant::PackedK]>;
+    fn k_tokens(_: &[Self]) -> Option<&[quant::PackedK]> {
+        None
+    }
+    fn q8_tokens(_: &[Self]) -> Option<&[quant::Packed32]> {
+        None
+    }
 }
 impl KTokens for quant::PackedK {
     fn k_tokens(packed: &[Self]) -> Option<&[Self]> {
@@ -1479,8 +1632,8 @@ impl KTokens for quant::PackedK {
     }
 }
 impl KTokens for quant::Packed32 {
-    fn k_tokens(_: &[Self]) -> Option<&[quant::PackedK]> {
-        None
+    fn q8_tokens(packed: &[Self]) -> Option<&[Self]> {
+        Some(packed)
     }
 }
 
@@ -2142,6 +2295,141 @@ mod tests {
         assert!(r.retain_cancellable(bad.len(), &cancel).unwrap());
         r.place(&spans, &mut pool(2)).unwrap();
         assert_eq!(r.resident, bad);
+    }
+
+    #[test]
+    fn repacked_qkv_runs_as_one_job_and_keeps_bits() {
+        if quant::arm_reference() {
+            return;
+        }
+        let run = |r: &mut Reader, pool: &mut Pool, spans, x: &[Vec<f32>]| -> Vec<u32> {
+            let mut out: [Vec<Vec<f32>>; 3] = std::array::from_fn(|_| vec![Vec::new()]);
+            let [a, b, c] = &mut out;
+            r.project_qkv(pool, spans, x, [a, b, c]).unwrap();
+            out.iter()
+                .flatten()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        for kinds in [[Kind::Q8_0; 3], [Kind::Q4K, Kind::Q4K, Kind::Q6K]] {
+            let mut data: Vec<u8> = Vec::new();
+            let mut spans = Vec::new();
+            for (kind, rows) in kinds.into_iter().zip([1024, 512, 520]) {
+                // Bytes and columns of a block, and where its scales lie.
+                let (width, cols, scales): (usize, usize, &[usize]) = match kind {
+                    Kind::Q8_0 => (34, 32, &[0]),
+                    Kind::Q4K => (144, 256, &[0, 2]),
+                    _ => (210, 256, &[208]),
+                };
+                let (start, blocks) = (data.len(), 768 / cols);
+                for i in 0..rows * blocks {
+                    let mut block: Vec<u8> = (0..width)
+                        .map(|j| (((i * width + j) as u32).wrapping_mul(2654435761) >> 24) as u8)
+                        .collect();
+                    for &at in scales {
+                        block[at..at + 2].copy_from_slice(&[(i % 251) as u8, 0x21]);
+                    }
+                    data.extend(block);
+                }
+                spans.push(Span {
+                    start,
+                    rows,
+                    cols: 768,
+                    stride: blocks * width,
+                    kind,
+                });
+            }
+            let spans: [Span; 3] = spans.try_into().unwrap();
+            let x = vec![(0..768).map(|i| (i * 31 % 97) as f32 / 13. - 3.).collect()];
+            for threads in [1, 2, 5] {
+                let mut pool = Pool::new(Parallelism {
+                    threads,
+                    split_decode: true,
+                    multi_token_kernel: true,
+                    ..Parallelism::from(CpuSettings::default())
+                });
+                let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
+                r.timer.enabled = true;
+                let cancel = AtomicBool::new(false);
+                assert!(r.retain_cancellable(data.len(), &cancel).unwrap());
+                let want = run(&mut r, &mut pool, spans, &x);
+                r.q4_repack = true;
+                r.panels.configure_auto();
+                r.place(&spans, &mut pool).unwrap();
+                assert_eq!(r.holes.len(), 3);
+                let jobs = r.timer.phases.fused_qkv_calls;
+                assert_eq!(run(&mut r, &mut pool, spans, &x), want);
+                let merged = r.timer.phases.fused_qkv_calls - jobs;
+                assert_eq!(merged, usize::from(threads > 1));
+            }
+        }
+    }
+
+    #[test]
+    fn q8_repacked_in_place_keeps_bits() {
+        if quant::arm_reference() {
+            return;
+        }
+        // The second matrix has a partial group, so it stays as in the file.
+        let shape = |start, rows| Span {
+            start,
+            rows,
+            cols: 96,
+            stride: 3 * 34,
+            kind: Kind::Q8_0,
+        };
+        let first = shape(0, 4096);
+        let second = shape(4096 * 3 * 34, 13);
+        let mut data: Vec<u8> = (0..(4096 + 13) * 3 * 34u32)
+            .map(|i| i.wrapping_mul(2654435761).to_le_bytes()[3])
+            .collect();
+        for b in data.as_chunks_mut::<34>().0 {
+            b[..2].copy_from_slice(&[0x53, 0x17]);
+        }
+        let x: Vec<Vec<f32>> = (0..7)
+            .map(|t| {
+                (0..96)
+                    .map(|i| ((i * 31 + t * 17) % 97) as f32 / 13. - 3.)
+                    .collect()
+            })
+            .collect();
+        let run = |r: &mut Reader, pool: &mut Pool, tokens: usize| {
+            let mut bits = Vec::new();
+            for s in [first, second] {
+                let mut y = vec![vec![1.; s.rows]; tokens];
+                r.project_batch(pool, s, &x[..tokens], &mut y, |a, b| a + b)
+                    .unwrap();
+                bits.extend(y.iter().flatten().map(|v| v.to_bits()));
+                r.project(s, &x[0], |_, v| bits.push(v.to_bits())).unwrap();
+                r.rows(s, 9, 2, |_, row| {
+                    bits.extend(row.iter().map(|v| v.to_bits()))
+                })
+                .unwrap();
+            }
+            bits
+        };
+        for threads in [1, 3] {
+            let mut pool = Pool::new(Parallelism {
+                threads,
+                split_decode: true,
+                multi_token_kernel: true,
+                ..Parallelism::from(CpuSettings::default())
+            });
+            for tokens in 1..=7 {
+                let mut r = Reader::new(std::io::Cursor::new(data.clone()), 65536).unwrap();
+                assert!(
+                    r.retain_cancellable(data.len(), &AtomicBool::new(false))
+                        .unwrap()
+                );
+                let want = run(&mut r, &mut pool, tokens);
+                r.q4_repack = true;
+                r.panels.configure_auto();
+                r.place(&[first, second], &mut pool).unwrap();
+                assert!(r.placed && r.holes.len() == 1 && r.resident != data);
+                assert_eq!(run(&mut r, &mut pool, tokens), want);
+            }
+        }
     }
 
     #[test]

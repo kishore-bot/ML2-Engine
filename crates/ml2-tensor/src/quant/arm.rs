@@ -108,6 +108,10 @@ unsafe fn dot_sdot<const WIDTH: usize>(x: &[u8], w: &[u8]) -> f32 {
 #[inline(always)]
 unsafe fn dot_row<const WIDTH: usize, const SDOT: bool>(x: &[u8], w: &[u8]) -> f32 {
     const { assert!(WIDTH == 18 || WIDTH == 22 || WIDTH == 34) };
+    if WIDTH == 34 {
+        // SAFETY: same requirements as this function.
+        return unsafe { q8::row::<SDOT>(x.as_chunks().0, w.as_chunks().0) };
+    }
     // SAFETY: the enclosing dispatch requires NEON.
     let mut lo = unsafe { vdupq_n_f32(0.) };
     let mut hi = lo;
@@ -122,16 +126,11 @@ unsafe fn dot_row<const WIDTH: usize, const SDOT: bool>(x: &[u8], w: &[u8]) -> f
                     vreinterpretq_s8_u8(vsubq_u8(vandq_u8(q, vdupq_n_u8(15)), bias)),
                     vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8::<4>(q), bias)),
                 )
-            } else if WIDTH == 22 {
+            } else {
                 let q = vld1q_u8(b.as_ptr().add(6));
                 (
                     expand(vandq_u8(q, vdupq_n_u8(15)), b[2], b[3]),
                     expand(vshrq_n_u8::<4>(q), b[4], b[5]),
-                )
-            } else {
-                (
-                    vld1q_s8(b.as_ptr().add(2).cast()),
-                    vld1q_s8(b.as_ptr().add(18).cast()),
                 )
             };
             let u = vld1q_s8(a.as_ptr().add(2).cast());
