@@ -218,12 +218,10 @@ impl RequestContext<'_> {
         }
     }
 
-    /// Keep the recorded IDs in step with `rewind`. Only attention state can
-    /// be rewound, so no convolution snapshot needs to change.
+    /// Keep the recorded IDs in step with `rewind`, also after recording has
+    /// stopped: the KV rows past `len` will be overwritten. Only attention
+    /// state can be rewound, so no convolution snapshot needs to change.
     pub(super) fn record_rewind(&mut self, len: usize) {
-        if !self.recording {
-            return;
-        }
         if let Some(record) = &mut self.record {
             record.ids.truncate(len);
         }

@@ -481,33 +481,6 @@ impl PagedKv {
         Some(Ok(()))
     }
 
-    /// Hint the cache lines of the page after the one holding `position`, when
-    /// `position` starts a page. A hint never changes a result.
-    #[cfg(target_arch = "aarch64")]
-    pub fn prefetch_next(&self, position: usize) {
-        if !position.is_multiple_of(PAGE) {
-            return;
-        }
-        let Some(next) = self.pages.get(position / PAGE + 1) else {
-            return;
-        };
-        let bytes = next.len() * size_of::<u16>();
-        let base = next.as_ptr().cast::<u8>();
-        for offset in (0..bytes).step_by(64) {
-            // SAFETY: `offset` lies inside the page's allocation, and prfm only hints.
-            unsafe {
-                core::arch::asm!(
-                    "prfm pldl1keep, [{0}]",
-                    in(reg) base.add(offset),
-                    options(nostack, readonly, preserves_flags)
-                );
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    pub fn prefetch_next(&self, _position: usize) {}
-
     /// Fill an empty cache with `len` rows from `read`, as `rows` gave them.
     pub fn restore(
         &mut self,
