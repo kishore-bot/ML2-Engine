@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 170" role="img" aria-label="One line to install, a 1.7 MB package, Android 11 or later on ARM64, with a Kotlin interface" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<defs>
+<linearGradient id="g0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0369a1"/><stop offset="1" stop-color="#2563eb"/></linearGradient>
+<linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6d28d9"/><stop offset="1" stop-color="#9333ea"/></linearGradient>
+<linearGradient id="g2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#be185d"/><stop offset="1" stop-color="#db2777"/></linearGradient>
+<linearGradient id="g3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b45309"/><stop offset="1" stop-color="#c2410c"/></linearGradient>
+</defs>
+<rect x="0" width="305" height="170" rx="20" fill="url(#g0)"/><text x="26" y="76" font-size="50" font-weight="800" letter-spacing="-1" fill="#fff">1 line</text><text x="26" y="113" font-size="23" font-weight="600" fill="#fff">to install</text><text x="26" y="143" font-size="19" fill="#fff">From Maven Central</text>
+<rect x="325" width="305" height="170" rx="20" fill="url(#g1)"/><text x="351" y="76" font-size="50" font-weight="800" letter-spacing="-1" fill="#fff">1.7 MB</text><text x="351" y="113" font-size="23" font-weight="600" fill="#fff">package</text><text x="351" y="143" font-size="19" fill="#fff">Model file not included</text>
+<rect x="650" width="305" height="170" rx="20" fill="url(#g2)"/><text x="676" y="76" font-size="50" font-weight="800" letter-spacing="-1" fill="#fff">11+</text><text x="676" y="113" font-size="23" font-weight="600" fill="#fff">Android version</text><text x="676" y="143" font-size="19" fill="#fff">ARM64 phones and tablets</text>
+<rect x="975" width="305" height="170" rx="20" fill="url(#g3)"/><text x="1001" y="76" font-size="50" font-weight="800" letter-spacing="-1" fill="#fff">Kotlin</text><text x="1001" y="113" font-size="23" font-weight="600" fill="#fff">interface</text><text x="1001" y="143" font-size="19" fill="#fff">Replies stream as text</text>
+</svg>

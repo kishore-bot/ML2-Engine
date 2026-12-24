@@ -2,6 +2,10 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- Maven package `io.github.kishore-bot:ml2`, with the ARM64 library and the Kotlin connector. Version 0.2.0 holds the same library as the 0.2.0 release on GitHub.
+
 ## 0.2.0 (2026-12-24)
 
 - New README with a colour banner, headline numbers, a speed chart and a diagram, a contributor guide, a security policy, a code of conduct, and issue and pull request forms. `docs/PHASE_66.md` is now `docs/ADRENO_RUNTIME.md`.
