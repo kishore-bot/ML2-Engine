@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <a href="https://central.sonatype.com/artifact/io.github.kishore-bot/ml2"><img src="https://img.shields.io/badge/Maven%20Central-0.2.0-0369a1?style=for-the-badge&logo=apachemaven&logoColor=white" alt="Maven Central 0.2.0"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-2563eb?style=for-the-badge" alt="Version 0.2.0"></a>
+  <a href="https://central.sonatype.com/artifact/io.github.kishore-bot/ml2"><img src="https://img.shields.io/badge/Maven%20Central-0.2.1-0369a1?style=for-the-badge&logo=apachemaven&logoColor=white" alt="Maven Central 0.2.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.1-2563eb?style=for-the-badge" alt="Version 0.2.1"></a>
   <img src="https://img.shields.io/badge/Android-ARM64-15803d?style=for-the-badge&logo=android&logoColor=white" alt="Platform: Android ARM64">
   <img src="https://img.shields.io/badge/Rust-1.100%2B-c2410c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.100 or later">
   <a href="docs/ANDROID_CONNECTOR.md"><img src="https://img.shields.io/badge/Kotlin-connector-7c3aed?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin connector"></a>
@@ -64,10 +64,10 @@ This is one tablet. A partial comparison on a Nothing Phone (3a) Pro (SM7635) is
 
 You need an ARM64 device with Android 11 or later and a [supported](#-supported-models) GGUF file.
 
-**1. Get the program.** Download `ml2-0.2.0-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
+**1. Get the program.** Download `ml2-0.2.1-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
 
 ~~~sh
-tar xzf ml2-0.2.0-android-arm64-cli.tar.gz
+tar xzf ml2-0.2.1-android-arm64-cli.tar.gz
 ~~~
 
 <details>
@@ -104,7 +104,7 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 **📦 Add ML2 from Maven Central** in `build.gradle.kts`:
 
 ~~~kotlin
-implementation("io.github.kishore-bot:ml2:0.2.0")
+implementation("io.github.kishore-bot:ml2:0.2.1")
 ~~~
 
 🧠 **Bring a model.** Your app supplies the GGUF file. Q4_K_M files are the fastest.<br>
