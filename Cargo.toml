@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ml2-hardware", "crates/ml2-tensor", "crates/ml2-policy", "crates/ml2-decoder", "crates/ml2-runtime", "crates/ml2-ffi", "crates/ml2-compute", "apps/cli"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"

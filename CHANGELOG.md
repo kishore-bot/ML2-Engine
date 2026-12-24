@@ -2,7 +2,7 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
-## Unreleased
+## 0.2.1 (2026-12-24)
 
 - Guess-ahead works for models with convolution layers (LFM2, LFM2 MoE). A verify pass keeps the convolution rows it adds, so rejected tokens are undone exactly. It no longer guesses where earlier matches go on with different tokens, and its built-in costs fit the I8MM kernels. Text is unchanged. On the Xiaomi Pad 7 (4 threads, one run each way) 24 short JSON replies of an LFM2 700M Q4_K_M file took 9.0 s in total instead of 9.7 s after their first tokens, and correcting a short text took 0.45 s instead of 0.62 s. A reply that counts up in equal steps went from 67 to 144 tokens/s. Text that hardly repeats gains little or nothing.
 - The first pass over a Q6_K output matrix skips a vocabulary row only when a proven limit shows that it cannot win. The limit in 0.2.0 was statistical and could, in rare cases, select the wrong token. The pass now reads the top four bits of each weight instead of two, so its copy takes 70% of the output matrix instead of 40% (56 MB for 65,536 rows of 1,536 columns). On the Xiaomi Pad 7 (4 threads, 1,011-token prompt, 192 tokens, medians of four runs each) replies run at 67.2 tokens/s on an LFM2 700M Q4_K_M file, against 62.9 when every row is scored and 68.5 with the statistical limit. The text is the same in all three. Building the copy adds about 23 ms to the second token, once per loaded model.
