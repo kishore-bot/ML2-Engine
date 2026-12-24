@@ -13,6 +13,7 @@ mod q6_repack;
 mod q8_repack;
 pub mod repacked;
 mod screen;
+mod screen8;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 pub use packed::{PackedK, arm_reference};
@@ -21,7 +22,7 @@ pub use q4_repack::{
 };
 pub use q6_repack::{Q6kMatrix, Q6kRef, Q6kTokens};
 pub use q8_repack::{Q8Ref, Q8Tokens};
-pub use screen::{Q6kScreen, ScreenToken, head_screen_enabled};
+pub use screen::{HeadActivation, HeadScreen, ScreenToken, head_screen_enabled};
 
 /// Process-wide paired-row kernel switches. A supported instruction set
 /// and compatible input shape are still required at each dispatch.

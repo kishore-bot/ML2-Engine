@@ -143,7 +143,7 @@ pub(super) unsafe fn halves(b: &[[u8; 2]; 8]) -> [float32x4_t; 2] {
 
 /// The minimums of rows `2 * k` and `2 * k + 1`, eight adjacent groups each.
 #[inline(always)]
-unsafe fn minimums(group: &Wide) -> [uint8x16_t; 4] {
+pub(super) unsafe fn minimums(group: &Wide) -> [uint8x16_t; 4] {
     // SAFETY: the loads cover the 64 bytes of `scales` and the 32 of `mins`.
     unsafe {
         let low =
@@ -161,7 +161,7 @@ unsafe fn minimums(group: &Wide) -> [uint8x16_t; 4] {
 
 /// The six-bit scales of group `g`, one byte per row.
 #[inline(always)]
-unsafe fn six(group: &Wide, g: usize) -> uint8x16_t {
+pub(super) unsafe fn six(group: &Wide, g: usize) -> uint8x16_t {
     // SAFETY: the load covers the eight bytes of the group.
     unsafe {
         let v = vand_u8(vld1_u8(group.scales[g].as_ptr()), vdup_n_u8(63));
@@ -180,6 +180,14 @@ const fn lanes(at: [u8; 4]) -> [u8; 16] {
     }
     out
 }
+
+/// Widens the scales of `six` to the lanes of row pair `k`, each twice.
+pub(super) const PAIRS: [[u8; 16]; 4] = [
+    lanes([0, 0, 1, 1]),
+    lanes([2, 2, 3, 3]),
+    lanes([4, 4, 5, 5]),
+    lanes([6, 6, 7, 7]),
+];
 
 /// The four token scales times the scale of `row`.
 #[inline(always)]
@@ -213,12 +221,6 @@ pub(super) unsafe fn scaled(
 #[target_feature(enable = "neon,i8mm")]
 #[allow(clippy::needless_range_loop)] // The indices address several arrays.
 pub(in crate::quant) unsafe fn q4_8x4(groups: &[Wide], x: &[TokenBlock]) -> [[f32; 4]; 8] {
-    const PAIRS: [[u8; 16]; 4] = [
-        lanes([0, 0, 1, 1]),
-        lanes([2, 2, 3, 3]),
-        lanes([4, 4, 5, 5]),
-        lanes([6, 6, 7, 7]),
-    ];
     // SAFETY: every load covers 8 or 16 bytes of a fixed array: two adjacent
     // weight or minimum rows, one activation pair, the eight scales of a
     // group or four token scales.

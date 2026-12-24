@@ -487,6 +487,9 @@ impl<'a> Q6kRef<'a> {
         } else {
             "scalar_repack_q6"
         };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let mut shared = (tokens.len() >= super::arm::shared::GROUPS && i8mm())
+            .then(|| super::arm::shared::Shared::<super::arm::shared::Split6>::new(tokens.len()));
         // Row groups outside so one stays cached for every token group.
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
@@ -503,17 +506,27 @@ impl<'a> Q6kRef<'a> {
                 }
                 Ok(())
             };
+            for x in tokens {
+                crate::dispatch::record(
+                    crate::gguf::Kind::Q6K,
+                    path,
+                    WIDE,
+                    x.count,
+                    self.blocks * BLOCK,
+                );
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            if let Some(shared) = &mut shared {
+                // SAFETY: `shared` exists only when NEON and I8MM were detected.
+                unsafe {
+                    shared.score(groups, tokens, batch_blocks, |g, rows| {
+                        emit(g, tokens[g].count, rows)
+                    })
+                }?;
+                continue;
+            }
             // Token groups two at a time, a last odd one alone.
             for (p, pair) in tokens.chunks(2).enumerate() {
-                for x in pair {
-                    crate::dispatch::record(
-                        crate::gguf::Kind::Q6K,
-                        path,
-                        WIDE,
-                        x.count,
-                        self.blocks * BLOCK,
-                    );
-                }
                 match pair {
                     [a, b] => {
                         let out = kernel_batch(groups, [batch_blocks(a), batch_blocks(b)]);
@@ -718,6 +731,43 @@ mod tests {
                         .unwrap();
                         assert!(seen.iter().all(|row| row.iter().all(|&k| k == 1)));
                     }
+                }
+            }
+        }
+    }
+
+    // Enough token groups for the shared split, over whole and partial strips.
+    #[test]
+    fn many_token_groups_match_scalar_to_the_bit() {
+        // The reference mode rejects repacked kernels by design.
+        if arm_reference() {
+            return;
+        }
+        for blocks in [1, 4, 6, 9] {
+            let x = tokens(blocks);
+            let stride = blocks * BLOCK;
+            let data = weights(11, blocks);
+            let want = expected(&x, &data, stride);
+            let m = Q6kMatrix::new(&data, stride).unwrap();
+            // (first token, count) of each group.
+            let spans = [(0, 4), (1, 3), (0, 1), (2, 2), (0, 4), (3, 1)];
+            for n in 1..=spans.len() {
+                let groups: Vec<_> = spans[..n]
+                    .iter()
+                    .map(|&(s, c)| Q6kTokens::new(&x[s..s + c]).unwrap())
+                    .collect();
+                for (first, count) in [(0, 11), (3, 6), (8, 3)] {
+                    let mut seen = vec![0; n];
+                    m.dot_rows(&groups, first, count, |i, g, scores| {
+                        let (s, c) = spans[g];
+                        assert_eq!(scores.len(), c);
+                        for (t, v) in scores.iter().enumerate() {
+                            assert_eq!(v.to_bits(), want[first + i][s + t]);
+                        }
+                        seen[g] += 1;
+                    })
+                    .unwrap();
+                    assert!(seen.iter().all(|&k| k == count));
                 }
             }
         }

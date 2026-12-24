@@ -78,6 +78,8 @@ const PARALLEL_VALUES: usize = 1 << 15;
 // beyond what the request needs.
 const SCREEN_ROWS: usize = 4096;
 const SCREEN_PART: usize = 16;
+/// Rows left by the first pass from which the tighter limit is worth its data.
+const SCREEN_MANY: usize = 1024;
 const SCREEN_KEEP: u64 = 256 << 20;
 /// `count` values made on the pool's threads, in order.
 fn collect_parallel<T: Send>(
@@ -218,7 +220,7 @@ pub(super) struct Reader {
     // Reused across greedy steps and released when the request ends.
     head_scratch: Vec<f32>,
     /// File offset and first pass of the output matrix, see `screened`.
-    screen: Option<(usize, quant::Q6kScreen)>,
+    screen: Option<(usize, quant::HeadScreen)>,
     /// Greedy predictions of this request that could have used `screen`.
     heads: usize,
     pub reads: usize,
@@ -638,7 +640,7 @@ impl Reader {
         self.screen = None;
     }
 
-    /// `argmax` through a cheap first pass, see `quant::Q6kScreen`. `None`
+    /// `argmax` through a cheap first pass, see `quant::HeadScreen`. `None`
     /// when the first pass does not apply or leaves too many rows.
     fn screened(
         &mut self,
@@ -646,7 +648,11 @@ impl Reader {
         s: Span,
         x: &[f32],
     ) -> Result<Option<(f32, usize)>, String> {
-        if s.kind != Kind::Q6K || s.rows < SCREEN_ROWS || x.len() != s.cols || self.ggml_repack {
+        if !matches!(s.kind, Kind::Q6K | Kind::Q8_0)
+            || s.rows < SCREEN_ROWS
+            || x.len() != s.cols
+            || self.ggml_repack
+        {
             return Ok(None);
         }
         self.heads += 1;
@@ -661,7 +667,7 @@ impl Reader {
                 .floor()
                 .max(crate::resources::WEIGHT_HEADROOM)
                 .saturating_add(SCREEN_KEEP);
-            let Some(bytes) = quant::Q6kScreen::required(s.rows, s.stride) else {
+            let Some(bytes) = quant::HeadScreen::required(s.kind, s.rows, s.stride) else {
                 return Ok(None);
             };
             if crate::resources::available_memory()
@@ -678,7 +684,7 @@ impl Reader {
         self.screen = None;
         let built = self
             .held_rows(s)
-            .and_then(|rows| quant::Q6kScreen::new_with(rows, s.stride, pool).ok());
+            .and_then(|rows| quant::HeadScreen::new_with(s.kind, rows, s.stride, pool).ok());
         self.screen = built.map(|screen| (s.start, screen));
     }
 
@@ -705,7 +711,7 @@ impl Reader {
         let (Some((_, screen)), Some(data)) = (&self.screen, self.held_rows(s)) else {
             return Ok(None);
         };
-        let packed = quant::PackedK::new(x)?;
+        let packed = quant::HeadActivation::new(s.kind, x)?;
         let Some(token) = screen.token(&packed) else {
             return Ok(None);
         };
@@ -713,25 +719,16 @@ impl Reader {
         let chunk = s
             .rows
             .div_ceil(pool.threads() * super::pool::PARTS)
-            .next_multiple_of(quant::Q6kScreen::ROWS);
+            .next_multiple_of(quant::HeadScreen::ROWS);
         pool.for_chunks(parallel, estimates, chunk, |i, part| {
             screen
                 .estimate(&token, i * chunk, part)
                 .map_err(String::from)
         })?;
         let exact = |row: usize| -> Result<f32, String> {
-            let mut score = f32::NAN;
             packed
-                .dot_rows(
-                    s.kind,
-                    &data[row * s.stride..][..s.stride],
-                    s.stride,
-                    |_, v| {
-                        score = v;
-                    },
-                )
-                .map_err(String::from)?;
-            Ok(score)
+                .score(&data[row * s.stride..][..s.stride])
+                .map_err(String::from)
         };
         let mut first = 0;
         for (i, &estimate) in estimates.iter().enumerate() {
@@ -744,9 +741,11 @@ impl Reader {
         let limit = s.rows / SCREEN_PART;
         let mut left: Vec<(u32, f32)> = screen
             .reaching(&token, estimates, least)
-            .take(limit + 1)
             .map(|row| (row as u32, 0.))
             .collect();
+        if left.len() > SCREEN_MANY {
+            screen.refine(data, &token, estimates, least, pool, &mut left)?;
+        }
         if left.len() > limit {
             return Ok(None);
         }
@@ -3130,7 +3129,12 @@ mod tests {
     /// for any thread count.
     #[test]
     fn a_screened_head_returns_the_winner_of_a_full_pass() {
-        let (s, mut data) = split_span(Kind::Q6K);
+        for kind in [Kind::Q6K, Kind::Q8_0] {
+            screened_head_matches(kind);
+        }
+    }
+    fn screened_head_matches(kind: Kind) {
+        let (s, mut data) = split_span(kind);
         let pool = |threads| {
             Pool::new(Parallelism {
                 threads,
@@ -3178,7 +3182,7 @@ mod tests {
             }
         }
         // Inputs along a row separate it from the others.
-        assert!(used >= 18, "{used}");
+        assert!(used >= 18, "{kind:?} {used}");
         reader.discard_resident();
         assert_eq!(reader.screen_bytes(), 0);
     }
