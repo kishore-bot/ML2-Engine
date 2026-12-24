@@ -668,7 +668,7 @@ impl Session {
             .map(|ms| ms * 1_000_000);
         let mut hint = None;
         let mut tried_hint = false;
-        // Prompt-lookup drafting needs exact KV rollback and greedy decoding.
+        // Prompt-lookup drafting needs exact rollback and greedy decoding.
         let spec = if FIXED || !ctx.can_rewind() {
             0
         } else {
@@ -677,8 +677,11 @@ impl Session {
         let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
         // Calibrated costs when this device was measured, else the defaults.
-        let mut drafter =
-            speculate::Drafter::with_costs(self.tuning.costs().unwrap_or_default());
+        let mut drafter = speculate::Drafter::with_costs(
+            self.tuning
+                .costs()
+                .unwrap_or_else(|| speculate::Costs::built_in(arm_isa::capabilities().i8mm)),
+        );
         let stats = spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some());
         // Time and number of plain steps, then of passes by tiles of four rows.
         let mut spent = [(Duration::ZERO, 0u32); 5];

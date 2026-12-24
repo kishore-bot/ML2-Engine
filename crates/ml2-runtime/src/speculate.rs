@@ -44,11 +44,23 @@ pub fn accepted(drafts: &[i32], predictions: &[usize]) -> usize {
         .count()
 }
 
-/// The longest earlier occurrence of the final tokens, the latest among
-/// equals: the index after it and its length, at most `LONGEST`.
-fn lookup(history: &[i32]) -> Option<(usize, usize)> {
+/// An earlier occurrence of the final tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Match {
+    /// The index after it.
+    from: usize,
+    /// Its length, at most `LONGEST`.
+    len: usize,
+    /// Whether all occurrences this long go on with the same token. They do
+    /// not where the text makes a choice, such as a name out of a list.
+    agree: bool,
+}
+
+/// The longest earlier occurrence, the latest among equals.
+fn lookup(history: &[i32]) -> Option<Match> {
     let (&last, before) = history.split_last()?;
     let mut best = (0, 1);
+    let mut agree = true;
     for (i, _) in before.iter().enumerate().rev().filter(|&(_, &t)| t == last) {
         let len = 1 + before[..i]
             .iter()
@@ -59,12 +71,21 @@ fn lookup(history: &[i32]) -> Option<(usize, usize)> {
             .count();
         if len > best.1 {
             best = (i + 1, len);
+            agree = true;
+        }
+        if len == best.1 {
+            agree &= history[i + 1] == history[best.0];
+            // Long enough to trust the latest one.
             if len == LONGEST {
                 break;
             }
         }
     }
-    (best.1 > 1).then_some(best)
+    (best.1 > 1).then_some(Match {
+        from: best.0,
+        len: best.1,
+        agree,
+    })
 }
 
 /// Tile counts a verify pass can span: one more row than `MAX_DRAFT` fills four.
@@ -80,17 +101,32 @@ pub struct Costs {
 }
 
 impl Default for Costs {
-    /// The constants used before any device measurement.
+    /// The constants used before any device measurement, without I8MM.
     fn default() -> Self {
-        let mut tiles = [0.; TILES + 1];
-        for (t, cost) in tiles.iter_mut().enumerate().skip(1) {
-            *cost = 0.4 + 1.45 * t as f32;
-        }
-        Self { tiles }
+        Self::linear(0.4, 1.45)
     }
 }
 
 impl Costs {
+    fn linear(base: f32, tile: f32) -> Self {
+        let mut tiles = [0.; TILES + 1];
+        for (t, cost) in tiles.iter_mut().enumerate().skip(1) {
+            *cost = base + tile * t as f32;
+        }
+        Self { tiles }
+    }
+
+    /// The constants for this processor. The I8MM kernels compute a tile in
+    /// less time: 1.6, 2.9, 4.3 and 5.5 steps on a Snapdragon 7+ Gen 3 with an
+    /// LFM2 700M Q4_K_M file.
+    pub fn built_in(i8mm: bool) -> Self {
+        if i8mm {
+            Self::linear(0.3, 1.3)
+        } else {
+            Self::default()
+        }
+    }
+
     /// Build from measured ratios: `ratios[t - 1]` is one verify pass over `t`
     /// tiles divided by one single-token decode step. None unless every ratio
     /// is finite and positive.
@@ -141,7 +177,8 @@ impl Default for Drafter {
     fn default() -> Self {
         Self {
             costs: Costs::default(),
-            rates: [0.25, 0.4, 0.6, 0.8, 0.95],
+            // About what matches that agree reached in recorded replies.
+            rates: [0.3, 0.45, 0.6, 0.75, 0.95],
             len: 0,
             guess: None,
             watched: 0,
@@ -169,7 +206,7 @@ impl Drafter {
     /// `record`.
     pub fn draft(&mut self, history: &[i32], max: usize) -> Vec<i32> {
         self.guess = None;
-        let Some((from, len)) = lookup(history) else {
+        let Some(Match { from, len, agree }) = lookup(history) else {
             return Vec::new();
         };
         self.len = len;
@@ -185,7 +222,8 @@ impl Drafter {
                 }
             }
         }
-        if best == 0 {
+        // In recorded replies fewer than one in four of such guesses was right.
+        if best == 0 || !agree {
             self.guess = Some(history[from]);
             return Vec::new();
         }
@@ -237,17 +275,46 @@ mod tests {
     #[test]
     fn the_longest_then_latest_match_wins() {
         // [1,2,3] occurs at 0 and at 4, [2,3] also at 8.
+        let found = |h: &[i32]| lookup(h).map(|m| (m.from, m.len));
         let h = [1, 2, 3, 9, 1, 2, 3, 7, 2, 3, 5, 1, 2, 3];
-        assert_eq!(lookup(&h), Some((7, 3)));
-        assert_eq!(lookup(&[4, 5, 6, 7, 3, 4, 5]), Some((2, 2)));
+        assert_eq!(found(&h), Some((7, 3)));
+        assert_eq!(found(&[4, 5, 6, 7, 3, 4, 5]), Some((2, 2)));
         assert_eq!(lookup(&[1, 2, 3, 4, 5]), None);
         // One equal token is no match, and the suffix never matches itself.
         assert_eq!(lookup(&[1, 7, 2, 7]), None);
         assert_eq!(lookup(&[7]), None);
         assert_eq!(lookup(&[]), None);
         let long: Vec<i32> = (0..40).chain(0..40).collect();
-        assert_eq!(lookup(&long), Some((40, LONGEST)));
-        assert_eq!(lookup(&[3; 30]), Some((29, LONGEST)));
+        assert_eq!(found(&long), Some((40, LONGEST)));
+        assert_eq!(found(&[3; 30]), Some((29, LONGEST)));
+    }
+
+    #[test]
+    fn matches_that_disagree_are_not_drafted() {
+        let agree = |h: &[i32]| lookup(h).unwrap().agree;
+        assert!(!agree(&[1, 2, 3, 9, 1, 2, 3, 7, 1, 2, 3]));
+        assert!(!agree(&[
+            1, 2, 3, 7, 5, 1, 2, 3, 9, 6, 1, 2, 3, 7, 4, 1, 2, 3
+        ]));
+        assert!(agree(&[1, 2, 3, 7, 5, 1, 2, 3, 7, 4, 1, 2, 3]));
+        // Shorter occurrences have no say.
+        assert!(agree(&[2, 3, 9, 1, 2, 3, 7, 1, 2, 3]));
+
+        let costs = Costs::built_in(true);
+        // A list of names behind the same words, each with its own text.
+        let words = [1, 2, 3, 4, 5, 6];
+        let list = |names: [i32; 3]| -> Vec<i32> {
+            let mut h = Vec::new();
+            for name in names {
+                h.extend(words);
+                h.extend([name, 30, 31, 32]);
+            }
+            h.extend(words);
+            h
+        };
+        let drafts = |h: &[i32]| Drafter::with_costs(costs).draft(h, MAX_DRAFT);
+        assert!(drafts(&list([20, 21, 22])).is_empty());
+        assert_eq!(drafts(&list([20, 20, 20]))[..3], [20, 30, 31]);
     }
 
     #[test]

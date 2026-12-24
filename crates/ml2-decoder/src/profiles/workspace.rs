@@ -6,6 +6,11 @@ pub(super) struct BatchWorkspace {
     pub z: Vec<Vec<f32>>,
     pub scratch: Workspace,
     pub memory: MemorySample,
+    /// Whether the next pass fills `trail`.
+    pub keep_trail: bool,
+    /// For each convolution layer its two saved rows before the pass and the
+    /// row every position added. Neighbors are the state after a position.
+    pub trail: Vec<f32>,
 }
 
 impl BatchWorkspace {

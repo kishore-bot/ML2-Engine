@@ -933,7 +933,15 @@ impl Model {
             self.plan.kv_rows,
             self.head,
         );
-        let BatchWorkspace { x, z, scratch, .. } = workspace;
+        let BatchWorkspace {
+            x,
+            z,
+            scratch,
+            keep_trail,
+            trail,
+            ..
+        } = workspace;
+        trail.clear();
         let start = self.reader.timer.start();
         for (&id, row) in ids.iter().zip(x.iter_mut()) {
             self.reader
@@ -983,8 +991,15 @@ impl Model {
                         audit::row(i, "conv_input", &projected[ids.len() - 1])?;
                     }
                     let kernel = self.tensor(kernel)?;
+                    if *keep_trail {
+                        trail.extend_from_slice(old);
+                        trail.extend_from_slice(last);
+                    }
                     for (row, abc) in z.iter_mut().zip(projected) {
                         kernels::conv3(abc, &kernel, old, last, row)?;
+                        if *keep_trail {
+                            trail.extend_from_slice(last);
+                        }
                     }
                     if first < ids.len() {
                         self.residual(output, &z[first..], &mut x[first..])?;
@@ -1158,7 +1173,8 @@ impl Model {
         for layer in &self.plan.blocks {
             let mixing = match layer.mixer {
                 Mixer::Convolution { .. } => {
-                    state += 2 * width * 4;
+                    // The state, and the trail of the longest pass that keeps one.
+                    state += (2 + 2 + request::UNDO_ROWS as u128) * width * 4;
                     width
                 }
                 Mixer::Attention(a) => {
