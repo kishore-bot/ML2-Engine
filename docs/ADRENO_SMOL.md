@@ -1,4 +1,6 @@
-# SmolLM2 on Adreno 810
+# SmolLM2 on Adreno
+
+The same graph also passed on the Adreno 732 of a Xiaomi Pad 7 on 25 December 2026: the same 12 tokens, 17,604 dispatches, and a largest relative L2 error of 0.0000033 over 480 residual and 12 logit vectors. The rest of this page describes the first run, on the Adreno 810.
 
 On 17 December 2026 the Nothing Phone (3a) Pro executed the complete SmolLM2 135M Instruct forward graph through KGSL. This is an opt-in Android ARM64 shell experiment. The default engine stays on CPU. The [device report](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/measurements/sm7635-1217/adreno-smol.json) includes binary and checkpoint hashes, generated IDs, times, temperature and verification results. The [KGSL notes](ADRENO_RUNTIME.md) identify the tested phone, firmware and earlier shader diagnostics.
 

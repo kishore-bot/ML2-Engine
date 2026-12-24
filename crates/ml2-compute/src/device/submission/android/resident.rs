@@ -1,4 +1,4 @@
-//! Synchronous, single-request SM7635 compute session. Upload once, then
+//! Synchronous, single-request compute session for a known chip. Upload once, then
 //! publish one immutable command batch per layer or output-head panel.
 use super::*;
 use crate::kernel::a8xx::inference::smol::{bind, build};
@@ -35,6 +35,7 @@ impl Mapping {
 
 struct Session<'a> {
     driver: &'a Kgsl,
+    generation: Generation,
     ctx: u32,
     ib: Allocation,
     out: Allocation,
@@ -90,6 +91,7 @@ impl Session<'_> {
             let mut constants = entry.constants;
             bind(op, self.out.gpu, self.len, &mut constants).map_err(|_| invalid())?;
             self.words.extend(shader::commands(
+                self.generation,
                 self.ib.gpu + entry.offset,
                 entry.units,
                 constants,
@@ -143,7 +145,7 @@ pub(crate) fn run_smol(
     trace: bool,
 ) -> std::result::Result<Run, String> {
     let d = open().map_err(|e| format!("{e:?}"))?;
-    admit(d.identity(), Reach::Shaders).map_err(|_| "unsupported Adreno identity")?;
+    let (_, generation) = admit(d.identity()).map_err(|_| "unsupported Adreno identity")?;
     let size = (model.bytes() as u64).next_multiple_of(d.page);
     if size > 560 * 1024 * 1024 || size == 0 {
         return Err("arena exceeds budget".into());
@@ -165,6 +167,7 @@ pub(crate) fn run_smol(
             }
             let mut session = Session {
                 driver: &d,
+                generation,
                 ctx,
                 ib,
                 out,

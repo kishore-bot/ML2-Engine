@@ -203,20 +203,20 @@ fn submission_orders_visibility_and_release() {
 }
 
 #[test]
-fn an_a7xx_chip_gets_the_marker_and_never_a_shader() {
+fn an_unknown_chip_never_gets_past_its_identity() {
     let fake = |chip| Fake {
         chip: Some(chip),
         ..Default::default()
     };
-    assert_eq!(
-        run(&fake(ADRENO_732), None).map(|s| s.chip_id),
-        Ok(ADRENO_732)
-    );
+    for chip in [ADRENO_732, ADRENO_810] {
+        assert_eq!(run(&fake(chip), None).map(|s| s.chip_id), Ok(chip));
+    }
     for (chip, kernel) in [
-        (ADRENO_732, Some(ShaderCheck::Vector)),
-        (ADRENO_732, Some(ShaderCheck::Attention)),
         (ADRENO_732 + 1, None),
         (ADRENO_810 + 1, None),
+        // Adreno X1-45, the next ID in Mesa's table.
+        (0x4303_0c00, Some(ShaderCheck::Vector)),
+        (0x4405_0000, Some(ShaderCheck::Attention)),
     ] {
         let d = fake(chip);
         assert_eq!(run(&d, kernel), Err(error(Stage::Identity, 0)));
@@ -225,7 +225,7 @@ fn an_a7xx_chip_gets_the_marker_and_never_a_shader() {
 }
 
 #[test]
-fn only_the_verified_driver_and_chip_reach_the_shaders() {
+fn a_known_chip_picks_its_generation_and_needs_the_known_driver() {
     let identity = |chip_id, compatibility| Identity {
         info: Ok(DeviceInfo {
             device_id: 1,
@@ -234,21 +234,16 @@ fn only_the_verified_driver_and_chip_reach_the_shaders() {
         compatibility,
     };
     let refused = |errno| Err(error(Stage::Identity, errno));
-    let driver = Ok([3, 14, 3, 1]);
-    assert_eq!(
-        admit(identity(ADRENO_810, driver), Reach::Shaders),
-        Ok(ADRENO_810)
-    );
-    assert_eq!(
-        admit(identity(ADRENO_732, driver), Reach::Shaders),
-        refused(0)
-    );
-    for chip in [ADRENO_810, ADRENO_732] {
+    for (chip, generation) in [
+        (ADRENO_732, Generation::A7xx),
+        (ADRENO_810, Generation::A8xx),
+    ] {
         assert_eq!(
-            admit(identity(chip, Ok([3, 15, 3, 1])), Reach::Marker),
-            refused(0)
+            admit(identity(chip, Ok([3, 14, 3, 1]))),
+            Ok((chip, generation))
         );
-        assert_eq!(admit(identity(chip, Err(13)), Reach::Marker), refused(13));
+        assert_eq!(admit(identity(chip, Ok([3, 15, 3, 1]))), refused(0));
+        assert_eq!(admit(identity(chip, Err(13))), refused(13));
     }
 }
 

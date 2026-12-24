@@ -1,4 +1,4 @@
-//! Closed A810 diagnostic. The IB and shader occupy disjoint subranges of
+//! Closed A732 and A810 diagnostic. The IB and shader occupy disjoint subranges of
 //! a GPU-read-only allocation. Only a second private page is GPU-writable.
 use super::*;
 use crate::kernel::Kernel;
@@ -9,6 +9,8 @@ const L: usize = 64;
 const R: usize = 192;
 const O: usize = 320;
 const WORDS: usize = 1024;
+// Mesa saw hangs when 128 units of 128 bytes are loaded ahead on an A7xx chip.
+const PRELOAD: u32 = 127;
 
 pub(super) struct Test {
     pub input: Vec<u32>,
@@ -83,16 +85,30 @@ fn packet(code: &mut Vec<u32>, opcode: u32, payload: &[u32]) {
 }
 
 // One or two 64-lane workgroups, no GMEM, private memory, textures or descriptors.
-// A8xx shader register definitions and PM4 references in docs/ADRENO_RUNTIME.md.
-pub(super) fn commands(shader: u64, units: u32, constants: [u32; 12], groups: u32) -> Vec<u32> {
+// Shader register definitions and PM4 references in docs/ADRENO_RUNTIME.md.
+pub(super) fn commands(
+    generation: Generation,
+    shader: u64,
+    units: u32,
+    constants: [u32; 12],
+    groups: u32,
+) -> Vec<u32> {
     let (lo, hi) = (shader as u32, (shader >> 32) as u32);
     let mut c = Vec::new();
     packet(&mut c, 0x17, &[1 | (1 << 27)]); // BR only, concurrent binning off
+    if generation == Generation::A7xx {
+        packet(&mut c, 0x46, &[0x33]); // CACHE_INVALIDATE7, CPU writes since
+        // State another process may have left behind.
+        register(&mut c, 0xab02, &[0]); // SP_HLSQ_MODE_CNTL, no shared constants
+        register(&mut c, 0xa9be, &[0]); // SP_CS_HYSTERESIS
+        register(&mut c, 0xa9c5, &[0]); // SP_CS_VGS_CNTL
+    }
     register(&mut c, 0xab00, &[5]); // SP_MODE_CNTL
     register(&mut c, 0xab1f, &[0x3f]); // SP_UPDATE_CNTL
     register(&mut c, 0xa9cd, &[0x101]); // four vec4 constant slots
     register(&mut c, 0xa9bb, &[0x100, units]); // CS_CONFIG, INSTR_SIZE
-    // Merged registers. Reserve six full vec4 registers and one branch.
+    // Merged registers. Reserve six full vec4 registers, r0 to r5, and one
+    // branch. The encoder uses scalar slots up to 21.
     register(
         &mut c,
         0xa9b0,
@@ -111,7 +127,11 @@ pub(super) fn commands(shader: u64, units: u32, constants: [u32; 12], groups: u3
     // CP_LOAD_STATE6_FRAG. Instructions in 128-byte units, constants
     // inline in groups of four words.
     let block = 0xd << 18;
-    packet(&mut c, 0x34, &[block | (2 << 16) | (units << 22), lo, hi]);
+    packet(
+        &mut c,
+        0x34,
+        &[block | (2 << 16) | (units.min(PRELOAD) << 22), lo, hi],
+    );
     let mut state = vec![block | (1 << 14) | (3 << 22), 0, 0];
     state.extend(constants);
     packet(&mut c, 0x34, &state);
@@ -125,7 +145,12 @@ pub(super) fn commands(shader: u64, units: u32, constants: [u32; 12], groups: u3
     c
 }
 
-pub(super) fn prepare(kind: ShaderCheck, ib: Allocation, out: Allocation) -> Result<Test> {
+pub(super) fn prepare(
+    generation: Generation,
+    kind: ShaderCheck,
+    ib: Allocation,
+    out: Allocation,
+) -> Result<Test> {
     let invalid = || error(Stage::Submit, 0);
     if out.size < 4096
         || ib.size < 4096
@@ -165,9 +190,9 @@ pub(super) fn prepare(kind: ShaderCheck, ib: Allocation, out: Allocation) -> Res
             let layout = Layout::new(n as u32, view(L), view(R), view(O)).map_err(|_| invalid())?;
             constants[..8].copy_from_slice(layout.constants());
             let image = kernel.emit_a8xx().map_err(|_| invalid())?;
-            return pack(ib, input, words, 0., &[(image, constants)]);
+            return pack(generation, ib, input, words, 0., &[(image, constants)]);
         }
-        ShaderCheck::Attention => return attention(ib, out, input),
+        ShaderCheck::Attention => return attention(generation, ib, out, input),
         ShaderCheck::Residual | ShaderCheck::Gate | ShaderCheck::Tail => {
             let n = if kind == ShaderCheck::Tail { 63 } else { 64 };
             let is_mul = kind == ShaderCheck::Gate;
@@ -233,6 +258,7 @@ pub(super) fn prepare(kind: ShaderCheck, ib: Allocation, out: Allocation) -> Res
         }
     };
     pack(
+        generation,
         ib,
         input,
         expected.into_iter().map(f32::to_bits).collect(),
@@ -242,6 +268,7 @@ pub(super) fn prepare(kind: ShaderCheck, ib: Allocation, out: Allocation) -> Res
 }
 
 fn pack(
+    generation: Generation,
     ib: Allocation,
     input: Vec<u32>,
     expected: Vec<u32>,
@@ -263,6 +290,7 @@ fn pack(
             return Err(invalid());
         }
         stream.extend(commands(
+            generation,
             ib.gpu + base as u64,
             (bytes.len() / 128) as u32,
             *constants,
@@ -293,7 +321,12 @@ fn pack(
 
 // One query, four visible keys and four channels. All three results stay
 // on the private data page. The CPU reference only verifies final readback.
-fn attention(ib: Allocation, out: Allocation, mut input: Vec<u32>) -> Result<Test> {
+fn attention(
+    generation: Generation,
+    ib: Allocation,
+    out: Allocation,
+    mut input: Vec<u32>,
+) -> Result<Test> {
     let query = [0.25f32, -1., 2., 0.5];
     let mut scores = [0f32; 4];
     let mut values = [[0f32; 4]; 4];
@@ -345,14 +378,14 @@ fn attention(ib: Allocation, out: Allocation, mut input: Vec<u32>) -> Result<Tes
         .chain(result)
         .map(f32::to_bits)
         .collect();
-    pack(ib, input, reference, 1e-5, &programs)
+    pack(generation, ib, input, reference, 1e-5, &programs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fixture(kind: ShaderCheck) -> Test {
+    fn fixture(generation: Generation, kind: ShaderCheck) -> Test {
         let ib = Allocation {
             size: 4096,
             gpu: 0x1_0000_2000,
@@ -364,13 +397,13 @@ mod tests {
             gpu: 0x2_0000_3000,
             ..Default::default()
         };
-        prepare(kind, ib, data).unwrap()
+        prepare(generation, kind, ib, data).unwrap()
     }
 
     #[test]
     fn commands_end_before_images_and_dispatch_once_per_image() {
         use ShaderCheck::*;
-        for kind in [
+        for (generation, kind) in [
             Vector,
             VectorTail,
             VectorGroups,
@@ -381,8 +414,12 @@ mod tests {
             Softmax,
             RmsNorm,
             Attention,
-        ] {
-            let t = fixture(kind);
+        ]
+        .into_iter()
+        .flat_map(|kind| [(Generation::A7xx, kind), (Generation::A8xx, kind)])
+        {
+            let t = fixture(generation, kind);
+            let mut state = vec![];
             let mut cmd = &t.code[..t.command_bytes as usize / 4];
             let stages = if kind == Attention { 3 } else { 1 };
             let groups = if kind == VectorGroups { 2 } else { 1 };
@@ -404,8 +441,12 @@ mod tests {
                     assert_eq!(((h >> 8) & 0xfffff).count_ones() % 2, 1);
                     assert!(
                         (0xa9b0..=0xa9df).contains(&id) && id + count <= 0xa9e0
-                            || matches!((id, count), (0xab00 | 0xab1f, 1))
+                            || matches!((id, count), (0xab00 | 0xab02 | 0xab1f, 1))
                     );
+                    if matches!(id, 0xab02 | 0xa9be | 0xa9c5) {
+                        assert_eq!(data, [0]);
+                        state.push(id);
+                    }
                     if id == 0xa9b0 {
                         assert_eq!(&data[4..], &[0x2000 + image_offset as u32, 1]);
                     }
@@ -443,13 +484,25 @@ mod tests {
                             }
                             loads += 1;
                         }
-                        0x17 | 0x65 | 0x26 | 0x46 => (),
+                        0x46 if data == [0x33] => state.push(0x33),
+                        0x46 => assert_eq!(data, [0x32]),
+                        0x17 | 0x65 | 0x26 => (),
                         _ => panic!("unexpected opcode"),
                     }
                 }
             }
             assert_eq!((loads, launches), (stages * 2, stages));
             assert_eq!(image_offset, t.code.len() * 4);
+            // An A7xx launch sets what the last user of the GPU may have left.
+            let clean = [0x33, 0xab02, 0xa9be, 0xa9c5].repeat(stages);
+            assert_eq!(
+                state,
+                if generation == Generation::A7xx {
+                    clean
+                } else {
+                    vec![]
+                }
+            );
         }
     }
 
@@ -461,7 +514,7 @@ mod tests {
             ShaderCheck::VectorTail,
             ShaderCheck::Attention,
         ] {
-            let t = fixture(kind);
+            let t = fixture(Generation::A7xx, kind);
             let mut data = t.input.clone();
             for (i, value) in t.expected.iter().enumerate() {
                 data[O + i] = *value;
