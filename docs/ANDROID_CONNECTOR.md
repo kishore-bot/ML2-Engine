@@ -2,11 +2,21 @@
 
 The [Kotlin connector](../native/android/Ml2Model.kt) uses [C++26 JNI](../native/android/jni.cpp) and the [Rust session ABI](../include/ml2.h). The caller supplies the model path, settings, polling loop and lifecycle. The connector has no Android framework dependency.
 
+## Install
+
+~~~kotlin
+implementation("io.github.kishore-bot:ml2:0.2.0")
+~~~
+
+The package needs Android 11 (API 30) and an ARM64 device. It includes the shrinking rule, so you can skip the build below.
+
 ## Build
 
 On Linux or WSL, install the Rust `aarch64-linux-android` target and set `ANDROID_NDK` to the Linux NDK r30 directory (30.0.16248370) and `KOTLIN_HOME` to the kotlinc directory. Run `bash native/android/build.sh` from the repository root. The tested compiler pair is JDK 21 and Kotlin 2.4.0.
 
 Add `target/connector/ml2.jar` to the JVM classpath with a compatible Kotlin standard library. Package `target/connector/libml2_jni.so` under `arm64-v8a` for Android API 30 or higher. If shrinking code, preserve JNI names with `-keep class dev.ml2.Native { *; }`.
+
+To make the Maven package, run `build.sh` and then `gradle -p native/android publishAllPublicationsToBuildRepository` with Gradle 9.9 and the Android SDK. The result is in `native/android/build/maven`. `-Pml2Library=PATH` packs a library from another folder.
 
 ## Stream one generation
 

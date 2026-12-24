@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://central.sonatype.com/artifact/io.github.kishore-bot/ml2"><img src="https://img.shields.io/badge/Maven%20Central-0.2.0-0369a1?style=for-the-badge&logo=apachemaven&logoColor=white" alt="Maven Central 0.2.0"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-2563eb?style=for-the-badge" alt="Version 0.2.0"></a>
   <img src="https://img.shields.io/badge/Android-ARM64-15803d?style=for-the-badge&logo=android&logoColor=white" alt="Platform: Android ARM64">
   <img src="https://img.shields.io/badge/Rust-1.100%2B-c2410c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.100 or later">
@@ -96,11 +97,24 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 
 ## 📱 Use it in an app
 
+<p align="center">
+  <img src="docs/assets/install.svg" alt="One line to install, a 1.7 MB package, Android 11 or later on ARM64, with a Kotlin interface" width="100%">
+</p>
+
+**📦 Add ML2 from Maven Central** in `build.gradle.kts`:
+
+~~~kotlin
+implementation("io.github.kishore-bot:ml2:0.2.0")
+~~~
+
+🧠 **Bring a model.** Your app supplies the GGUF file. Q4_K_M files are the fastest.<br>
+💬 **Stream a reply.** Copy the [Kotlin example](docs/ANDROID_CONNECTOR.md#stream-one-generation).
+
 | Interface | Start here |
 |---|---|
-| Kotlin | [Connector guide](docs/ANDROID_CONNECTOR.md), built with `bash native/android/build.sh` |
-| C and C++ | [C interface guide](docs/C_API.md) and [ml2.h](include/ml2.h) |
-| Rust | `ml2_runtime::Session`, with examples in the [session tests](crates/ml2-runtime/tests/session.rs) |
+| 💜 Kotlin | [Connector guide](docs/ANDROID_CONNECTOR.md) |
+| 💙 C and C++ | [C interface guide](docs/C_API.md) and [ml2.h](include/ml2.h) |
+| 🦀 Rust | `ml2_runtime::Session`, with examples in the [session tests](crates/ml2-runtime/tests/session.rs) |
 
 ## 🧠 Supported models
 
