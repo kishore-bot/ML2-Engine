@@ -1,4 +1,5 @@
-//! Experimental A8xx offline encoder. No KGSL submission or CPU execution API.
+//! Experimental offline encoder for A8xx, whose instructions here are the same
+//! on A7xx. No KGSL submission or CPU execution API.
 //! Layout sources and assumed dispatch state are recorded in docs/ADRENO_RUNTIME.md.
 use super::{CompileError, Input, Instruction, Kernel};
 use std::ops::Range;

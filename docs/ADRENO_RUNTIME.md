@@ -2,7 +2,7 @@
 
 **Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. The [SmolLM2 GPU experiment](ADRENO_SMOL.md) ran all 30 layers on the phone. Automatic routing remains on CPU.
 
-**Second chip on 2026-12-20** — The marker also passed in 3 of 3 shell runs on the Adreno 732 of a Xiaomi Pad 7, chip ID `0x43030B00`, KGSL `[3,14,3,1]`. The 732 is an A7xx chip and the shaders here are A8xx code, so every shader and model run is refused on it. The Adreno 810 has not been run again since this check was added.
+**Second chip on 2026-12-25** — The Adreno 732 of a Xiaomi Pad 7 runs the same shaders. It reports chip ID `0x43030B00` and KGSL `[3,14,3,1]`, and Mesa lists it as a second generation A7xx part. All ten shader checks passed, also in 20 further rounds while the screen was animating. The SmolLM2 graph gave the same 12 tokens as on the Adreno 810, with a largest relative L2 error of 0.0000033 against the CPU. The instructions used here are encoded the same way on A7xx and A8xx. The engine reads the chip ID and picks the state around a dispatch by generation. The commands for the Adreno 810 are unchanged, and it has not been run again since. Models still run on the CPU: no quantized GPU kernel exists yet.
 
 ## Check device access from the connector
 
@@ -26,7 +26,7 @@ In C, initialize `ml2_gpu_probe probe = { .size = sizeof(probe), .version = ML2_
 
 The [Rust diagnostic](../crates/ml2-compute/src/device/submission.rs) and [Android binding](../crates/ml2-compute/src/device/submission/android.rs) implement a fixed marker and a separate set of closed shader diagnostics. Neither accepts a command stream or GPU address from the caller. The normal model path and read-only probe never invoke it. The legacy OpenCL backend, feature flag, device tests and build commands have been removed.
 
-1. Open the character device for reading and writing. Check both properties on that descriptor. Accept two raw chip IDs: `0x43030B00` for the marker only, and `0x44010000` for the marker and the shaders. The second comes from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. Both tested devices reported these exact identities. A display label alone cannot enable the test.
+1. Open the character device for reading and writing. Check both properties on that descriptor. Accept two raw chip IDs: `0x43030B00` (A7xx) and `0x44010000` (A8xx). Every other chip is refused, including related ones. The second comes from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. Both tested devices reported these exact identities. A display label alone cannot enable the test.
 2. Allocate a writable result page and a GPU-read-only command page with [GPUMEM_ALLOC_ID](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c). Use the actual CPU page size and each returned mapping footprint. Reject unexpected cache modes, sizes, repeated IDs and aliases before the second mapping. A repeated allocation ID is released once.
 3. Create a context and check the returned preamble, no-GMEM and per-context timestamp flags before submission. Submit a 16-byte [PM4 type 7 packet](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_pm4types.h) using KGSL GPU_COMMAND. The [Gen8 memory write](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_ringbuffer.c) targets the second word of the result page. Wait for the returned timestamp with a 2,000 ms timeout. No command is retried on failure.
 4. Require the expected word and all three guard words. Detach the context before releasing mappings and allocations. Driver cleanup may take longer than the wait. Failed cleanup prevents success. If both completion and context teardown are uncertain, leave allocation teardown to the driver.
@@ -50,17 +50,37 @@ cc="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android
 "$cc" -std=c23 -fsyntax-only -Wall -Werror -I target/phase64-arm native/abi/check_kgsl.c
 ~~~
 
-## Closed A810 shader diagnostic
+## Closed shader diagnostic
 
 The [final phone transcript](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/docs/measurements/sm7635-1217/kgsl.txt) records two complete passes of ten fixed shader checks. All output and guard checks passed, including 127 elements across two workgroups. Each operation created a new KGSL context, so timestamp 1 is local to each check. These diagnostic runs are separate from the subsequent full-model test.
 
 The first hardware test failed at readback. An instrumented build found 3 correct results, 61 untouched outputs and no changes outside the output. The encoder and simulator had both put the group ID in per-lane register `r1.x`. We changed the device configuration and instruction input to shared slot 192, following the [workgroup ID lowering](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3_compiler_nir.c) and [register layout](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/ir3/ir3.h). The simulator now poisons the old location, and the packet and XML checks independently require slot 192.
 
-The [example](../crates/ml2-compute/examples/kgsl_shader.rs) accepts a single kernel name. Its [command builder](../crates/ml2-compute/src/device/submission/shader.rs) puts generated instructions and commands in disjoint regions of a GPU-read-only page. One private data page holds deterministic inputs, outputs and guard words. The caller cannot pass addresses, binaries, dimensions or command packets. Each launch uses one or two 64-lane workgroups and the marker's timestamp deadline, and needs the Adreno 810. Every expected output must be written. Changes to input or guard words fail the check.
+The [example](../crates/ml2-compute/examples/kgsl_shader.rs) accepts a single kernel name. Its [command builder](../crates/ml2-compute/src/device/submission/shader.rs) puts generated instructions and commands in disjoint regions of a GPU-read-only page. One private data page holds deterministic inputs, outputs and guard words. The caller cannot pass addresses, binaries, dimensions or command packets. Each launch uses one or two 64-lane workgroups and the marker's timestamp deadline, and needs an Adreno 732 or 810. Every expected output must be written. Changes to input or guard words fail the check.
 
 The implementation uses public [register definitions](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/registers/adreno/a6xx.xml), [PM4 fields](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/registers/adreno/adreno_pm4.xml), [compute dispatch examples](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/computerator/a6xx.cc) and [special-function encodings](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/isa/ir3-cat4.xml). These sources are references only. The runtime links no graphics library.
 
 Build with `bash scripts/verify-arm-phone.sh`. Use `./kgsl_shader vector` on the supported device after the marker succeeds. Check each stage separately and stop at the first error. The sequence is `vector`, `vector-tail`, `vector-groups`, `residual`, `tail`, `gate`, `matvec`, `rms`, `softmax`, `attention`. The vector cases use the integer interpreter as the oracle, including overflow and a 63-element tail. The four-column FP32 attention check issues scaled key/query multiplication, stable softmax and a transposed value projection. The three dispatches share one private data page and return all intermediate results for inspection. RMSNorm, softmax and attention allow absolute error up to 1e-5. The other checks require exact bits.
+
+## What differs on A7xx
+
+| State | A7xx | A8xx |
+|---|---|---|
+| Before each launch | `CACHE_INVALIDATE7`, and zero in `0xAB02` (shared constants), `0xA9BE` (hysteresis) and `0xA9C5`, which another process may have changed | Not written |
+| Instructions loaded ahead | At most 127 units of 128 bytes, because Mesa saw hangs with 128 | Same limit |
+| Register footprint `6 << 7` | `r0` to `r5`, scalar slots 0 to 23. The encoder uses slots up to 21 | One more low bit exists for this field |
+
+### Handoff between CPU and GPU
+
+A throwaway probe on the Adreno 732 timed one 64-lane launch from the CPU's release to its result being visible to the CPU. The CPU changed the input every time and found no stale result in about 8,000 launches.
+
+| Method | Median |
+|---|---:|
+| One KGSL submission per launch | 60 to 86 µs |
+| The same after 1 ms without GPU work | about 380 µs |
+| All launches submitted once, each waiting for a flag in shared memory (`CP_WAIT_REG_MEM`) | 3 to 9 µs |
+
+The waiting GPU stays awake. What that costs in power, and in smoothness of the screen, has not been measured.
 
 ## Offline Adreno machine code
 
