@@ -313,10 +313,17 @@ impl Model {
             #[cfg(unix)]
             {
                 let pages = std::thread::scope(|scope| {
-                    // Without a thread the tokenizer is built below.
-                    let tokenizer = std::thread::Builder::new()
-                        .name("ml2-words".into())
-                        .spawn_scoped(scope, || verify::early_tokenizer(&file, size));
+                    // The speculative prefix read can overlap the first weight
+                    // pages. Large resident checkpoints parse the verified
+                    // allocation below, keeping a single pass over the file.
+                    let tokenizer = (size as u64 <= 4 << 30)
+                        .then(|| {
+                            std::thread::Builder::new()
+                                .name("ml2-words".into())
+                                .spawn_scoped(scope, || verify::early_tokenizer(&file, size))
+                                .ok()
+                        })
+                        .flatten();
                     let pages = verify::read_blocks(
                         &file,
                         size,
@@ -326,7 +333,7 @@ impl Model {
                         cancel,
                         &mut profile,
                     );
-                    early = tokenizer.ok().and_then(|t| t.join().ok()).flatten();
+                    early = tokenizer.and_then(|t| t.join().ok()).flatten();
                     pages
                 })?;
                 (None, pages)

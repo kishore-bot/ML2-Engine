@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+    uvec4 values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+    uvec4 checksums[];
+} output_data;
+layout(push_constant) uniform Parameters {
+    uint rounds;
+} params;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 a = uvec4(0), b = a, c = a, d = a;
+    for (uint i = 0; i < params.rounds; i += 4) {
+        a ^= input_data.values[lane + i * stride];
+        b ^= input_data.values[lane + (i + 1) * stride];
+        c ^= input_data.values[lane + (i + 2) * stride];
+        d ^= input_data.values[lane + (i + 3) * stride];
+    }
+    output_data.checksums[lane] = a ^ b ^ c ^ d;
+}

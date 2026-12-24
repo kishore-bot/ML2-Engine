@@ -1,64 +1,82 @@
 //! A cheap first pass over a Q6_K output matrix for greedy decoding.
 //!
 //! Scoring every vocabulary row reads the whole output matrix per token, a
-//! fifth of a small model. A [`Q6kScreen`] holds only the top two bits of each
-//! weight with the block and sub-block scales, 40% of the bytes. One pass over
-//! it gives every row an estimate and an upper bound. Only rows whose bound
-//! reaches the exact score of the best estimate need exact scoring, normally a
-//! handful, and the caller does that from the original bytes. The winner and
-//! its score are then those of a full pass.
+//! fifth of a small model. A [`Q6kScreen`] holds only the top four bits of
+//! each weight with the block and sub-block scales, 70% of the bytes. One pass
+//! over it gives every row an estimate, and a row whose estimate lies too far
+//! below a known score cannot win. The caller scores the few rows that are
+//! left from the original bytes, so the winner and its score are those of a
+//! full pass.
 //!
-//! The bound is statistical, not a proof. Write a weight as `c + e` with the
-//! coarse level `c` and the dropped low bits `e`:
-//! - `e` is close to uniform over 16 levels (variance 21.25) and independent
-//!   between columns, so `e * x` has a standard deviation known from the scales
-//!   and the energy of `x` per sub-block. The bound allows [`SIGMAS`] of them.
-//! - Rows that score high do so because `x` points along the row, and it then
-//!   points along `e` too. The score grows by the factor `|w|^2 / (w * c)`,
-//!   kept per row. The bound allows twice that growth.
+//! The limit is proven, not statistical. Let `x` be the quantized activation
+//! that every kernel reads, `|.|` the Euclidean norm and `u = 2^-24`.
+//! - Write a weight as `c + e`, where `c` is the center of the four values
+//!   that share its top four bits. The true score is `c * x + e * x`, and
+//!   `|e * x| <= |e| |x|` by Cauchy-Schwarz.
+//! - The full pass and the estimate both round. Each sums `n` blocks in at
+//!   most `n + 8` rounded steps, so each is off by at most
+//!   `g = (n + 8) u / (1 - (n + 8) u)` times the sum of the magnitudes it
+//!   adds. A lane adds six-bit values up to 63 and a centering of at most 32
+//!   times the activations, so that sum is at most `95 * |s| |x|` with `s` the
+//!   scale of each column, again by Cauchy-Schwarz.
 //!
-//! Over 1190 hidden states of Qwen3 1.7B and LFM2 the winner never exceeded its
-//! corrected estimate by more than 1.6 deviations.
+//! The rounded score is therefore at most the estimate plus
+//! `(|e| + 2 * 95 * g * |s|) |x|`. `margins` holds the factor of `|x|` per row,
+//! rounded up. `TINY` covers products too small for a normal float, and
+//! `token` refuses activations with which a sum could overflow.
 use super::fill::Fill;
-use super::packed::{PackedK, arm_reference};
+use super::packed::{Block, PackedK, arm_reference};
 use crate::cpu::decode_half;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 const WIDE: usize = 8;
 const BLOCK: usize = 210;
-/// Deviations of the dropped bits a row may gain.
-const SIGMAS: f32 = 8.;
-/// Variance of a uniform integer in `-8..8`, times the unit of `energy`.
-const VARIANCE: f32 = 21.25 * ENERGY as f32;
-const ENERGY: i32 = 64;
+/// More than `2 * 95`, for the products of the small terms.
+const ROUNDING: f64 = 200.;
+/// Factor above one that covers rounding a margin and applying it.
+const UP: f64 = 1. + 1e-6;
+/// Underflow adds at most `2^-118` per block.
+const TINY: f32 = 1e-30;
+const MAX_BLOCKS: usize = 4096;
+/// Limit of the activation scales and of every margin. The magnitudes a row
+/// adds stay below a million times its margin.
+const LARGE: f32 = 1e30;
 
-/// One 256-column block of eight rows, in the order of `q6_repack::Wide6`.
+/// One 256-column block of eight rows.
 #[repr(C)]
 pub(super) struct Coarse {
     pub(super) d: [f32; WIDE],
     /// [sub-block][row]
     pub(super) scales: [[i8; WIDE]; 16],
-    /// [128-column tile][eight-column chunk][row]: two bits of each group.
-    pub(super) qh: [[[[u8; 8]; WIDE]; 4]; 2],
+    /// [sub-block pair][four columns][four rows]: four rows of four columns.
+    /// The low nibbles belong to the even sub-block, the high ones to the odd.
+    pub(super) top: [[[[u8; 16]; 2]; 4]; 8],
 }
 
-const _: () = assert!(size_of::<Coarse>() == 672);
+const _: () = assert!(size_of::<Coarse>() == 1184);
 
 impl Coarse {
     fn pack(rows: [&[u8; BLOCK]; WIDE]) -> Self {
         let mut out = Self {
             d: [0.; WIDE],
             scales: [[0; WIDE]; 16],
-            qh: [[[[0; 8]; WIDE]; 4]; 2],
+            top: [[[[0; 16]; 2]; 4]; 8],
         };
         for (r, b) in rows.into_iter().enumerate() {
             out.d[r] = decode_half([b[208], b[209]]);
             for s in 0..16 {
                 out.scales[s][r] = b[192 + s] as i8;
             }
-            for tile in 0..2 {
-                for chunk in 0..4 {
-                    out.qh[tile][chunk][r].copy_from_slice(&b[128 + tile * 32 + 8 * chunk..][..8]);
+            for (g, quads) in out.top.iter_mut().enumerate() {
+                let (tile, g4) = (g / 4, g % 4);
+                let low: &[u8; 32] = b[tile * 64 + 32 * (g4 % 2)..].first_chunk().unwrap();
+                let high: &[u8; 32] = b[128 + tile * 32..].first_chunk().unwrap();
+                let (down, field) = (4 * (g4 / 2) + 2, 2 * g4);
+                let top: [u8; 32] =
+                    std::array::from_fn(|i| (low[i] >> down) & 3 | ((high[i] >> field) & 3) << 2);
+                let both: [u8; 16] = std::array::from_fn(|i| top[i] | top[16 + i] << 4);
+                for (quad, columns) in quads.iter_mut().zip(both.as_chunks::<4>().0) {
+                    quad[r / 4][4 * (r % 4)..][..4].copy_from_slice(columns);
                 }
             }
         }
@@ -66,101 +84,64 @@ impl Coarse {
     }
 }
 
-/// `|w|^2` and `w * c` of one GGUF block, without its block scale.
-fn energies(b: &[u8; BLOCK]) -> (f32, f32) {
-    let (mut ww, mut wc) = (0f32, 0f32);
-    for g in 0..8 {
-        let (tile, g4) = (g / 4, g % 4);
-        let low: &[u8; 32] = b[tile * 64 + 32 * (g4 % 2)..].first_chunk().unwrap();
-        let high: &[u8; 32] = b[128 + tile * 32..].first_chunk().unwrap();
-        let mut w = [0i32; 32];
-        let mut c = [0i32; 32];
-        for i in 0..32 {
-            let h = i32::from((high[i] >> (2 * g4)) & 3) * 16;
-            w[i] = i32::from((low[i] >> (4 * (g4 / 2))) & 15) + h - 32;
-            c[i] = h - 24;
-        }
-        for half in 0..2 {
-            let s = f32::from(b[192 + 2 * g + half] as i8);
-            let range = 16 * half..16 * half + 16;
-            let (mut a, mut p) = (0i32, 0i32);
-            for (w, c) in w[range.clone()].iter().zip(&c[range]) {
-                a += w * w;
-                p += w * c;
-            }
-            ww += s * s * a as f32;
-            wc += s * s * p as f32;
-        }
+/// `4 |e|^2` and `|s|^2` of one GGUF block, without its block scale.
+fn energies(b: &[u8; BLOCK]) -> (u64, u64) {
+    let (mut dropped, mut scales) = (0u64, 0u64);
+    for s in 0..16 {
+        let (g, half) = (s / 2, s % 2);
+        let low: &[u8; 16] = b[g / 4 * 64 + 32 * (g % 2) + 16 * half..]
+            .first_chunk()
+            .unwrap();
+        let down = 4 * (g % 4 / 2);
+        // Twice the distance to the center of four values: 3, 1, 1 or 3.
+        let sum: u32 = low
+            .iter()
+            .map(|v| {
+                let e = 2 * i32::from((v >> down) & 3) - 3;
+                (e * e) as u32
+            })
+            .sum();
+        let scale = i64::from(b[192 + s] as i8);
+        let square = (scale * scale) as u64;
+        dropped += square * u64::from(sum);
+        scales += 16 * square;
     }
-    (ww, wc)
-}
-
-/// One activation block for the SDOT kernel.
-#[repr(C)]
-pub(super) struct Probe {
-    /// [eight-column chunk]: the eight values twice.
-    pub(super) act: [[i8; 16]; 32],
-    pub(super) halves: [i16; 16],
-    /// [sub-block]: the sum of squares over 64, rounded up.
-    pub(super) energy: [u16; 16],
-    pub(super) scale: f32,
+    (dropped, scales)
 }
 
 /// One token's activation in the form the first pass reads.
-pub struct ScreenToken(Vec<Probe>);
-
-impl ScreenToken {
-    pub fn new(x: &PackedK) -> Self {
-        Self(
-            x.blocks()
-                .iter()
-                .map(|a| Probe {
-                    act: std::array::from_fn(|chunk| {
-                        std::array::from_fn(|j| a.values[8 * chunk + j % 8])
-                    }),
-                    halves: a.halves,
-                    energy: std::array::from_fn(|s| {
-                        let sum: i32 = a.values[16 * s..][..16]
-                            .iter()
-                            .map(|&v| i32::from(v) * i32::from(v))
-                            .sum();
-                        // At most 16 * 128^2 / 64 = 4096, so 16 sub-blocks
-                        // times a squared scale of 2^14 stay below 2^31.
-                        ((sum + ENERGY - 1) / ENERGY) as u16
-                    }),
-                    scale: a.scale,
-                })
-                .collect(),
-        )
-    }
+pub struct ScreenToken<'a> {
+    blocks: &'a [Block],
+    /// `|x|`, rounded up.
+    norm: f32,
 }
 
-/// Estimate and variance, in units of `VARIANCE`, of eight rows.
-fn reference(groups: &[Coarse], x: &[Probe]) -> [[f32; WIDE]; 2] {
-    let mut out = [[0f32; WIDE]; 2];
+/// Estimates of eight rows.
+fn reference(groups: &[Coarse], x: &[Block]) -> [f32; WIDE] {
+    let mut out = [0f32; WIDE];
     for (w, a) in groups.iter().zip(x) {
-        for r in 0..WIDE {
-            let (mut sum, mut spread) = (0i32, 0u32);
+        for (r, out) in out.iter_mut().enumerate() {
+            let (mut sum, mut offset) = (0i32, 0i32);
             for s in 0..16 {
-                let scale = i32::from(w.scales[s][r]);
                 let mut dot = 0i32;
-                for col in 16 * s..16 * s + 16 {
-                    let (group, pos) = (col / 32, col % 32);
-                    let bits = w.qh[group / 4][pos / 8][r][pos % 8] >> (2 * (group % 4)) & 3;
-                    dot += i32::from(bits) * i32::from(a.act[col / 8][col % 8]);
+                for i in 0..16 {
+                    let both = w.top[s / 2][i / 4][r / 4][4 * (r % 4) + i % 4];
+                    dot += i32::from(both >> (4 * (s % 2)) & 15) * i32::from(a.values[16 * s + i]);
                 }
-                sum += scale * (16 * dot - 24 * i32::from(a.halves[s]));
-                spread += (scale * scale) as u32 * u32::from(a.energy[s]);
+                let scale = i32::from(w.scales[s][r]);
+                sum += scale * dot;
+                offset += scale * i32::from(a.halves[s]);
             }
-            let d = w.d[r] * a.scale;
-            out[0][r] = d.mul_add(sum as f32, out[0][r]);
-            out[1][r] = (d * d).mul_add(spread as f32, out[1][r]);
+            // Twice the centered weight is 8 * top - 61. At most 8 * 2^26 and
+            // 61 * 2^22, so the difference stays below 2^31.
+            let total = 8 * sum - 61 * offset;
+            *out = (w.d[r] * (a.scale * 0.5)).mul_add(total as f32, *out);
         }
     }
     out
 }
 
-fn kernel(groups: &[Coarse], x: &[Probe]) -> [[f32; WIDE]; 2] {
+fn kernel(groups: &[Coarse], x: &[Block]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if dotprod() {
         // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
@@ -191,8 +172,10 @@ pub fn head_screen_enabled() -> bool {
 /// The top bits of every row of a Q6_K matrix.
 pub struct Q6kScreen {
     groups: Vec<Coarse>,
-    /// Per row, the part of a positive estimate its bound adds.
-    gains: Vec<f32>,
+    /// Per row, what the full score can exceed the estimate by, over `|x|`.
+    margins: Vec<f32>,
+    /// The largest margin.
+    widest: f32,
     blocks: usize,
 }
 
@@ -209,15 +192,15 @@ impl Q6kScreen {
         let bytes = groups
             .checked_mul(stride / BLOCK)?
             .checked_mul(size_of::<Coarse>())?
-            .checked_add(groups * WIDE * size_of::<f32>())?;
+            .checked_add(groups.checked_mul(WIDE * size_of::<f32>())?)?;
         (bytes <= isize::MAX as usize).then_some(bytes)
     }
 
     pub fn bytes(&self) -> usize {
-        self.groups.len() * size_of::<Coarse>() + self.gains.len() * size_of::<f32>()
+        self.groups.len() * size_of::<Coarse>() + self.margins.len() * size_of::<f32>()
     }
 
-    /// Fails for rows the bound does not describe, such as nonfinite scales.
+    /// Fails for rows the proof does not cover, such as nonfinite scales.
     pub fn new_with(data: &[u8], stride: usize, fill: &mut impl Fill) -> Result<Self, String> {
         if stride == 0 || !data.len().is_multiple_of(stride) {
             return Err("invalid Q6_K matrix length".into());
@@ -225,6 +208,9 @@ impl Q6kScreen {
         let rows = data.len() / stride;
         Self::required(rows, stride).ok_or("invalid Q6_K matrix dimensions")?;
         let blocks = stride / BLOCK;
+        if blocks > MAX_BLOCKS {
+            return Err("Q6_K rows too long for a first pass".into());
+        }
         let block = |row: usize, i: usize| -> &[u8; BLOCK] {
             if row < rows {
                 data[row * stride + i * BLOCK..].first_chunk().unwrap()
@@ -232,65 +218,81 @@ impl Q6kScreen {
                 &[0u8; BLOCK]
             }
         };
-        let gain = |row: usize| -> Result<f32, String> {
-            let (mut ww, mut wc) = (0f32, 0f32);
+        let steps = (blocks + 8) as f64 * f64::from(f32::EPSILON) / 2.;
+        let rounding = ROUNDING * steps / (1. - steps);
+        let margin = |row: usize| -> Result<f32, String> {
+            let (mut dropped, mut scales) = (0f64, 0f64);
             for i in 0..blocks {
                 let b = block(row, i);
-                let d = decode_half([b[208], b[209]]);
-                let (a, p) = energies(b);
-                ww += d * d * a;
-                wc += d * d * p;
+                let d = f64::from(decode_half([b[208], b[209]]));
+                let (e, s) = energies(b);
+                dropped += d * d * e as f64;
+                scales += d * d * s as f64;
             }
-            if ww == 0. {
-                return Ok(0.);
-            }
-            let growth = ww / wc - 1.;
-            // Rows of trained models lie between 0.05 and 0.16.
-            if ww.is_finite() && wc > 0. && growth < 2. {
-                Ok(2. * growth.max(0.))
+            let margin = ((dropped.sqrt() / 2. + rounding * scales.sqrt()) * UP) as f32;
+            if margin.is_finite() {
+                Ok(margin)
             } else {
-                Err("Q6_K row without a useful first pass".into())
+                Err("nonfinite Q6_K scale".into())
             }
         };
         let groups = rows.div_ceil(WIDE);
-        let gains: Vec<AtomicU32> = (0..groups * WIDE).map(|_| AtomicU32::new(0)).collect();
+        let margins: Vec<AtomicU32> = (0..groups * WIDE).map(|_| AtomicU32::new(0)).collect();
         let groups = super::fill::collect(groups * blocks, blocks, fill, |at| {
             let (first, i) = (at / blocks * WIDE, at % blocks);
             if i == 0 {
                 // Also brings the rows into the cache for the blocks to come.
-                for (r, slot) in gains[first..][..WIDE].iter().enumerate() {
-                    slot.store(gain(first + r)?.to_bits(), Relaxed);
+                for (r, slot) in margins[first..][..WIDE].iter().enumerate() {
+                    slot.store(margin(first + r)?.to_bits(), Relaxed);
                 }
             }
             Ok(Coarse::pack(std::array::from_fn(|r| block(first + r, i))))
         })?;
+        let margins: Vec<f32> = margins
+            .into_iter()
+            .map(|v| f32::from_bits(v.into_inner()))
+            .collect();
         Ok(Self {
             groups,
-            gains: gains
-                .into_iter()
-                .map(|g| f32::from_bits(g.into_inner()))
-                .collect(),
+            widest: margins.iter().copied().fold(0., f32::max),
+            margins,
             blocks,
         })
     }
 
-    /// Writes `[estimate, upper bound]` for the rows from `first`, which must
-    /// be a multiple of `ROWS`. Returns an error for values out of range.
+    /// `None` when the proof does not cover the activation.
+    pub fn token<'a>(&self, x: &'a PackedK) -> Option<ScreenToken<'a>> {
+        let blocks = x.blocks();
+        let square: f64 = blocks
+            .iter()
+            .map(|b| {
+                let sum: i32 = b.values.iter().map(|&v| i32::from(v) * i32::from(v)).sum();
+                f64::from(b.scale) * f64::from(b.scale) * f64::from(sum)
+            })
+            .sum();
+        let norm = (square.sqrt() * UP) as f32;
+        // Written so that NaN is refused as well.
+        let covered = blocks.len() == self.blocks
+            && blocks.iter().all(|b| b.scale.abs() < LARGE)
+            && self.widest * norm < LARGE;
+        covered.then_some(ScreenToken { blocks, norm })
+    }
+
+    /// Writes the estimates of the rows from `first`, a multiple of `ROWS`.
     pub fn estimate(
         &self,
         x: &ScreenToken,
         first: usize,
-        out: &mut [[f32; 2]],
+        out: &mut [f32],
     ) -> Result<(), &'static str> {
-        if x.0.len() != self.blocks
+        if x.blocks.len() != self.blocks
             || !first.is_multiple_of(WIDE)
-            || first > self.gains.len()
-            || out.len() > self.gains.len() - first
+            || first > self.margins.len()
+            || out.len() > self.margins.len() - first
         {
             return Err("invalid first pass");
         }
         for (i, part) in out.chunks_mut(WIDE).enumerate() {
-            let index = first / WIDE + i;
             crate::dispatch::record(
                 crate::gguf::Kind::Q6K,
                 if dotprod() {
@@ -302,20 +304,31 @@ impl Q6kScreen {
                 1,
                 self.blocks * size_of::<Coarse>() / WIDE,
             );
-            let [scores, spreads] =
-                kernel(&self.groups[index * self.blocks..][..self.blocks], &x.0);
-            for (r, pair) in part.iter_mut().enumerate() {
-                let score = scores[r];
-                let bound = score
-                    + self.gains[index * WIDE + r] * score.max(0.)
-                    + SIGMAS * (VARIANCE * spreads[r]).sqrt();
-                if !bound.is_finite() {
-                    return Err("nonfinite first pass");
-                }
-                *pair = [score, bound];
-            }
+            let index = first / WIDE + i;
+            let scores = kernel(&self.groups[index * self.blocks..][..self.blocks], x.blocks);
+            part.copy_from_slice(&scores[..part.len()]);
         }
         Ok(())
+    }
+
+    /// The rows whose full score can reach `least`, in order. `estimates` are
+    /// those of all rows from the first one.
+    pub fn reaching<'a>(
+        &'a self,
+        x: &ScreenToken,
+        estimates: &'a [f32],
+        least: f32,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let norm = x.norm;
+        estimates
+            .iter()
+            .zip(&self.margins)
+            .enumerate()
+            .filter(move |&(_, (&estimate, &margin))| {
+                // `UP` in both factors exceeds the rounding of these steps.
+                margin * norm + TINY >= least - estimate
+            })
+            .map(|(row, _)| row)
     }
 }
 
@@ -332,24 +345,41 @@ mod tests {
         *seed
     }
 
-    /// Rows with the shape a quantizer makes: bell-shaped columns scaled so
-    /// the largest of each sub-block is near 31.
-    fn matrix(rows: usize, blocks: usize, seed: &mut u64) -> Vec<u8> {
+    fn set(b: &mut [u8; BLOCK], col: usize, q: u8) {
+        let (group, pos) = (col / 32, col % 32);
+        let (tile, g) = (group / 4, group % 4);
+        b[tile * 64 + 32 * (g % 2) + pos] |= (q & 15) << (4 * (g / 2));
+        b[128 + tile * 32 + pos] |= (q >> 4) << (2 * g);
+    }
+
+    /// Bell-shaped columns as a quantizer makes them, or `wild`: every value,
+    /// scales of both signs and very different block scales.
+    fn matrix(rows: usize, blocks: usize, wild: bool, seed: &mut u64) -> Vec<u8> {
         let mut out = vec![0u8; rows * blocks * BLOCK];
         for b in out.as_chunks_mut::<BLOCK>().0 {
             for col in 0..256 {
                 let sum: i32 = (0..4).map(|_| (noise(seed) % 17) as i32 - 8).sum();
-                let q = (32 + sum) as u8;
-                let (group, pos) = (col / 32, col % 32);
-                let (tile, g) = (group / 4, group % 4);
-                b[tile * 64 + 32 * (g % 2) + pos] |= (q & 15) << (4 * (g / 2));
-                b[128 + tile * 32 + pos] |= (q >> 4) << (2 * g);
+                let q = if wild {
+                    noise(seed) % 64
+                } else {
+                    (32 + sum) as u64
+                };
+                set(b, col, q as u8);
             }
             for s in 0..16 {
-                b[192 + s] = (60 + noise(seed) % 60) as u8;
+                b[192 + s] = if wild {
+                    noise(seed)
+                } else {
+                    60 + noise(seed) % 60
+                } as u8;
             }
-            // 2^-10, a normal half.
-            b[208..].copy_from_slice(&0x1400u16.to_le_bytes());
+            // 2^-10, or a random finite half of either sign.
+            let d = if wild {
+                ((noise(seed) % 0x7c00) | ((noise(seed) % 2) << 15)) as u16
+            } else {
+                0x1400
+            };
+            b[208..].copy_from_slice(&d.to_le_bytes());
         }
         out
     }
@@ -360,107 +390,116 @@ mod tests {
             .collect()
     }
 
+    /// Checks the bound of every row, and that the kernel is the reference.
+    /// Returns the smallest part of a margin that a row left unused.
+    fn check(data: &[u8], stride: usize, x: &[f32]) -> f64 {
+        let screen = Q6kScreen::new_with(data, stride, &mut Serial).unwrap();
+        let packed = PackedK::new(x).unwrap();
+        let token = screen.token(&packed).unwrap();
+        let mut out = vec![0.; data.len() / stride];
+        screen.estimate(&token, 0, &mut out).unwrap();
+        for (index, groups) in screen.groups.chunks(screen.blocks).enumerate() {
+            let want = reference(groups, token.blocks).map(f32::to_bits);
+            assert_eq!(kernel(groups, token.blocks).map(f32::to_bits), want);
+            for (got, want) in out[index * WIDE..].iter().zip(want) {
+                assert_eq!(got.to_bits(), want);
+            }
+        }
+        let mut spare = f64::INFINITY;
+        for (r, row) in data.chunks_exact(stride).enumerate() {
+            let exact = packed.dot(Kind::Q6K, row).unwrap();
+            let kept = screen.reaching(&token, &out, exact).any(|i| i == r);
+            assert!(kept, "row {r}: {exact} above {}", out[r]);
+            let room = f64::from(screen.margins[r]) * f64::from(token.norm);
+            if room > 0. {
+                spare = spare.min(1. - (f64::from(exact) - f64::from(out[r])) / room);
+            }
+        }
+        spare
+    }
+
     #[test]
-    fn estimates_match_the_scalar_definition_and_bound_every_row() {
+    fn no_score_exceeds_its_bound() {
         let seed = &mut 0x9e37_79b9_7f4a_7c15;
-        for (rows, blocks) in [(8, 1), (13, 2), (257, 4)] {
-            let data = matrix(rows, blocks, seed);
-            let stride = blocks * BLOCK;
-            let screen = Q6kScreen::new_with(&data, stride, &mut Serial).unwrap();
-            assert_eq!(Some(screen.bytes()), Q6kScreen::required(rows, stride));
-            let mut x = hidden(blocks, seed);
-            x[5] = 40.; // An outlier column, as real hidden states have.
-            let packed = PackedK::new(&x).unwrap();
-            let token = ScreenToken::new(&packed);
-            let mut out = vec![[0.; 2]; rows];
-            screen.estimate(&token, 0, &mut out).unwrap();
-            for (index, groups) in screen.groups.chunks(blocks).enumerate() {
-                let want = reference(groups, &token.0);
-                let got = kernel(groups, &token.0);
-                assert_eq!(
-                    got.map(|v| v.map(f32::to_bits)),
-                    want.map(|v| v.map(f32::to_bits))
-                );
-                if index * WIDE < rows {
-                    assert_eq!(out[index * WIDE][0].to_bits(), want[0][0].to_bits());
+        for wild in [false, true] {
+            for (rows, blocks) in [(8, 1), (13, 2), (257, 6), (64, 16)] {
+                let data = matrix(rows, blocks, wild, seed);
+                for size in [1f32, 1e-20, 1e15] {
+                    let mut x = hidden(blocks, seed);
+                    x[5] = 40.; // An outlier column, as real hidden states have.
+                    x.iter_mut().for_each(|v| *v *= size);
+                    check(&data, blocks * BLOCK, &x);
                 }
-            }
-            for (r, row) in data.chunks_exact(stride).enumerate() {
-                let exact = packed.dot(Kind::Q6K, row).unwrap();
-                assert!(out[r][1] >= exact, "row {r}: {} < {exact}", out[r][1]);
-                assert!(out[r][1] >= out[r][0]);
-            }
-            // Any aligned range gives the same values.
-            if rows > 8 {
-                let mut part = vec![[0.; 2]; rows - 8];
-                screen.estimate(&token, 8, &mut part).unwrap();
-                assert_eq!(part, out[8..]);
             }
         }
     }
 
-    /// The case the gain exists for: a hidden state along the winning row.
+    /// Cauchy-Schwarz is an equality for a state along the dropped bits, so
+    /// a limit even slightly too small fails here.
     #[test]
-    fn a_row_parallel_to_the_input_stays_inside_its_bound() {
+    fn a_state_along_the_dropped_bits_reaches_the_bound() {
         let seed = &mut 0x1234_5678_9abc_def1;
-        let (rows, blocks) = (64, 8);
+        let (rows, blocks) = (16, 6);
         let stride = blocks * BLOCK;
-        let data = matrix(rows, blocks, seed);
-        let screen = Q6kScreen::new_with(&data, stride, &mut Serial).unwrap();
-        for winner in 0..rows {
-            let mut x = vec![0.; blocks * 256];
-            super::super::decode(Kind::Q6K, &data[winner * stride..][..stride], &mut x).unwrap();
-            for share in [0., 0.5, 3.] {
-                let x: Vec<f32> = x
+        let mut tightest = f64::INFINITY;
+        for wild in [false, true] {
+            let data = matrix(rows, blocks, wild, seed);
+            for row in data.chunks_exact(stride) {
+                let mut w = vec![0.; blocks * 256];
+                super::super::decode(Kind::Q6K, row, &mut w).unwrap();
+                let mut e = vec![0.; blocks * 256];
+                for (b, e) in row
+                    .as_chunks::<BLOCK>()
+                    .0
                     .iter()
-                    .zip(hidden(blocks, seed))
-                    .map(|(w, n)| w + share * n)
-                    .collect();
-                let packed = PackedK::new(&x).unwrap();
-                let mut out = vec![[0.; 2]; rows];
-                screen
-                    .estimate(&ScreenToken::new(&packed), 0, &mut out)
-                    .unwrap();
-                let exact = packed
-                    .dot(Kind::Q6K, &data[winner * stride..][..stride])
-                    .unwrap();
-                assert!(out[winner][1] >= exact, "{} < {exact}", out[winner][1]);
+                    .zip(e.as_chunks_mut::<256>().0)
+                {
+                    let d = decode_half([b[208], b[209]]);
+                    for (col, e) in e.iter_mut().enumerate() {
+                        let g = col / 32;
+                        let low = b[g / 4 * 64 + 32 * (g % 2) + col % 32] >> (4 * (g % 4 / 2));
+                        *e = d * f32::from(b[192 + col / 16] as i8) * (f32::from(low & 3) - 1.5);
+                    }
+                }
+                tightest = tightest.min(check(&data, stride, &e));
+                // Along the row itself, as after training.
+                check(&data, stride, &w);
             }
         }
+        assert!((0. ..0.05).contains(&tightest), "{tightest}");
     }
 
     #[test]
     fn extreme_scales_and_inputs_do_not_overflow() {
-        let mut data = vec![0xffu8; 8 * BLOCK];
-        for (r, b) in data.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-            if r % 2 == 0 {
-                b[..192].fill(0);
+        for fill in [0u8, 0xff] {
+            for scale in [0x80u8, 0x7f] {
+                let mut data = vec![fill; 8 * BLOCK];
+                for b in data.as_chunks_mut::<BLOCK>().0 {
+                    b[192..208].fill(scale);
+                    b[208..].copy_from_slice(&0x7bffu16.to_le_bytes());
+                }
+                for value in [1f32, -1.] {
+                    check(&data, BLOCK, &[value; 256]);
+                }
             }
-            b[192..208].fill(0x80);
-            b[208..].copy_from_slice(&0x1400u16.to_le_bytes());
-        }
-        let screen = Q6kScreen::new_with(&data, BLOCK, &mut Serial).unwrap();
-        for value in [1f32, -1.] {
-            let token = ScreenToken::new(&PackedK::new(&[value; 256]).unwrap());
-            let want = reference(&screen.groups, &token.0);
-            assert_eq!(kernel(&screen.groups, &token.0), want);
-            let mut out = [[0.; 2]; 8];
-            screen.estimate(&token, 0, &mut out).unwrap();
-            assert!(want[1].iter().all(|v| *v > 0.));
         }
     }
 
     #[test]
-    fn rejects_bad_shapes_and_scales() {
-        let mut data = matrix(8, 1, &mut 77);
+    fn rejects_what_the_proof_does_not_cover() {
+        let mut data = matrix(8, 1, false, &mut 77);
         assert!(Q6kScreen::new_with(&data[1..], BLOCK, &mut Serial).is_err());
         assert!(Q6kScreen::required(0, BLOCK).is_none());
         let screen = Q6kScreen::new_with(&data, BLOCK, &mut Serial).unwrap();
-        let token = ScreenToken::new(&PackedK::new(&[1.; 256]).unwrap());
-        assert!(screen.estimate(&token, 1, &mut [[0.; 2]; 1]).is_err());
-        assert!(screen.estimate(&token, 8, &mut [[0.; 2]; 1]).is_err());
-        let wide = ScreenToken::new(&PackedK::new(&[1.; 512]).unwrap());
-        assert!(screen.estimate(&wide, 0, &mut [[0.; 2]; 8]).is_err());
+        assert_eq!(Some(screen.bytes()), Q6kScreen::required(8, BLOCK));
+        let packed = PackedK::new(&[1.; 256]).unwrap();
+        let token = screen.token(&packed).unwrap();
+        assert!(screen.estimate(&token, 1, &mut [0.; 1]).is_err());
+        assert!(screen.estimate(&token, 8, &mut [0.; 1]).is_err());
+        let packed = PackedK::new(&[1.; 512]).unwrap();
+        assert!(screen.token(&packed).is_none());
+        let packed = PackedK::new(&[1e35; 256]).unwrap();
+        assert!(screen.token(&packed).is_none());
         data[208..210].copy_from_slice(&0x7c00u16.to_le_bytes());
         assert!(Q6kScreen::new_with(&data, BLOCK, &mut Serial).is_err());
     }

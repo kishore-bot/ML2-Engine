@@ -688,10 +688,10 @@ impl Reader {
         s: Span,
         x: &[f32],
     ) -> Result<Option<(f32, usize)>, String> {
-        let mut scratch = std::mem::take(&mut self.head_scratch);
-        scratch.resize(2 * s.rows, 0.);
-        let found = self.search(pool, s, x, scratch.as_chunks_mut().0);
-        self.head_scratch = scratch;
+        let mut estimates = std::mem::take(&mut self.head_scratch);
+        estimates.resize(s.rows, 0.);
+        let found = self.search(pool, s, x, &mut estimates);
+        self.head_scratch = estimates;
         found
     }
 
@@ -700,29 +700,25 @@ impl Reader {
         pool: &mut Pool,
         s: Span,
         x: &[f32],
-        rows: &mut [[f32; 2]],
+        estimates: &mut [f32],
     ) -> Result<Option<(f32, usize)>, String> {
         let (Some((_, screen)), Some(data)) = (&self.screen, self.held_rows(s)) else {
             return Ok(None);
         };
         let packed = quant::PackedK::new(x)?;
-        let token = quant::ScreenToken::new(&packed);
+        let Some(token) = screen.token(&packed) else {
+            return Ok(None);
+        };
         let parallel = pool.config.split_decode && pool.threads() > 1;
         let chunk = s
             .rows
             .div_ceil(pool.threads() * super::pool::PARTS)
             .next_multiple_of(quant::Q6kScreen::ROWS);
-        if pool
-            .for_chunks(parallel, rows, chunk, |i, part| {
-                screen
-                    .estimate(&token, i * chunk, part)
-                    .map_err(String::from)
-            })
-            .is_err()
-        {
-            // The full pass decides what an out of range value means.
-            return Ok(None);
-        }
+        pool.for_chunks(parallel, estimates, chunk, |i, part| {
+            screen
+                .estimate(&token, i * chunk, part)
+                .map_err(String::from)
+        })?;
         let exact = |row: usize| -> Result<f32, String> {
             let mut score = f32::NAN;
             packed
@@ -738,20 +734,21 @@ impl Reader {
             Ok(score)
         };
         let mut first = 0;
-        for (i, row) in rows.iter().enumerate() {
-            if row[0] > rows[first][0] {
+        for (i, &estimate) in estimates.iter().enumerate() {
+            if estimate > estimates[first] {
                 first = i;
             }
         }
         let least = exact(first)?;
-        let mut left: Vec<(u32, f32)> = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            if row[1] >= least || i == first {
-                if left.len() == s.rows / SCREEN_PART {
-                    return Ok(None);
-                }
-                left.push((i as u32, 0.));
-            }
+        // `first` is among them, because its own score cannot exceed its bound.
+        let limit = s.rows / SCREEN_PART;
+        let mut left: Vec<(u32, f32)> = screen
+            .reaching(&token, estimates, least)
+            .take(limit + 1)
+            .map(|row| (row as u32, 0.))
+            .collect();
+        if left.len() > limit {
+            return Ok(None);
         }
         pool.for_chunks(parallel && left.len() >= 256, &mut left, 32, |_, part| {
             for (row, score) in part {
@@ -958,6 +955,7 @@ impl Reader {
                     if let Some(matrix) = $found {
                         let repack = since(start);
                         let token = $tokens(&<$packed>::new(x)?)?;
+                        let pack = since(start).saturating_sub(repack);
                         let parallel = pool.config.split_decode
                             && pool.threads() > 1
                             && s.stride * s.rows >= PARALLEL_BYTES;
@@ -980,13 +978,8 @@ impl Reader {
                             self.timer.phases.repack += repack;
                             self.timer.phases.panel_calls += 1;
                             let waited = self.timer.phases.read_wait;
-                            self.record(
-                                s,
-                                since(start),
-                                std::time::Duration::ZERO,
-                                waited,
-                                threads,
-                            );
+                            self.record(s, since(start), pack + repack, waited, threads);
+                            self.timer.phases.pack -= repack;
                         }
                         return Ok(());
                     }
@@ -2428,6 +2421,19 @@ mod tests {
                 r.place(&[first, second], &mut pool).unwrap();
                 assert!(r.placed && r.holes.len() == 1 && r.resident != data);
                 assert_eq!(run(&mut r, &mut pool, tokens), want);
+                if tokens == 1 {
+                    r.timer.enabled = true;
+                    let mut y = vec![vec![0.; first.rows]];
+                    r.project_batch(&mut pool, first, &x[..1], &mut y, |_, value| value)
+                        .unwrap();
+                    let p = r.timer.phases;
+                    assert_eq!(p.panel_calls, 1);
+                    assert!(!p.pack.is_zero());
+                    assert_eq!(
+                        p.projection,
+                        p.pack + p.repack + p.kernel[kind_index(first.kind)]
+                    );
+                }
             }
         }
     }
@@ -2547,12 +2553,15 @@ mod tests {
         let len = span.rows * span.stride;
         let data: Vec<u8> = (0..span.start + len * 2).map(|i| i as u8).collect();
         let mut r = Reader::new(std::io::Cursor::new(data.clone()), PAGE).unwrap();
-        assert!(r.partial.configure(Some("4097"), "0").is_err());
-        r.partial.configure(None, "0").unwrap();
+        assert!(r.partial.configure(Some("8193"), true).is_err());
+        r.partial.configure(None, true).unwrap();
         assert_eq!(r.partial.ceiling, 0);
-        r.partial.configure(None, "4096").unwrap();
-        assert_eq!(r.partial.ceiling, 4096 << 20);
-        r.partial.configure(Some("1"), "4096").unwrap();
+        r.partial.configure(None, false).unwrap();
+        assert_eq!(
+            r.partial.ceiling as u64,
+            super::super::loading::MAX_SIZE.min((isize::MAX as u64 >> 20) << 20)
+        );
+        r.partial.configure(Some("1"), false).unwrap();
         let floor = crate::resources::WEIGHT_HEADROOM;
         r.partial.admit(floor + 150000, 0, 0);
         // Partial reads must never fill full projection slots.
@@ -2620,7 +2629,7 @@ mod tests {
         let len = 3072 * 34;
         let data: Vec<u8> = (0..4 * len).map(|i| i as u8).collect();
         let mut r = Reader::new(std::io::Cursor::new(data), PAGE).unwrap();
-        r.partial.configure(Some("1"), "0").unwrap();
+        r.partial.configure(Some("1"), true).unwrap();
         let floor = crate::resources::WEIGHT_HEADROOM;
         r.partial.admit(floor + (1 << 20), 0, 0);
         for i in 0..4 {
@@ -2670,7 +2679,7 @@ mod tests {
         let len = data.len();
         data[2 * PAGE] = 1;
         let mut r = Reader::verified(std::io::Cursor::new(data), PAGE, len, pages).unwrap();
-        r.partial.configure(Some("1"), "0").unwrap();
+        r.partial.configure(Some("1"), true).unwrap();
         r.partial.admit(1 << 30, 0, 0);
         let span = Span {
             start: 0,
@@ -3076,6 +3085,47 @@ mod tests {
         reader.clear_head_scratch();
         assert_eq!(reader.head_scratch.capacity(), 0);
     }
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn verified_q8_read_keeps_a_file_offset_above_four_gib() {
+        struct LastPage {
+            seek: u64,
+            page: Vec<u8>,
+        }
+        impl Seek for LastPage {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let SeekFrom::Start(at) = pos else {
+                    unreachable!()
+                };
+                self.seek = at;
+                Ok(at)
+            }
+        }
+        impl Read for LastPage {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                let mut src = self.page.as_slice();
+                src.read(dst)
+            }
+        }
+        let base = (4usize << 30) + PAGE;
+        let mut page = vec![0; PAGE];
+        page[64..64 + 34 * 8].fill(23);
+        let mut pages = vec![[0; 32]; base / PAGE + 1];
+        pages[base / PAGE] = digest(&page);
+        let integrity = Integrity {
+            size: base + PAGE,
+            pages,
+        };
+        let mut stream = LastPage { seek: 0, page };
+        let mut scratch = vec![0; PAGE];
+        let mut data = [0; 34 * 8];
+        integrity
+            .read(&mut stream, base + 64, &mut data, &mut scratch)
+            .unwrap();
+        assert_eq!(stream.seek, base as u64);
+        assert_eq!(data, [23; 34 * 8]);
+    }
+
     /// The first pass must not change the winner, its score or the tie rule,
     /// for any thread count.
     #[test]
@@ -3132,6 +3182,72 @@ mod tests {
         reader.discard_resident();
         assert_eq!(reader.screen_bytes(), 0);
     }
+    #[test]
+    fn q6_head_scores_a_winner_outside_the_statistical_bound() {
+        let span = Span {
+            start: 0,
+            stride: 210,
+            cols: 256,
+            rows: 4096,
+            kind: Kind::Q6K,
+        };
+        let mut data = vec![0; span.rows * span.stride];
+        for (row, pair) in [(0, [4, -4]), (1, [15, 0])] {
+            let block = &mut data[row * span.stride..][..span.stride];
+            for (tile, weight) in pair.into_iter().enumerate() {
+                let code = (weight + 32) as u8;
+                block[tile * 64..][..64].fill((code & 15) * 0x11);
+                block[128 + tile * 32..][..32].fill((code >> 4) * 0x55);
+            }
+            block[192..208].fill(1);
+            block[208..].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        let x: Vec<_> = (0..span.cols)
+            .map(|i| if i < 128 { 1. } else { -1. })
+            .collect();
+        // The old screen estimated row 0 at 2048 and bounded row 1 at
+        // 590.11, below row 0's true score of 1024. Row 1 scores 1920.
+        data.copy_within(span.stride..2 * span.stride, 2 * span.stride);
+
+        let mut reader = Reader::new(std::io::Cursor::new(Vec::new()), 1 << 20).unwrap();
+        reader.resident = data;
+        for threads in [1, 4] {
+            let mut pool = Pool::new(Parallelism {
+                threads,
+                split_decode: true,
+                multi_token_kernel: true,
+                ..Parallelism::default()
+            });
+            for _ in 0..2 {
+                assert_eq!(
+                    reader.argmax(&mut pool, span, &x, None).unwrap(),
+                    (1920., 1)
+                );
+            }
+            // The proven bound keeps the row that the statistical one lost.
+            reader.build_screen(&mut pool, span);
+            assert_eq!(
+                reader.through_screen(&mut pool, span, &x).unwrap(),
+                Some((1920., 1))
+            );
+            assert_eq!(
+                reader.argmax(&mut pool, span, &x, Some(&mut 0)).unwrap(),
+                (1920., 1)
+            );
+        }
+        let mut pool = Pool::new(Parallelism {
+            threads: 4,
+            split_decode: true,
+            multi_token_kernel: true,
+            ..Parallelism::default()
+        });
+        let xs = vec![x.clone(); 5];
+        assert_eq!(
+            reader.argmax_rows(&mut pool, span, &xs).unwrap(),
+            vec![(1920., 1); xs.len()]
+        );
+    }
+
     #[test]
     fn single_token_row_split_matches_serial_bits() {
         for kind in [Kind::Q8_0, Kind::Q4K, Kind::Q6K] {

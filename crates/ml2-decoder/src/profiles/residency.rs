@@ -32,14 +32,25 @@ pub(super) struct Residency {
 impl Residency {
     /// `auto` is the ceiling without an explicit setting. Admission still
     /// bounds it by the memory which is actually free.
-    pub(super) fn configure(&mut self, mib: Option<&str>, auto: &str) -> Result<()> {
-        let size = mib
-            .unwrap_or(auto)
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n <= 4096)
-            .and_then(|n| n.checked_mul(1 << 20))
-            .ok_or("ML2_RESIDENT_MIB must be 0..4096")?;
+    pub(super) fn configure(&mut self, mib: Option<&str>, stream: bool) -> Result<()> {
+        const MIB: usize = 1 << 20;
+        let max = (super::loading::MAX_SIZE >> 20) as usize;
+        let max = max.min(isize::MAX as usize / MIB);
+        let size = match mib {
+            None => {
+                if stream {
+                    0
+                } else {
+                    max * MIB
+                }
+            }
+            Some(mib) => mib
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n <= max)
+                .map(|n| n * MIB)
+                .ok_or_else(|| format!("ML2_RESIDENT_MIB must be 0..{max}"))?,
+        };
         self.ceiling = size;
         Ok(())
     }
@@ -174,5 +185,52 @@ impl Residency {
     #[cfg(test)]
     pub(super) fn skip_wait(&mut self) {
         self.wait = None;
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admits_a_ceiling_over_four_gib_without_allocating_it() {
+        const GIB: usize = 1 << 30;
+        let mut residency = Residency::default();
+        residency.configure(Some("6144"), false).unwrap();
+        residency.admit((7 * GIB) as u64, GIB as u64, GIB as u64);
+        assert_eq!(residency.limit, 6 * GIB);
+        residency.admit((5 * GIB) as u64, GIB as u64, GIB as u64);
+        assert_eq!(residency.limit, 4 * GIB);
+        assert_eq!(residency.bytes(), 0);
+    }
+
+    #[test]
+    fn q8_rows_above_four_gib_keep_their_offsets_through_pressure_release() {
+        let mut residency = Residency::default();
+        let gib = 1 << 30;
+        residency.configure(Some("6144"), false).unwrap();
+        residency.admit(7 * gib, gib, gib);
+        let span = Span {
+            start: (4usize << 30) + 4096,
+            cols: 32,
+            rows: 8,
+            kind: Kind::Q8_0,
+            stride: 34,
+        };
+        let mut bytes = residency.start(span).unwrap();
+        bytes.resize(span.rows * span.stride, 123);
+        residency.commit(span, bytes.clone());
+        assert_eq!(residency.lookup(span), Some(bytes.as_slice()));
+        assert!(
+            residency
+                .lookup(Span {
+                    start: 4096,
+                    ..span
+                })
+                .is_none()
+        );
+        residency.pressure(Some(0), true);
+        assert!(residency.lookup(span).is_none());
+        assert_eq!(residency.bytes(), 0);
     }
 }

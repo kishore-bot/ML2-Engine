@@ -190,8 +190,7 @@ impl Model {
         // Without room for the whole file, keep what fits. Reading every
         // matrix again for each token is many times slower. An explicitly
         // streamed session keeps nothing unless asked to.
-        let auto = if stream { "0" } else { "4096" };
-        model.reader.partial.configure(mib.as_deref(), auto)?;
+        model.reader.partial.configure(mib.as_deref(), stream)?;
         model.reader.repack_by_default();
         check_cancel(cancel)?;
         let started = Instant::now();

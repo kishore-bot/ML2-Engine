@@ -109,25 +109,22 @@ impl Model {
         // Gemma 3 uses GELU in place of SiLU. Branch once here, so the row
         // loops below are compiled for one activation each.
         if self.gemma.is_some() {
-            self.feed_forward_with(g, u, z, gate, gelu_mul, (|_| (), gelu_mul))
+            self.feed_forward_with::<false>(g, u, z, gate, gelu_mul, gelu_mul)
         } else {
-            self.feed_forward_with(g, u, z, gate, silu_mul, (silu_row, |g, u| g * u))
+            self.feed_forward_with::<true>(g, u, z, gate, silu_mul, |g, u| g * u)
         }
     }
 
-    /// `act(g, u)` equals `finish(g, u)` after `prepare` went over the gate rows.
-    fn feed_forward_with<F>(
+    /// With `PREPARE_SILU`, `finish` multiplies the prepared gate by the up value.
+    fn feed_forward_with<const PREPARE_SILU: bool>(
         &mut self,
         g: Span,
         u: Span,
         z: &[Vec<f32>],
         gate: &mut [Vec<f32>],
-        act: F,
-        (prepare, finish): (impl Fn(&mut [f32]) + Sync, impl Fn(f32, f32) -> f32 + Sync),
-    ) -> Result<()>
-    where
-        F: Fn(f32, f32) -> f32 + Sync + Copy,
-    {
+        act: impl Fn(f32, f32) -> f32 + Sync + Copy,
+        finish: impl Fn(f32, f32) -> f32 + Sync,
+    ) -> Result<()> {
         if z.len() == 1
             && self.reader.held_rows(g).is_some()
             && self.reader.held_rows(u).is_some()
@@ -158,7 +155,9 @@ impl Model {
             self.pool.for_chunks(true, &mut gate[0], chunk, |i, y| {
                 let (first, count) = (i * chunk, y.len());
                 matrices[0].dot_one(&token, first, count, |j, value| y[j] = value)?;
-                prepare(y);
+                if PREPARE_SILU {
+                    silu_row(y);
+                }
                 matrices[1].dot_one(&token, first, count, |j, value| y[j] = finish(y[j], value))?;
                 Ok(())
             })?;
@@ -169,10 +168,12 @@ impl Model {
             return Ok(());
         }
         self.linear(g, z, gate)?;
-        self.pool.for_each(gate.len() > 1, gate, |_, row| {
-            prepare(row);
-            Ok(())
-        })?;
+        if PREPARE_SILU {
+            self.pool.for_each(gate.len() > 1, gate, |_, row| {
+                silu_row(row);
+                Ok(())
+            })?;
+        }
         self.reader
             .project_batch(&mut self.pool, u, z, gate, finish)
     }
