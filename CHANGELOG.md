@@ -2,7 +2,7 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
-## Unreleased
+## 0.2.0 (2026-12-24)
 
 - New README with a colour banner, headline numbers, a speed chart and a diagram, a contributor guide, a security policy, a code of conduct, and issue and pull request forms. `docs/PHASE_66.md` is now `docs/ADRENO_RUNTIME.md`.
 - Apache 2.0 licence, with a notice for the coefficients taken from ggml.
@@ -24,6 +24,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - `scripts/android-bench.py` can wait for the battery and CPU to cool before each trial and records whether a trial was throttled.
 - Saved prompts and chat turns are reused to the exact token, or in 16-token steps for models with convolution layers such as LFM2, and generated tokens are kept for the next turn. Saved prompt files from older versions are not reused. Unit tests pass on a computer and on the Xiaomi Pad 7; the last edits have not been run with a real model.
 - Guess-ahead (`ML2_SPEC_NGRAM`) decides when to draft from costs measured on the device during calibration, and uses the previous fixed costs when calibration has not run. Output does not depend on these costs. Not yet run with a real model.
+- The release build uses fat link-time optimization (`ML2_BUILD_LTO=fat`) and strips symbols. The program is 23% smaller, at the same speed as thin.
 - Q6_K prompt processing scores eight tokens per pass on ARM. On one core of the Xiaomi Pad 7 this kernel takes about 23 to 27% less time on 64 tokens, with identical output. A single group of four tokens takes about 5% longer on the fastest core. Not yet timed with a whole model.
 
 ## 0.1.0 (2026-12-20)
