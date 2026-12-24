@@ -180,6 +180,7 @@ impl Session {
             if !ctx.can_rewind() {
                 return None;
             }
+            ctx.keep_undo();
             ctx.evaluate(&[token]).ok()?;
             let base = ctx.position();
             // Round 0 warms up and is not kept.

@@ -105,6 +105,9 @@ impl RequestVocabulary {
     }
 }
 
+/// Longest pass that a model with convolution layers can undo in part.
+pub(super) const UNDO_ROWS: usize = 16;
+
 /// One sequence with private attention, convolution, and logit state.
 pub struct RequestContext<'a> {
     model: &'a mut Model,
@@ -122,6 +125,10 @@ pub struct RequestContext<'a> {
     failed: bool,
     record: Option<resume::Record>,
     recording: bool,
+    /// Every single step keeps its trail too, see `keep_undo`.
+    undo_steps: bool,
+    /// Position at which the pass behind `workspace.trail` began.
+    trail_start: Option<usize>,
 }
 
 impl Model {
@@ -415,6 +422,8 @@ impl Model {
             failed: false,
             record: None,
             recording: false,
+            undo_steps: false,
+            trail_start: None,
         };
         request.set_threads(threads);
         Ok(request)
@@ -486,24 +495,80 @@ impl RequestContext<'_> {
         self.position
     }
 
-    /// Whether `rewind` is exact: every layer must be a plain FP16 KV cache.
-    /// Convolution state and compressed pages cannot be undone.
+    /// Whether `rewind` can undo a `verify` pass. Compressed pages cannot be
+    /// undone.
     pub fn can_rewind(&self) -> bool {
-        self.states
+        !self
+            .states
             .iter()
-            .all(|s| matches!(s, Cache::Attention(c) if !c.compressed()))
+            .any(|s| matches!(s, Cache::Attention(c) if c.compressed()))
+    }
+
+    /// Let `rewind` undo single steps of a model with convolution layers too.
+    /// It costs a small copy per step, so only measurements ask for it.
+    pub fn keep_undo(&mut self) {
+        self.undo_steps = true;
+    }
+
+    /// Keep the convolution rows of the next pass over `rows` positions.
+    fn begin_trail(&mut self, rows: usize, wanted: bool) {
+        self.workspace.keep_trail = wanted
+            && rows <= UNDO_ROWS
+            && self
+                .states
+                .iter()
+                .any(|s| matches!(s, Cache::Convolution(..)));
+        self.trail_start = self.workspace.keep_trail.then_some(self.position);
+    }
+
+    /// The convolution state after `len` positions, layer by layer as the older
+    /// and the newer row, if the last pass kept it.
+    fn trail_rows(&self, len: usize) -> Option<impl Iterator<Item = &[f32]>> {
+        let start = self.trail_start?;
+        let rows = self.position.checked_sub(start)? + 2;
+        let at = len.checked_sub(start).filter(|&at| at + 2 <= rows)?;
+        let width = self.model.width;
+        Some(
+            self.workspace
+                .trail
+                .chunks_exact(rows * width)
+                .map(move |layer| &layer[at * width..][..2 * width]),
+        )
     }
 
     /// Drop positions at and after `len`, as if they were never evaluated.
+    /// With convolution layers `len` must lie in the last pass, and that pass
+    /// must be a `verify` of at most `UNDO_ROWS` tokens.
     pub fn rewind(&mut self, len: usize) -> Result<()> {
         if self.failed || len == 0 || len > self.position || !self.can_rewind() {
             return Err("cannot rewind this context".into());
         }
+        let convolution = self
+            .states
+            .iter()
+            .any(|s| matches!(s, Cache::Convolution(..)));
+        let mut saved = Vec::new();
+        if convolution {
+            let rows = self.trail_rows(len).ok_or("cannot rewind this context")?;
+            rows.for_each(|layer| saved.extend_from_slice(layer));
+        }
+        let mut saved = saved.as_slice();
         for state in &mut self.states {
-            if let Cache::Attention(cache) = state {
-                cache.rewind(len).inspect_err(|_| self.failed = true)?;
+            match state {
+                Cache::Attention(cache) => {
+                    cache.rewind(len).inspect_err(|_| self.failed = true)?;
+                }
+                Cache::Convolution(old, last) => {
+                    for row in [old, last] {
+                        let (values, rest) = saved.split_at(row.len());
+                        row.copy_from_slice(values);
+                        saved = rest;
+                    }
+                }
             }
         }
+        // The trail describes the longer pass. One rewind per pass is enough.
+        self.trail_start = None;
         if let Some(row) = self.hidden.take() {
             self.workspace.recycle(row);
         }
@@ -521,6 +586,7 @@ impl RequestContext<'_> {
             self.workspace.recycle(row);
         }
         self.scores.clear();
+        self.begin_trail(ids.len(), true);
         let result = self
             .model
             .hidden_rows(&self.ids, &mut self.states, &mut self.workspace, ids.len())
@@ -565,6 +631,7 @@ impl RequestContext<'_> {
             self.workspace.recycle(row);
         }
         self.scores.clear();
+        self.begin_trail(ids.len(), self.undo_steps);
         match self
             .model
             .hidden(&self.ids, &mut self.states, &mut self.workspace, predict)

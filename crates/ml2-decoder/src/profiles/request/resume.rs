@@ -182,8 +182,9 @@ impl RequestContext<'_> {
     }
 
     /// Record the IDs of the chunk just evaluated, and the convolution state
-    /// when it ends on a page boundary. Recording stops at the first chunk that
-    /// does not extend the record exactly, or that passes a page boundary.
+    /// at every page boundary it reaches. Recording stops at the first chunk
+    /// that does not extend the record exactly, or that passes a boundary
+    /// without having kept the state there.
     pub(super) fn record_chunk(&mut self) {
         if !self.recording {
             return;
@@ -199,15 +200,35 @@ impl RequestContext<'_> {
         let stride = snapshot_floats(&self.states);
         let snapshot = stride > 0 && self.position.is_multiple_of(PAGE);
         let split = stride > 0 && passes_page(start, self.position);
-        if split
+        if (split && self.trail_start != Some(start))
             || record.ids.len() != start
             || record.ids.try_reserve(len).is_err()
-            || (snapshot && record.history.try_reserve(stride).is_err())
+            || (stride > 0
+                && record
+                    .history
+                    .try_reserve((len / PAGE + 1) * stride)
+                    .is_err())
         {
             self.recording = false;
             return;
         }
         record.ids.extend_from_slice(&self.ids);
+        if split {
+            // Taken out, because the trail borrows the whole context.
+            let mut history = std::mem::take(&mut record.history);
+            for page in (start / PAGE + 1)..=(self.position - 1) / PAGE {
+                let rows = self.trail_rows(page * PAGE);
+                rows.into_iter()
+                    .flatten()
+                    .for_each(|layer| history.extend_from_slice(layer));
+            }
+            if let Some(record) = &mut self.record {
+                record.history = history;
+            }
+        }
+        let Some(record) = &mut self.record else {
+            return;
+        };
         if snapshot {
             for state in &self.states {
                 if let Cache::Convolution(old, last) = state {
@@ -219,11 +240,13 @@ impl RequestContext<'_> {
     }
 
     /// Keep the recorded IDs in step with `rewind`, also after recording has
-    /// stopped: the KV rows past `len` will be overwritten. Only attention
-    /// state can be rewound, so no convolution snapshot needs to change.
+    /// stopped: the KV rows past `len` will be overwritten. Convolution
+    /// snapshots past `len` go as well.
     pub(super) fn record_rewind(&mut self, len: usize) {
+        let stride = snapshot_floats(&self.states);
         if let Some(record) = &mut self.record {
             record.ids.truncate(len);
+            record.history.truncate(len / PAGE * stride);
         }
     }
 

@@ -1144,6 +1144,84 @@ fn expert_logits_are_identical_across_threads_and_prompt_batching() {
     assert!(reference.unwrap().iter().all(|v| v.is_finite()));
 }
 
+/// Undoing part of a verify pass must leave the state of a request that never
+/// saw the dropped tokens, and the same saved prefix for the next one.
+#[test]
+fn a_verify_pass_is_undone_exactly_with_convolution() {
+    let bits = |scores: &[f32]| scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let ids: Vec<i32> = (0..40).map(|i| (i * 37 + 11) % 250).collect();
+    for (spec, counts) in [
+        (Spec::lfm2(), &[1, 4][..]),
+        (Spec::lfm2moe(), &[4]),
+        (Spec::qwen3(), &[4]),
+    ] {
+        for &threads in counts {
+            let mut model = open(&spec).unwrap();
+            // Passes that stay inside a page of 16, cross its end or stop on
+            // it, with every number of kept tokens.
+            for (start, rows) in [(3, 4), (12, 8), (9, 16), (8, 8)] {
+                for keep in 1..=rows {
+                    let len = start + keep;
+                    let plain = {
+                        let mut request = model.open_request(64, 16, threads, 0).unwrap();
+                        request.record_prefix();
+                        for id in &ids[..len] {
+                            request.evaluate(&[*id]).unwrap();
+                        }
+                        request.evaluate(&ids[30..31]).unwrap();
+                        let scores = bits(request.logits().unwrap());
+                        (scores, request.into_prefix().unwrap())
+                    };
+                    let undone = {
+                        let mut request = model.open_request(64, 16, threads, 0).unwrap();
+                        request.record_prefix();
+                        for id in &ids[..start] {
+                            request.evaluate(&[*id]).unwrap();
+                        }
+                        // The dropped tokens differ from what follows.
+                        let mut fed = ids[start..len].to_vec();
+                        fed.resize(rows, 7);
+                        request.verify(&fed).unwrap();
+                        request.rewind(len).unwrap();
+                        request.evaluate(&ids[30..31]).unwrap();
+                        let scores = bits(request.logits().unwrap());
+                        (scores, request.into_prefix().unwrap())
+                    };
+                    assert_eq!(plain.0, undone.0, "start {start} rows {rows} keep {keep}");
+                    // Resume from both saved sequences.
+                    let mut next = ids[..len].to_vec();
+                    next.extend([30, 31, 32]);
+                    let resumed = [plain.1, undone.1].map(|saved| {
+                        let mut request = model.open_request(64, 16, threads, 0).unwrap();
+                        request.record_prefix();
+                        let from = request.resume(saved, &next);
+                        for id in &next[from..] {
+                            request.evaluate(&[*id]).unwrap();
+                        }
+                        (from, bits(request.logits().unwrap()))
+                    });
+                    assert_eq!(
+                        resumed[0], resumed[1],
+                        "start {start} rows {rows} keep {keep}"
+                    );
+                }
+            }
+        }
+    }
+    // Without a kept pass there is nothing to go back to.
+    let mut model = open(&Spec::lfm2()).unwrap();
+    let mut request = model.open_request(64, 32, 1, 0).unwrap();
+    request.evaluate(&ids[..4]).unwrap();
+    assert!(request.rewind(3).is_err());
+    request.verify(&ids[..20]).unwrap();
+    assert!(request.rewind(10).is_err());
+    request.verify(&ids[..4]).unwrap();
+    assert!(request.rewind(23).is_err());
+    request.keep_undo();
+    request.evaluate(&ids[..1]).unwrap();
+    request.rewind(28).unwrap();
+}
+
 /// Logits after `prompt`, read from a request with the given thread count.
 fn prompt_logits(spec: &Spec, prompt: &[i32], threads: usize) -> Vec<f32> {
     let mut model = open(spec).unwrap();
