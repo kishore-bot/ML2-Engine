@@ -262,13 +262,25 @@ fn reference_one(groups: &[Wide6], x: &[OneBlock]) -> [f32; WIDE] {
     acc.map(|lanes| finish(lanes, 0.))
 }
 
-fn kernel_batch(groups: &[Wide6], x: &[BatchBlock]) -> [[f32; TOKENS]; WIDE] {
+/// The batch kernel for `N` token groups, [group][row][token].
+fn kernel_batch<const N: usize>(
+    groups: &[Wide6],
+    x: [&[BatchBlock]; N],
+) -> [[[f32; TOKENS]; WIDE]; N] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if i8mm() {
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
-        return unsafe { super::arm::q6_repack::q6_8x4(groups, x) };
+        return unsafe { super::arm::q6_repack::q6_8xn(groups, x) };
     }
-    reference_batch(groups, x)
+    x.map(|x| reference_batch(groups, x))
+}
+
+/// The blocks of a token group made for the batch kernel.
+fn batch_blocks(x: &Q6kTokens) -> &[BatchBlock] {
+    let Form::Batch(blocks) = &x.form else {
+        unreachable!()
+    };
+    blocks
 }
 
 fn kernel_one(groups: &[Wide6], x: &[OneBlock]) -> [f32; WIDE] {
@@ -479,25 +491,41 @@ impl<'a> Q6kRef<'a> {
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
             let groups = &self.groups[index * self.blocks..][..self.blocks];
-            for (g, x) in tokens.iter().enumerate() {
-                let Form::Batch(blocks) = &x.form else {
-                    unreachable!()
-                };
-                crate::dispatch::record(
-                    crate::gguf::Kind::Q6K,
-                    path,
-                    WIDE,
-                    x.count,
-                    self.blocks * BLOCK,
-                );
-                for (r, row) in kernel_batch(groups, blocks).iter().enumerate() {
+            let mut emit = |g: usize, count: usize, rows: &[[f32; TOKENS]; WIDE]| {
+                for (r, row) in rows.iter().enumerate() {
                     if base + r < first || base + r >= end {
                         continue;
                     }
-                    if !row[..x.count].iter().all(|v| v.is_finite()) {
+                    if !row[..count].iter().all(|v| v.is_finite()) {
                         return Err("nonfinite K dot");
                     }
-                    consume(base + r - first, g, &row[..x.count]);
+                    consume(base + r - first, g, &row[..count]);
+                }
+                Ok(())
+            };
+            // Token groups two at a time, a last odd one alone.
+            for (p, pair) in tokens.chunks(2).enumerate() {
+                for x in pair {
+                    crate::dispatch::record(
+                        crate::gguf::Kind::Q6K,
+                        path,
+                        WIDE,
+                        x.count,
+                        self.blocks * BLOCK,
+                    );
+                }
+                match pair {
+                    [a, b] => {
+                        let out = kernel_batch(groups, [batch_blocks(a), batch_blocks(b)]);
+                        for (i, rows) in out.iter().enumerate() {
+                            emit(2 * p + i, pair[i].count, rows)?;
+                        }
+                    }
+                    [a] => {
+                        let out = kernel_batch(groups, [batch_blocks(a)]);
+                        emit(2 * p, a.count, &out[0])?;
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
@@ -666,17 +694,30 @@ mod tests {
                             assert_eq!(seen, count);
                         }
                     }
-                    // Several token groups, the last one short.
-                    let groups = [&x[..], &x[1..3]].map(|x| Q6kTokens::new(x).unwrap());
-                    let mut seen = 0;
-                    m.dot_rows(&groups, 0, rows, |i, g, scores| {
-                        for (t, v) in scores.iter().enumerate() {
-                            assert_eq!(v.to_bits(), want[i][t + g]);
-                        }
-                        seen += scores.len();
-                    })
-                    .unwrap();
-                    assert_eq!(seen, 6 * rows);
+                    // Several token groups, the last one short. Each entry is the
+                    // (first token, count) of a group.
+                    let spans = [
+                        vec![(1, 2)],
+                        vec![(0, 4), (1, 2)],
+                        vec![(0, 4), (0, 4), (1, 2)],
+                    ];
+                    for spans in spans {
+                        let groups: Vec<_> = spans
+                            .iter()
+                            .map(|&(s, c)| Q6kTokens::new(&x[s..s + c]).unwrap())
+                            .collect();
+                        let mut seen = vec![vec![0; spans.len()]; rows];
+                        m.dot_rows(&groups, 0, rows, |i, g, scores| {
+                            let (s, c) = spans[g];
+                            assert_eq!(scores.len(), c);
+                            for (t, v) in scores.iter().enumerate() {
+                                assert_eq!(v.to_bits(), want[i][s + t]);
+                            }
+                            seen[i][g] += 1;
+                        })
+                        .unwrap();
+                        assert!(seen.iter().all(|row| row.iter().all(|&k| k == 1)));
+                    }
                 }
             }
         }
@@ -770,22 +811,38 @@ mod tests {
             return;
         }
         for blocks in [1, 3, 7] {
-            for x in [tokens(blocks), extreme_tokens(blocks)] {
-                let a = Q6kTokens::new(&x).unwrap();
+            let sets = [tokens(blocks), extreme_tokens(blocks)];
+            for x in &sets {
+                let a = Q6kTokens::new(x).unwrap();
                 let Form::Batch(blocks_x) = &a.form else {
                     unreachable!()
                 };
+                // Two different token groups, one kernel call each way.
+                for y in &sets {
+                    let b = Q6kTokens::new(y).unwrap();
+                    let blocks_y = batch_blocks(&b);
+                    let stride = blocks * BLOCK;
+                    for data in matrices(blocks) {
+                        let m = Q6kMatrix::new(&data, stride).unwrap();
+                        for g in m.groups.chunks_exact(blocks) {
+                            let want = [blocks_x, blocks_y]
+                                .map(|x| reference_batch(g, x).map(|r| r.map(f32::to_bits)));
+                            let got = kernel_batch(g, [blocks_x, blocks_y])
+                                .map(|o| o.map(|r| r.map(f32::to_bits)));
+                            assert_eq!(got, want);
+                            assert_eq!(
+                                kernel_batch(g, [blocks_x])[0].map(|r| r.map(f32::to_bits)),
+                                want[0]
+                            );
+                        }
+                    }
+                }
                 let stride = blocks * BLOCK;
                 for data in matrices(blocks) {
                     let m = Q6kMatrix::new(&data, stride).unwrap();
-                    for g in m.groups.chunks_exact(blocks) {
-                        assert_eq!(
-                            kernel_batch(g, blocks_x).map(|r| r.map(f32::to_bits)),
-                            reference_batch(g, blocks_x).map(|r| r.map(f32::to_bits))
-                        );
-                    }
                     for (r, row) in data.chunks_exact(stride).enumerate() {
-                        let got = kernel_batch(&m.groups[r / 8 * blocks..][..blocks], blocks_x);
+                        let group = &m.groups[r / 8 * blocks..][..blocks];
+                        let got = kernel_batch(group, [blocks_x])[0];
                         for (t, x) in x.iter().enumerate() {
                             // The accelerated single-token decode path.
                             assert_eq!(
