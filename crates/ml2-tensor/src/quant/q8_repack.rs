@@ -212,7 +212,8 @@ impl<'a> Q8Ref<'a> {
     /// The bytes `place` left behind.
     pub fn placed(data: &'a [u8], stride: usize) -> Option<Self> {
         let whole = stride != 0 && stride.is_multiple_of(BLOCK) && !data.is_empty();
-        (whole && data.len().is_multiple_of(WIDE * stride)).then(|| Self {
+        let group = WIDE.checked_mul(stride)?;
+        (whole && data.len().is_multiple_of(group)).then(|| Self {
             groups: Wide8::slice(data),
             rows: data.len() / stride,
             blocks: stride / BLOCK,

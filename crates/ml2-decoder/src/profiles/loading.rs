@@ -187,18 +187,24 @@ impl Model {
         limits: SessionLimits,
         available: Option<u64>,
     ) -> bool {
-        if !limits.valid() || !(PAGE..=8 << 20).contains(&tile) || !(1..=64).contains(&cpu_threads)
+        if !limits.valid()
+            || size == 0
+            || size > MAX_SIZE.min(isize::MAX as u64)
+            || !(PAGE..=8 << 20).contains(&tile)
+            || !(1..=64).contains(&cpu_threads)
         {
             return false;
         }
-        let Some(checkpoint) = KNOWN.iter().find(|c| c.size == size) else {
-            return false;
-        };
         // Two fp16 vectors per position, plus page directories, convolution
         // state, score buffers and up to 384 KiB of scratch per batch row.
-        let positions = limits.context.next_multiple_of(super::kv::PAGE) as u64;
-        let workspace =
-            checkpoint.kv_rows * positions * 4 + 16 * MIB + (384 << 10) * limits.batch as u64;
+        // For a new size the loader rechecks the actual workspace after parsing.
+        let workspace = KNOWN
+            .iter()
+            .find(|c| c.size == size)
+            .map_or(0, |checkpoint| {
+                let positions = limits.context.next_multiple_of(super::kv::PAGE) as u64;
+                checkpoint.kv_rows * positions * 4 + 16 * MIB + (384 << 10) * limits.batch as u64
+            });
         available
             .and_then(|n| n.checked_sub(limits.reserve.max(WEIGHT_HEADROOM)))
             .is_some_and(|n| n >= size + overhead(size, tile, cpu_threads) + workspace)
@@ -271,18 +277,11 @@ impl Admission {
         };
         let fits = match self {
             Self::Session { limits, .. } => {
-                if !KNOWN.iter().any(|c| c.size == size) {
-                    // The layer plan is unknown until the file is parsed, so
-                    // the KV and scratch cost cannot be added yet. Reading
-                    // straight into the final allocation avoids a second
-                    // whole-file read at the first request. The load rechecks
-                    // the actual request cost and releases the copy if needed.
-                    if free.saturating_sub(limits.reserve.max(WEIGHT_HEADROOM)) < size + overhead {
-                        return Ok(Retention::Retry("unknown_size"));
-                    }
-                    return Ok(Retention::Resident);
+                let fits = Model::can_retain_at_open(size, tile, threads, limits, available);
+                if !fits && !known_size(size) {
+                    return Ok(Retention::Retry("unknown_size"));
                 }
-                Model::can_retain_at_open(size, tile, threads, limits, available)
+                fits
             }
             // The low-level caller supplied its own weight ceiling. As before,
             // it has no session shape. The request will check the actual KV.
@@ -394,6 +393,28 @@ mod tests {
             SessionLimits::maximum(0),
             Some(u64::MAX)
         ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn unlisted_large_candidates_get_only_a_provisional_memory_check() {
+        let size = 6 << 30;
+        let cost = size + overhead(size, PAGE, 4) + WEIGHT_HEADROOM;
+        let fits = |available| {
+            Model::can_retain_at_open(size, PAGE, 4, SessionLimits::maximum(0), available)
+        };
+        assert!(fits(Some(cost)));
+        assert!(!fits(Some(cost - 1)));
+        assert!(!fits(None));
+        assert_eq!(
+            Admission::Session {
+                limits: SessionLimits::maximum(0),
+                stream: false,
+            }
+            .plan(size as usize, PAGE, 4, Some(cost))
+            .unwrap(),
+            Retention::Resident
+        );
     }
 
     #[test]

@@ -132,7 +132,10 @@ impl Session {
             ) {
                 continue;
             }
-            let mut session = Self::open_with_kernels(&path, cfg, kernels)?;
+            let mut session = match Self::open_with_kernels(&path, cfg, kernels) {
+                Err(Error::Model(_)) if path != primary => continue,
+                result => result?,
+            };
             let b = session.admission(cfg.context, cfg.context, cfg.batch)?;
             if session.model.weights_resident()
                 && b.available
