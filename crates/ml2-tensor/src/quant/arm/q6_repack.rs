@@ -19,7 +19,7 @@ pub(super) unsafe fn load(rows: &[[u8; 8]; 8], pair: usize) -> uint8x16_t {
 /// four, a value is its nibble in bits 2..6 below its high bits, which shifts
 /// with insertion form directly.
 #[inline(always)]
-unsafe fn unpack(w: &Wide6, tile: usize, chunk: usize, pair: usize) -> [uint8x16_t; 4] {
+pub(super) unsafe fn unpack(w: &Wide6, tile: usize, chunk: usize, pair: usize) -> [uint8x16_t; 4] {
     // SAFETY: loads stay inside the fixed arrays, see `load`.
     unsafe {
         let (top, even) = (vdupq_n_u8(0xc0), vdupq_n_u8(0xfc));
@@ -39,7 +39,7 @@ unsafe fn unpack(w: &Wide6, tile: usize, chunk: usize, pair: usize) -> [uint8x16
 
 /// The scales of a sub-block, one 16-bit lane per row.
 #[inline(always)]
-unsafe fn row_scales(scales: &[[i8; 8]; 16], s: usize) -> int16x8_t {
+pub(super) unsafe fn row_scales(scales: &[[i8; 8]; 16], s: usize) -> int16x8_t {
     // SAFETY: the load covers the eight scales.
     unsafe { vmovl_s8(vld1_s8(scales[s].as_ptr())) }
 }

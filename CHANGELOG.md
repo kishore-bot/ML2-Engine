@@ -2,6 +2,12 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- Q4_K and Q6_K prompts split the weights of eight rows once for all tokens of a batch, instead of once per four tokens. Scores have the same bits. On the Xiaomi Pad 7 (4 threads, 1,011-token prompt, medians of three alternating runs) the first token of an LFM2 700M Q4_K_M file comes after 2.54 s instead of 2.99 s in 0.2.1.
+- The first pass over the output matrix also works for Q8_0, with its own proven limit. On the Xiaomi Pad 7 (4 threads, prompts of about 1,000 tokens, 128 tokens, medians of three alternating runs) replies went from 41.5 to 44.0 tokens/s on an LFM2 700M Q8_0 file, from 41.1 to 44.5 on Qwen3 0.6B and from 17.1 to 18.0 on Qwen3 1.7B. The text is the same. The copy takes 53% of the output matrix and is built only when memory allows it: 57 MB more for the 700M file, 88 MB for the 0.6B and 186 MB for the 1.7B. Building it adds about 70 ms to the second and third tokens on the 1.7B, once per loaded model.
+- Some models keep most of a state in a few columns, and the limit of the first pass then left thousands of rows to score, or gave up. It now treats the 16 strongest columns exactly when more than 1,024 rows are left. On Qwen3 1.7B Q8_0 that left at most 974 rows per token in a 128-token reply, where up to 68,000 were left before. The same code serves Q6_K, where only unit tests have reached it so far.
+
 ## 0.2.1 (2026-12-24)
 
 - Guess-ahead works for models with convolution layers (LFM2, LFM2 MoE). A verify pass keeps the convolution rows it adds, so rejected tokens are undone exactly. It no longer guesses where earlier matches go on with different tokens, and its built-in costs fit the I8MM kernels. Text is unchanged. On the Xiaomi Pad 7 (4 threads, one run each way) 24 short JSON replies of an LFM2 700M Q4_K_M file took 9.0 s in total instead of 9.7 s after their first tokens, and correcting a short text took 0.45 s instead of 0.62 s. A reply that counts up in equal steps went from 67 to 144 tokens/s. Text that hardly repeats gains little or nothing.
