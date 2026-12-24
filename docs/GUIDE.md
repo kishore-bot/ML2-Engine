@@ -43,7 +43,7 @@ Formats: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL,
 
 ## Get a build
 
-**Release.** Download the CLI archive from the releases page of this repository and unpack it. The [README quick start](../README.md#quick-start) names the file. To build it yourself, follow the steps below.
+**Release.** Download the CLI archive from the releases page of this repository and unpack it. The [README quick start](../README.md#-quick-start) names the file. To build it yourself, follow the steps below.
 
 **Build the CLI.** Build on Linux or WSL. You need Rust 1.100 or later, the `aarch64-linux-android` target and the Linux NDK r30.
 
@@ -115,7 +115,7 @@ Settings are environment variables. They are read once per process, so start a n
 | `ML2_SPEC_STATS=1` | Prints guess-ahead passes and their times. |
 | `ML2_BACKEND` | `cpu` is the default and the only backend for normal runs. The GPU and Hexagon paths are experiments and fail with an error here. See [settings](SETTINGS.md#choosing-the-processor). |
 
-Test-only variables such as `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` and `ML2_GEMMA3` point the ignored model tests at a GGUF file. See [README checks](../README.md#checks).
+Test-only variables such as `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` and `ML2_GEMMA3` point the ignored model tests at a GGUF file. See [README checks](../README.md#-checks).
 
 ## Chat memory
 

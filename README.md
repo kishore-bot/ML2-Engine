@@ -1,35 +1,45 @@
 # ML2 Engine
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <img src="docs/assets/banner-light.svg" alt="ML2 Engine. Fast language models on Android ARM64, written in Rust">
-</picture>
-
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-257de0" alt="Version 0.1.0"></a>
-  <img src="https://img.shields.io/badge/platform-Android%20ARM64-257de0" alt="Platform: Android ARM64">
-  <img src="https://img.shields.io/badge/rust-1.100%2B-257de0" alt="Rust 1.100 or later">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-257de0" alt="Licence: Apache 2.0"></a>
+  <img src="docs/assets/banner.svg" alt="ML2 Engine. Fast language models on Android ARM64, written in Rust" width="100%">
 </p>
 
 <p align="center">
-  <a href="#speed">Speed</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#use-it-in-an-app">Use it in an app</a> ·
-  <a href="#supported-models">Models</a> ·
-  <a href="#documentation">Documentation</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.1.0-2563eb?style=for-the-badge" alt="Version 0.1.0"></a>
+  <img src="https://img.shields.io/badge/Android-ARM64-15803d?style=for-the-badge&logo=android&logoColor=white" alt="Platform: Android ARM64">
+  <img src="https://img.shields.io/badge/Rust-1.100%2B-c2410c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.100 or later">
+  <a href="docs/ANDROID_CONNECTOR.md"><img src="https://img.shields.io/badge/Kotlin-connector-7c3aed?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin connector"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-be185d?style=for-the-badge" alt="Licence: Apache 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#-speed">⚡ Speed</a> ·
+  <a href="#-quick-start">🚀 Quick start</a> ·
+  <a href="#-use-it-in-an-app">📱 Use it in an app</a> ·
+  <a href="#-supported-models">🧠 Models</a> ·
+  <a href="#-documentation">📚 Documentation</a> ·
+  <a href="CONTRIBUTING.md">🤝 Contributing</a>
 </p>
 
 ML2 runs GGUF models on the CPU of an Android phone or tablet. It needs no llama.cpp, GPU driver or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
-- **Fast on ARM.** Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports.
-- **Small in memory.** Weights are rearranged in place, so there is no second copy.
-- **Aware of the device.** The thread count follows heat and free memory.
-- **Faster repeated text.** The engine guesses ahead from earlier text and checks every guess, so the reply stays the same.
-- **Quick restarts.** The state of a shared prompt start can be saved to a file and reused.
+<p align="center">
+  <img src="docs/assets/stats.svg" alt="29.0 tokens per second and 1.09 seconds to the first token with a 177-token prompt, 1.8 times the reply speed of llama.cpp with a 7,151-token prompt, 8K tokens of context" width="100%">
+</p>
+<p align="center"><sub>Speeds: Qwen3 1.7B Q4_K_M on a Xiaomi Pad 7. <a href="docs/BENCHMARKS.md">Method and caveats</a>.</sub></p>
 
-## Speed
+## ✨ Why ML2
+
+| | |
+|---|---|
+| ⚡ **Fast on ARM** | Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports. |
+| 🪶 **Small in memory** | Weights are rearranged in place, so there is no second copy. |
+| 🔥 **Aware of the device** | The thread count follows heat and free memory. |
+| 🔮 **Faster repeated text** | The engine guesses ahead from earlier text and checks every guess, so the reply stays the same. |
+| 💾 **Quick restarts** | The state of a shared prompt start can be saved to a file and reused. |
+| 💬 **Real conversations** | Multi-turn chat reuses earlier turns instead of reading them again. |
+
+## ⚡ Speed
 
 Xiaomi Pad 7 tablet (Snapdragon SM7675), Q4_K_M models, against llama.cpp of 19 December 2026 at the fastest settings found for it.
 
@@ -49,9 +59,9 @@ The first token of the reply also arrives sooner:
 
 This is one tablet. A partial comparison on a Nothing Phone (3a) Pro (SM7635) is also in the benchmarks: there ML2 led on the 881- and 3,521-token prompts and was about equal on the 177-token prompt. See [all results, caveats and the method](docs/BENCHMARKS.md).
 
-## Quick start
+## 🚀 Quick start
 
-You need an ARM64 device with Android 11 or later and a [supported](#supported-models) GGUF file.
+You need an ARM64 device with Android 11 or later and a [supported](#-supported-models) GGUF file.
 
 **1. Get the program.** Download `ml2-0.1.0-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
 
@@ -84,7 +94,7 @@ cd /data/local/tmp && chmod +x ml2
 
 The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]`. The defaults are 32 tokens, a thread count chosen from the processor and 2,048 positions. Use `@stdin` as the text to read it from standard input. Replies go to standard output and timings to standard error.
 
-## Use it in an app
+## 📱 Use it in an app
 
 | Interface | Start here |
 |---|---|
@@ -92,7 +102,7 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 | C and C++ | [C interface guide](docs/C_API.md) and [ml2.h](include/ml2.h) |
 | Rust | `ml2_runtime::Session`, with examples in the [session tests](crates/ml2-runtime/tests/session.rs) |
 
-## Supported models
+## 🧠 Supported models
 
 | | |
 |---|---|
@@ -100,15 +110,15 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 | Run on a phone or tablet | Qwen3 and LFM2.5 (benchmarks), SmolLM2 (connector test) |
 | Run on a computer against llama.cpp | Llama 3.2 1B, Qwen 2.5 1.5B, Gemma 3 1B, LFM2-8B-A1B. Llama 3.2 1B matches llama.cpp byte for byte with repacking off; the others are within llama.cpp's own spread. Not yet run on a phone. |
 | Synthetic tests only | Llama 3.2 3B and Gemma 3 4B. Gemma 3 vision tensors and the 27B model are refused. |
-
-The [guide](docs/GUIDE.md#supported-devices-and-models) has the status of each family.
 | Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
 | Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
 | Context | Up to 8,192 tokens |
 
+The [guide](docs/GUIDE.md#supported-devices-and-models) has the status of each family.
+
 A file that asks for something the engine does not implement is rejected with a message.
 
-## How it fits together
+## 🧩 How it fits together
 
 ~~~mermaid
 flowchart TD
@@ -120,6 +130,16 @@ flowchart TD
     RT --> DEC[Decoder<br>tokenizer, layers, history]
     DEC --> TEN[Tensor<br>GGUF reader, ARM kernels]
     DEC -.experiment.-> GPU[Adreno GPU]
+    classDef app fill:#2563eb,stroke:#1e3a8a,color:#fff
+    classDef api fill:#7c3aed,stroke:#4c1d95,color:#fff
+    classDef core fill:#be185d,stroke:#831843,color:#fff
+    classDef low fill:#c2410c,stroke:#7c2d12,color:#fff
+    classDef lab fill:#475569,stroke:#1e293b,color:#fff
+    class CLI,KT,C app
+    class FFI api
+    class RT,DEC core
+    class HW,TEN low
+    class GPU lab
 ~~~
 
 | Folder | Contents |
@@ -135,7 +155,7 @@ flowchart TD
 | `native` | Kotlin connector and Hexagon experiment |
 | `scripts` | Builds, checks and phone measurements |
 
-## Documentation
+## 📚 Documentation
 
 | Topic | Read |
 |---|---|
@@ -145,7 +165,7 @@ flowchart TD
 | Design | [Architecture](docs/ARCHITECTURE.md), [attention and history](docs/ATTENTION_KV.md), [profile-guided builds](docs/ANDROID_PGO.md) |
 | Experiments | [Adreno runtime](docs/ADRENO_RUNTIME.md), [SmolLM2 on Adreno](docs/ADRENO_SMOL.md), [Hexagon runner](native/hexagon/README.md), [Hexagon evidence bundle](docs/HTP_BUNDLE.md) |
 
-## Checks
+## ✅ Checks
 
 ~~~sh
 cargo fmt --all --check
@@ -155,7 +175,7 @@ cargo test --locked --workspace --all-features
 
 Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` or `ML2_GEMMA3` to the matching GGUF file and add `-- --ignored --test-threads=1`.
 
-## Known limits
+## 🚧 Known limits
 
 - All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments and are never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial (single runs) and does not cover every prompt length.
@@ -166,6 +186,8 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_Q
 - A cancelled turn is rolled back. Send the same message again.
 - In a conversation, Qwen3 keeps the empty thinking block of earlier replies. The official template removes it, so later replies can differ a little from that template.
 
-## Licence
+## 📄 Licence
 
 [Apache License 2.0](LICENSE). Parts that come from other projects are listed in the [third-party notices](THIRD_PARTY_NOTICES.md).
+
+<p align="center"><sub>Built with 🦀 Rust for 📱 Android ARM64 · <a href="../../issues/new/choose">Report a problem</a> · <a href="SECURITY.md">Security</a> · <a href="CODE_OF_CONDUCT.md">Code of conduct</a></sub></p>

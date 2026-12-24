@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: User guide
+    url: https://github.com/kishore-bot/ML2-Engine/blob/prod-release/docs/GUIDE.md
+    about: Setup, settings and common questions
+  - name: Benchmarks and method
+    url: https://github.com/kishore-bot/ML2-Engine/blob/prod-release/docs/BENCHMARKS.md
+    about: Read this before you report a speed difference

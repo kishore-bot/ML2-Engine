@@ -1,0 +1,19 @@
+name: Feature request
+description: A model, number format, device or interface you would like ML2 to support
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need, and what for
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Model or device, if it applies
+      placeholder: Qwen3 4B Q4_K_M on a Snapdragon SM7675
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you manage without it today
