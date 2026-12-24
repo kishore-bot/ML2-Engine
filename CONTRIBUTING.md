@@ -10,7 +10,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 ~~~
 
-Run these on Linux or WSL with Rust 1.100 or later. Tests with real models are described in the [README](README.md#checks).
+Run these on Linux or WSL with Rust 1.100 or later. Tests with real models are described in the [README](README.md#-checks).
 
 ## Rules for the engine
 
