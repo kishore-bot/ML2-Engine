@@ -27,7 +27,7 @@ body:
     id: version
     attributes:
       label: ML2 version or commit
-      placeholder: 0.1.0
+      placeholder: 0.2.0
     validations:
       required: true
   - type: textarea

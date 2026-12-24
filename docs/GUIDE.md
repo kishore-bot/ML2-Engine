@@ -58,7 +58,7 @@ cp target/aarch64-linux-android/thin/ml2 .
 
 | Variable | Effect |
 |---|---|
-| `ML2_BUILD_LTO=off` or `fat` | Plain release profile, or fat LTO. The default is thin LTO. |
+| `ML2_BUILD_LTO=off` or `fat` | Plain release profile, or fat LTO with symbols stripped, as in the published releases from 0.2.0. The default is thin LTO, which is as fast. |
 | `ML2_BUILD_CPU=sm7635` | Builds for dot product, I8MM, LSE and RCpc. The result crashes (SIGILL) on CPUs without them. |
 | `ML2_BUILD_PGO=file.profdata` | Uses a merged profile. See [profile-guided builds](ANDROID_PGO.md). |
 
