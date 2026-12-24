@@ -18,12 +18,12 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - The documentation covers the status of each model family, the environment settings, and a user guide. A partial phone comparison (Nothing Phone (3a) Pro, SM7635) is in the benchmarks, with its caveats.
 - Multi-turn chat. `ml2_conversation_v1` (C), `beginConversation`, `sendTurn` and `endConversation` (Kotlin) keep a transcript on one session. Each turn is byte-identical to a fresh evaluation of the whole transcript. A cancelled turn is rolled back, and a turn that would not fit the context fails without changes. The sample app keeps its conversation and has a "New chat" button. The app compiles, but its chat screen has not been run on a device.
 - Faster mixture-of-experts layers: gate and up projections run in one pass on a shared packed input, and the router has an ARM vector path. Output is unchanged, at 1, 4 and 8 threads, on a computer.
-- Gemma 3 sliding-window attention splits keys into fixed spans and runs on the thread pool. A 1,503-token prompt reached its first token in about half the time at 8 threads, on a computer. KV rows for the next layer are prefetched on ARM.
-- ARM vector code prepares Q8_0 inputs. A bit-for-bit test against the scalar code is written but has not been run on a device.
+- Gemma 3 sliding-window attention splits keys into fixed spans and runs on the thread pool. A 1,503-token prompt reached its first token in about half the time at 8 threads, on a computer.
+- ARM vector code prepares Q8_0 inputs. It matches the scalar code bit for bit on the Xiaomi Pad 7.
 - `ml2_wait_event_v1` (C) and `awaitEvent` (Kotlin) wait for the next token instead of polling. The sample app uses them.
 - `scripts/android-bench.py` can wait for the battery and CPU to cool before each trial and records whether a trial was throttled.
-- Saved prompts and chat turns are reused to the exact token, or in 16-token steps for models with convolution layers such as LFM2, and generated tokens are kept for the next turn. Saved prompt files from older versions are not reused. Partly tested on a computer; the last edits have not been compiled.
-- Guess-ahead (`ML2_SPEC_NGRAM`) decides when to draft from costs measured on the device during calibration, and uses the previous fixed costs when calibration has not run. Output does not depend on these costs. Not yet compiled or run.
+- Saved prompts and chat turns are reused to the exact token, or in 16-token steps for models with convolution layers such as LFM2, and generated tokens are kept for the next turn. Saved prompt files from older versions are not reused. Unit tests pass on a computer and on the Xiaomi Pad 7; the last edits have not been run with a real model.
+- Guess-ahead (`ML2_SPEC_NGRAM`) decides when to draft from costs measured on the device during calibration, and uses the previous fixed costs when calibration has not run. Output does not depend on these costs. Not yet run with a real model.
 
 ## 0.1.0 (2026-12-20)
 

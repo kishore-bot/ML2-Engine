@@ -164,6 +164,8 @@ impl Session {
         }
         let token = *ids.first()?;
         let context = speculate::MAX_DRAFT + 2;
+        // A request refuses a batch larger than its context.
+        let batch = batch.min(context);
         if batch <= speculate::MAX_DRAFT || context > self.config.context {
             return None;
         }
@@ -184,6 +186,8 @@ impl Session {
             for round in 0..=REPEATS {
                 let begin = Instant::now();
                 ctx.evaluate(&[token]).ok()?;
+                // `verify` scores its rows, so the step must score its own.
+                ctx.greedy_token().ok()?;
                 let step = begin.elapsed().as_secs_f32();
                 ctx.rewind(base).ok()?;
                 if round > 0 {

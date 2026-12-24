@@ -197,8 +197,6 @@ fn exact_block<const FP32: bool, const N: usize>(
     let end = visible + (N - 1);
     cache.visit(groups, end, 0, 0);
     for (position, (k, v)) in cache.iter().take(end).enumerate() {
-        // Each KV page is a separate allocation. Warm the next one.
-        cache.prefetch_next(position);
         // Exclude queries before this position in the triangular causal tail.
         let first_query = if N == 1 {
             0
