@@ -105,7 +105,7 @@ impl RequestVocabulary {
     }
 }
 
-/// Longest pass that a model with convolution layers can undo in part.
+/// Longest `verify` pass that a model with convolution layers can undo in part.
 pub(super) const UNDO_ROWS: usize = 16;
 
 /// One sequence with private attention, convolution, and logit state.
@@ -510,10 +510,9 @@ impl RequestContext<'_> {
         self.undo_steps = true;
     }
 
-    /// Keep the convolution rows of the next pass over `rows` positions.
-    fn begin_trail(&mut self, rows: usize, wanted: bool) {
+    /// Keep the convolution rows of the next pass if `wanted`.
+    fn begin_trail(&mut self, wanted: bool) {
         self.workspace.keep_trail = wanted
-            && rows <= UNDO_ROWS
             && self
                 .states
                 .iter()
@@ -586,7 +585,7 @@ impl RequestContext<'_> {
             self.workspace.recycle(row);
         }
         self.scores.clear();
-        self.begin_trail(ids.len(), true);
+        self.begin_trail(ids.len() <= UNDO_ROWS);
         let result = self
             .model
             .hidden_rows(&self.ids, &mut self.states, &mut self.workspace, ids.len())
@@ -631,7 +630,9 @@ impl RequestContext<'_> {
             self.workspace.recycle(row);
         }
         self.scores.clear();
-        self.begin_trail(ids.len(), self.undo_steps);
+        // A recorded prompt needs the state at every page boundary it passes.
+        let pages = self.recording && resume::passes_page(self.position, self.position + ids.len());
+        self.begin_trail(pages || self.undo_steps && ids.len() <= UNDO_ROWS);
         match self
             .model
             .hidden(&self.ids, &mut self.states, &mut self.workspace, predict)

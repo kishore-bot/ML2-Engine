@@ -1,6 +1,6 @@
 //! NEON kernels for Q8_0: activation packing of one 32-value block and the
 //! weight projections. They return the same values as the scalar code, to the bit.
-use super::super::q8_repack::{OneBlock, TokenBlock, Wide8};
+use super::super::repack32::{OneBlock, TokenBlock, Wide4, Wide8};
 use super::integer_add;
 use super::tile::{mmla, pair};
 use std::arch::{aarch64::*, asm};
@@ -173,6 +173,29 @@ pub(super) unsafe fn row<const SDOT: bool>(x: Row<'_>, w: Row<'_>) -> f32 {
     sum
 }
 
+/// `row` for Q4_0, with the same arithmetic.
+/// SAFETY: the caller checks NEON and, when SDOT is true, DOTPROD.
+#[inline(always)]
+pub(super) unsafe fn row4<const SDOT: bool>(x: Row<'_>, w: &[[u8; 18]]) -> f32 {
+    let mut sum = 0f32;
+    for (a, b) in x.iter().zip(w) {
+        // SAFETY: the load covers bytes 2..18, and `values` stays in a block.
+        let total = unsafe {
+            let q = vld1q_u8(b.as_ptr().add(2));
+            let value = |q| vreinterpretq_s8_u8(vsubq_u8(q, vdupq_n_u8(8)));
+            let low = value(vandq_u8(q, vdupq_n_u8(15)));
+            let high = value(vshrq_n_u8::<4>(q));
+            vaddvq_s32(vaddq_s32(
+                super::integer_dot::<SDOT>(low, values(a, 0)),
+                super::integer_dot::<SDOT>(high, values(a, 1)),
+            ))
+        };
+        let scale = crate::cpu::decode_half_hw(&a[..2]) * crate::cpu::decode_half_hw(&b[..2]);
+        sum = scale.mul_add(total as f32, sum);
+    }
+    sum
+}
+
 /// Eight half-precision scales as two vectors.
 #[inline(always)]
 unsafe fn wide_scales(d: &[[u8; 2]; 8]) -> [float32x4_t; 2] {
@@ -258,5 +281,68 @@ pub(in crate::quant) unsafe fn wide_one(groups: &[Wide8], x: &[OneBlock]) -> [f3
         vst1q_f32(out.as_mut_ptr(), acc[0]);
         vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
         out
+    }
+}
+
+/// Eight interleaved Q4_0 rows by one token.
+/// SAFETY: the caller checks NEON and DOTPROD.
+#[target_feature(enable = "neon,dotprod")]
+pub(in crate::quant) unsafe fn wide_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; 8] {
+    // SAFETY: every load covers one whole array of its struct.
+    unsafe {
+        let top = vdupq_n_u8(0xf0);
+        let mut acc = [vdupq_n_f32(0.); 2];
+        for (group, a) in groups.iter().zip(x) {
+            // [row pair], lanes [r0, r0, r1, r1], sixteen times the sums.
+            let mut z = [vdupq_n_s32(0); 4];
+            let x = |chunk: usize| {
+                let p = a.values.as_ptr().add(8 * chunk);
+                vreinterpretq_s8_s64(vld1q_dup_s64(p.cast()))
+            };
+            for (h, w) in group.w.iter().enumerate() {
+                let (left, right) = (x(h), x(h + 2));
+                for (z, w) in z.iter_mut().zip(w.as_chunks::<2>().0) {
+                    let w = vld1q_u8(w.as_ptr().cast());
+                    let low = vreinterpretq_s8_u8(vshlq_n_u8::<4>(w));
+                    let high = vreinterpretq_s8_u8(vandq_u8(w, top));
+                    *z = integer_add(*z, low, left);
+                    *z = integer_add(*z, high, right);
+                }
+            }
+            let [lo, hi] = wide_scales(&group.d);
+            let sums = [vpaddq_s32(z[0], z[1]), vpaddq_s32(z[2], z[3])];
+            for ((acc, sum), d) in acc.iter_mut().zip(sums).zip([lo, hi]) {
+                // At most 2^19, so the conversion and the division are exact.
+                let sum = vcvtq_n_f32_s32::<4>(sum);
+                *acc = vfmaq_f32(*acc, sum, vmulq_n_f32(d, a.scale));
+            }
+        }
+        let mut out = [0.; 8];
+        vst1q_f32(out.as_mut_ptr(), acc[0]);
+        vst1q_f32(out.as_mut_ptr().add(4), acc[1]);
+        out
+    }
+}
+
+/// `Wide4::expand` for a run of blocks.
+/// SAFETY: the caller checks NEON.
+#[target_feature(enable = "neon")]
+pub(in crate::quant) unsafe fn expand(groups: &[Wide4], out: &mut [Wide8]) {
+    for (group, out) in groups.iter().zip(out) {
+        out.d = group.d;
+        let (first, second) = out.w.split_at_mut(2);
+        for ((w, low), high) in group.w.iter().zip(first).zip(second) {
+            let pairs = low.as_chunks_mut::<2>().0.iter_mut();
+            let pairs = pairs.zip(high.as_chunks_mut::<2>().0);
+            for (w, (low, high)) in w.as_chunks::<2>().0.iter().zip(pairs) {
+                // SAFETY: the load and both stores cover two arrays of eight.
+                unsafe {
+                    let w = vld1q_s8(w.as_ptr().cast());
+                    let left = vshrq_n_s8::<4>(vshlq_n_s8::<4>(w));
+                    vst1q_s8(low.as_mut_ptr().cast(), left);
+                    vst1q_s8(high.as_mut_ptr().cast(), vshrq_n_s8::<4>(w));
+                }
+            }
+        }
     }
 }

@@ -113,6 +113,10 @@ unsafe fn dot_row<const WIDTH: usize, const SDOT: bool>(x: &[u8], w: &[u8]) -> f
         // SAFETY: same requirements as this function.
         return unsafe { q8::row::<SDOT>(x.as_chunks().0, w.as_chunks().0) };
     }
+    if WIDTH == 18 {
+        // SAFETY: same requirements as this function.
+        return unsafe { q8::row4::<SDOT>(x.as_chunks().0, w.as_chunks().0) };
+    }
     // SAFETY: the enclosing dispatch requires NEON.
     let mut lo = unsafe { vdupq_n_f32(0.) };
     let mut hi = lo;
@@ -120,20 +124,9 @@ unsafe fn dot_row<const WIDTH: usize, const SDOT: bool>(x: &[u8], w: &[u8]) -> f
         // Both loads stay inside their fixed-width chunks. Keep the original
         // two sets of four integer sums separate until the final reduction.
         unsafe {
-            let (l, h) = if WIDTH == 18 {
-                let q = vld1q_u8(b.as_ptr().add(2));
-                let bias = vdupq_n_u8(8);
-                (
-                    vreinterpretq_s8_u8(vsubq_u8(vandq_u8(q, vdupq_n_u8(15)), bias)),
-                    vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8::<4>(q), bias)),
-                )
-            } else {
-                let q = vld1q_u8(b.as_ptr().add(6));
-                (
-                    expand(vandq_u8(q, vdupq_n_u8(15)), b[2], b[3]),
-                    expand(vshrq_n_u8::<4>(q), b[4], b[5]),
-                )
-            };
+            let q = vld1q_u8(b.as_ptr().add(6));
+            let l = expand(vandq_u8(q, vdupq_n_u8(15)), b[2], b[3]);
+            let h = expand(vshrq_n_u8::<4>(q), b[4], b[5]);
             let u = vld1q_s8(a.as_ptr().add(2).cast());
             let v = vld1q_s8(a.as_ptr().add(18).cast());
             let scale = decode_half([a[0], a[1]]) * decode_half([b[0], b[1]]);

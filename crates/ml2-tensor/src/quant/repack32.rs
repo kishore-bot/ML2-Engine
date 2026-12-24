@@ -1,4 +1,4 @@
-//! Q8_0 rows interleaved for SMMLA kernels on four tokens.
+//! Q8_0 and Q4_0 rows interleaved for SMMLA kernels on four tokens.
 //!
 //! Pairing rows and pairing tokens each depend on one operand only, so both
 //! happen once, outside the product: rows when the model opens, in the bytes
@@ -6,16 +6,24 @@
 //! left with loads, integer products and one FMA per block, row and token.
 //!
 //! That FMA adds the exact i32 sum of the block, scaled by `x_scale * w_scale`,
-//! as in every other Q8_0 path, so scores match `Packed32::dot` to the bit.
+//! as in every other path of the two formats, so scores match `Packed32::dot`
+//! to the bit.
+//!
+//! Q4_0 rows stay packed in memory. A prompt expands eight of them once for all
+//! its token groups and runs the Q8_0 kernel on that copy. A single token splits
+//! the nibbles as it reads them, because it uses them only once.
 use super::fill::Fill;
 use super::{Packed32, arm_reference};
 use crate::cpu::decode_half;
+use crate::gguf::Kind;
 
 const WIDE: usize = 8;
 const TOKENS: usize = 4;
 const BLOCK: usize = 34;
+const BLOCK4: usize = 18;
 
-/// One 32-column block of eight rows, in the bytes it takes in the file.
+/// One 32-column block of eight Q8_0 rows, in the bytes it takes in the file.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct Wide8 {
     /// Block scale of each row, half precision.
@@ -27,12 +35,76 @@ pub(super) struct Wide8 {
 const WIDE_BYTES: usize = size_of::<Wide8>();
 const _: () = assert!(WIDE_BYTES == WIDE * BLOCK && align_of::<Wide8>() == 1);
 
-impl Wide8 {
-    fn checked(rows: [&[u8; BLOCK]; WIDE]) -> Result<Self, String> {
-        let d = rows.map(|b| [b[0], b[1]]);
-        if !d.iter().all(|&v| decode_half(v).is_finite()) {
-            return Err("nonfinite Q8_0 scale".into());
+/// One 32-column block of eight Q4_0 rows, in the bytes it takes in the file.
+#[repr(C)]
+pub(super) struct Wide4 {
+    /// Block scale of each row, half precision.
+    pub(super) d: [[u8; 2]; WIDE],
+    /// [half][row]. The low nibbles of half `h` are the eight-column chunk `h`
+    /// and the high ones chunk `h + 2`, each in two's complement.
+    pub(super) w: [[[u8; 8]; WIDE]; 2],
+}
+
+const WIDE4_BYTES: usize = size_of::<Wide4>();
+const _: () = assert!(WIDE4_BYTES == WIDE * BLOCK4 && align_of::<Wide4>() == 1);
+
+/// The block scales of eight rows, which must be finite.
+fn row_scales<const B: usize>(rows: [&[u8; B]; WIDE]) -> Result<[[u8; 2]; WIDE], String> {
+    let d = rows.map(|b| [b[0], b[1]]);
+    if !d.iter().all(|&v| decode_half(v).is_finite()) {
+        return Err("nonfinite block scale".into());
+    }
+    Ok(d)
+}
+
+/// The two values of a byte of `Wide4::w`.
+fn nibbles(b: u8) -> [i8; 2] {
+    [((b << 4) as i8) >> 4, (b as i8) >> 4]
+}
+
+impl Wide4 {
+    fn checked(rows: [&[u8; BLOCK4]; WIDE]) -> Result<Self, String> {
+        let d = row_scales(rows)?;
+        let mut w = [[[0; 8]; WIDE]; 2];
+        for (r, b) in rows.into_iter().enumerate() {
+            for (half, eight) in w.iter_mut().zip(b[2..].as_chunks::<8>().0) {
+                // The file stores value + 8. Flipping the top bit of a nibble
+                // subtracts 8 modulo 16.
+                half[r] = eight.map(|b| b ^ 0x88);
+            }
         }
+        Ok(Self { d, w })
+    }
+
+    fn slice(data: &[u8]) -> &[Self] {
+        // SAFETY: as for `Wide8::slice`.
+        unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / WIDE4_BYTES) }
+    }
+
+    /// The same rows as Q8_0 blocks.
+    fn expand(&self) -> Wide8 {
+        let mut w = [[[0; 8]; WIDE]; 4];
+        for (h, half) in self.w.iter().enumerate() {
+            for (r, eight) in half.iter().enumerate() {
+                for (i, &b) in eight.iter().enumerate() {
+                    let [low, high] = nibbles(b);
+                    w[h][r][i] = low as u8;
+                    w[h + 2][r][i] = high as u8;
+                }
+            }
+        }
+        Wide8 { d: self.d, w }
+    }
+}
+
+impl Wide8 {
+    const ZERO: Self = Self {
+        d: [[0; 2]; WIDE],
+        w: [[[0; 8]; WIDE]; 4],
+    };
+
+    fn checked(rows: [&[u8; BLOCK]; WIDE]) -> Result<Self, String> {
+        let d = row_scales(rows)?;
         let mut w = [[[0; 8]; WIDE]; 4];
         for (r, b) in rows.into_iter().enumerate() {
             for (chunk, eight) in w.iter_mut().zip(b[2..].as_chunks::<8>().0) {
@@ -69,7 +141,7 @@ enum Form {
     One(Vec<OneBlock>),
 }
 
-/// Activations arranged for `Q8Ref`. Build once, share between all rows and
+/// Activations arranged for `Ref32`. Build once, share between all rows and
 /// threads.
 pub struct Q8Tokens {
     form: Form,
@@ -107,7 +179,7 @@ impl Q8Tokens {
         })
     }
 
-    /// One token, for `Q8Ref::dot_one`.
+    /// One token, for `Ref32::dot_one`.
     pub fn single(token: &Packed32) -> Result<Self, &'static str> {
         let blocks = token.0.as_chunks::<BLOCK>().0.iter().map(|b| OneBlock {
             values: *b[2..].first_chunk().unwrap(),
@@ -165,6 +237,25 @@ fn reference_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
     acc
 }
 
+/// Portable form of the 8x1 kernel for Q4_0.
+fn reference_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; WIDE] {
+    let mut acc = [0f32; WIDE];
+    for (group, a) in groups.iter().zip(x) {
+        for (r, acc) in acc.iter_mut().enumerate() {
+            let mut total = 0i32;
+            for (h, half) in group.w.iter().enumerate() {
+                for (i, &b) in half[r].iter().enumerate() {
+                    let [low, high] = nibbles(b).map(i32::from);
+                    let x = |chunk: usize| i32::from(a.values[8 * chunk + i] as i8);
+                    total += low * x(h) + high * x(h + 2);
+                }
+            }
+            *acc = (a.scale * decode_half(group.d[r])).mul_add(total as f32, *acc);
+        }
+    }
+    acc
+}
+
 fn i8mm() -> bool {
     let isa = crate::arm_isa::capabilities();
     cfg!(all(target_arch = "aarch64", target_endian = "little"))
@@ -191,33 +282,87 @@ fn kernel_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
     reference_one(groups, x)
 }
 
-/// Eight-row groups of a Q8_0 matrix, repacked where it lies.
-#[derive(Clone, Copy)]
-pub struct Q8Ref<'a> {
-    groups: &'a [Wide8],
-    rows: usize,
-    blocks: usize,
+fn kernel_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; WIDE] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if i8mm() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::q8::wide_one4(groups, x) };
+    }
+    reference_one4(groups, x)
 }
 
-impl<'a> Q8Ref<'a> {
+fn expand(groups: &[Wide4], out: &mut [Wide8]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if i8mm() {
+        // SAFETY: NEON was detected. All loads and stores cover whole arrays.
+        return unsafe { super::arm::q8::expand(groups, out) };
+    }
+    for (group, out) in groups.iter().zip(out) {
+        *out = group.expand();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Groups<'a> {
+    Eight(&'a [Wide8]),
+    Four(&'a [Wide4]),
+}
+
+/// Eight-row groups of a Q8_0 or Q4_0 matrix, repacked where it lies.
+#[derive(Clone, Copy)]
+pub struct Ref32<'a> {
+    groups: Groups<'a>,
+    rows: usize,
+    blocks: usize,
+    /// Bytes of a row, for the dispatch record.
+    stride: usize,
+}
+
+impl<'a> Ref32<'a> {
     /// Rows scored together. Ranges starting and ending on it waste no work.
     pub const ROWS: usize = WIDE;
 
     /// Repack `data`, whole rows of `stride` bytes, without a copy. The number
     /// of rows must be a multiple of `ROWS`. After an error the content is lost.
-    pub fn place(data: &mut [u8], stride: usize, fill: &mut impl Fill) -> Result<(), String> {
-        super::fill::place::<BLOCK, WIDE_BYTES, _>(data, stride, fill, Wide8::checked)
+    pub fn place(
+        kind: Kind,
+        data: &mut [u8],
+        stride: usize,
+        fill: &mut impl Fill,
+    ) -> Result<(), String> {
+        use super::fill::place;
+        match kind {
+            Kind::Q8_0 => place::<BLOCK, WIDE_BYTES, _>(data, stride, fill, Wide8::checked),
+            Kind::Q4_0 => place::<BLOCK4, WIDE4_BYTES, _>(data, stride, fill, Wide4::checked),
+            _ => Err("not a Q8_0 or Q4_0 matrix".into()),
+        }
     }
 
     /// The bytes `place` left behind.
-    pub fn placed(data: &'a [u8], stride: usize) -> Option<Self> {
-        let whole = stride != 0 && stride.is_multiple_of(BLOCK) && !data.is_empty();
+    pub fn placed(kind: Kind, data: &'a [u8], stride: usize) -> Option<Self> {
+        let block = match kind {
+            Kind::Q8_0 => BLOCK,
+            Kind::Q4_0 => BLOCK4,
+            _ => return None,
+        };
+        let whole = stride != 0 && stride.is_multiple_of(block) && !data.is_empty();
         let group = WIDE.checked_mul(stride)?;
         (whole && data.len().is_multiple_of(group)).then(|| Self {
-            groups: Wide8::slice(data),
+            groups: match kind {
+                Kind::Q4_0 => Groups::Four(Wide4::slice(data)),
+                _ => Groups::Eight(Wide8::slice(data)),
+            },
             rows: data.len() / stride,
-            blocks: stride / BLOCK,
+            blocks: stride / block,
+            stride,
         })
+    }
+
+    fn kind(&self) -> Kind {
+        match self.groups {
+            Groups::Eight(_) => Kind::Q8_0,
+            Groups::Four(_) => Kind::Q4_0,
+        }
     }
 
     fn check(&self, first: usize, count: usize) -> Result<(), &'static str> {
@@ -254,9 +399,13 @@ impl<'a> Q8Ref<'a> {
         let end = first + count;
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
-            crate::dispatch::record(crate::gguf::Kind::Q8_0, path, WIDE, 1, self.blocks * BLOCK);
-            let groups = &self.groups[index * self.blocks..][..self.blocks];
-            for (r, score) in kernel_one(groups, x).into_iter().enumerate() {
+            crate::dispatch::record(self.kind(), path, WIDE, 1, self.stride);
+            let blocks = index * self.blocks..(index + 1) * self.blocks;
+            let scores = match self.groups {
+                Groups::Eight(groups) => kernel_one(&groups[blocks], x),
+                Groups::Four(groups) => kernel_one4(&groups[blocks], x),
+            };
+            for (r, score) in scores.into_iter().enumerate() {
                 if base + r < first || base + r >= end {
                     continue;
                 }
@@ -292,18 +441,23 @@ impl<'a> Q8Ref<'a> {
             "scalar_repack"
         };
         let end = first + count;
+        let mut expanded = match self.groups {
+            Groups::Eight(_) => Vec::new(),
+            Groups::Four(_) => vec![Wide8::ZERO; self.blocks],
+        };
         // Row groups outside so one stays cached for every token group.
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
-            let groups = &self.groups[index * self.blocks..][..self.blocks];
+            let blocks = index * self.blocks..(index + 1) * self.blocks;
+            let groups = match self.groups {
+                Groups::Eight(groups) => &groups[blocks],
+                Groups::Four(groups) => {
+                    expand(&groups[blocks], &mut expanded);
+                    &expanded
+                }
+            };
             for (g, x) in tokens.iter().enumerate() {
-                crate::dispatch::record(
-                    crate::gguf::Kind::Q8_0,
-                    path,
-                    WIDE,
-                    x.count,
-                    self.blocks * BLOCK,
-                );
+                crate::dispatch::record(self.kind(), path, WIDE, x.count, self.stride);
                 for (r, row) in kernel_batch(groups, x.batch()).iter().enumerate() {
                     if base + r < first || base + r >= end {
                         continue;
@@ -324,7 +478,6 @@ impl<'a> Q8Ref<'a> {
 mod tests {
     use super::super::fill::Serial;
     use super::*;
-    use crate::gguf::Kind;
 
     fn bytes(seed: u32) -> impl FnMut() -> u8 {
         let mut state = seed;
@@ -334,14 +487,18 @@ mod tests {
         }
     }
 
-    fn weights(rows: usize, blocks: usize) -> Vec<u8> {
-        let mut data = vec![0u8; rows * blocks * BLOCK];
+    const KINDS: [(Kind, usize); 2] = [(Kind::Q8_0, BLOCK), (Kind::Q4_0, BLOCK4)];
+
+    fn weights(rows: usize, blocks: usize, width: usize) -> Vec<u8> {
+        let mut data = vec![0u8; rows * blocks * width];
         data.fill_with(bytes(0x51f0a3c9));
         let scales = [0x3555u16, 0xb7af, 0x8001, 0x0000, 0x03ff, 0x0400, 0xa289];
-        for (i, b) in data.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+        // The most negative weight of either format.
+        let least = if width == BLOCK { 0x80 } else { 0 };
+        for (i, b) in data.chunks_exact_mut(width).enumerate() {
             b[..2].copy_from_slice(&scales[i % scales.len()].to_le_bytes());
             if i % 5 == 0 {
-                b[2..].fill(0x80);
+                b[2..].fill(least);
             }
         }
         data
@@ -368,17 +525,20 @@ mod tests {
         if arm_reference() {
             return;
         }
-        for (rows, blocks) in [(8, 1), (24, 3), (16, 48)] {
-            let stride = blocks * BLOCK;
-            let data = weights(rows, blocks);
+        let shapes = [(8, 1), (24, 3), (16, 48)];
+        for ((rows, blocks), (kind, width)) in
+            shapes.into_iter().flat_map(|s| KINDS.map(|k| (s, k)))
+        {
+            let stride = blocks * width;
+            let data = weights(rows, blocks, width);
             let mut placed = data.clone();
-            Q8Ref::place(&mut placed, stride, &mut Serial).unwrap();
-            let matrix = Q8Ref::placed(&placed, stride).unwrap();
+            Ref32::place(kind, &mut placed, stride, &mut Serial).unwrap();
+            let matrix = Ref32::placed(kind, &placed, stride).unwrap();
             let xs = tokens(7, blocks);
             let want: Vec<Vec<u32>> = data
                 .chunks_exact(stride)
                 .map(|w| {
-                    let dot = |x: &Packed32| x.dot(Kind::Q8_0, w).unwrap().to_bits();
+                    let dot = |x: &Packed32| x.dot(kind, w).unwrap().to_bits();
                     xs.iter().map(dot).collect()
                 })
                 .collect();
@@ -412,37 +572,55 @@ mod tests {
             }
             // The portable kernels, whatever this CPU runs above.
             let four = Q8Tokens::new(&xs[..4]).unwrap();
-            let got = reference_batch(&matrix.groups[..blocks], four.batch());
+            let groups: Vec<Wide8> = match matrix.groups {
+                Groups::Eight(groups) => groups[..blocks].to_vec(),
+                Groups::Four(groups) => groups[..blocks].iter().map(Wide4::expand).collect(),
+            };
+            let got = reference_batch(&groups, four.batch());
             for (row, want) in got.iter().zip(&want) {
                 assert_eq!(row.map(f32::to_bits), want[..4]);
             }
             let Form::One(one) = Q8Tokens::single(&xs[1]).unwrap().form else {
                 panic!()
             };
-            let got = reference_one(&matrix.groups[..blocks], &one);
-            for (v, want) in got.iter().zip(&want) {
-                assert_eq!(v.to_bits(), want[1]);
+            let mut got = vec![reference_one(&groups, &one)];
+            if let Groups::Four(groups) = matrix.groups {
+                got.push(reference_one4(&groups[..blocks], &one));
+                let mut fast = vec![Wide8::ZERO; blocks];
+                expand(&groups[..blocks], &mut fast);
+                for (a, b) in fast.iter().zip(groups) {
+                    assert!((a.d, a.w) == (b.expand().d, b.expand().w));
+                }
+            }
+            for got in got {
+                for (v, want) in got.iter().zip(&want) {
+                    assert_eq!(v.to_bits(), want[1]);
+                }
             }
         }
     }
 
     #[test]
     fn bad_shapes_and_scales_are_refused() {
-        let mut data = weights(9, 1);
-        assert!(Q8Ref::place(&mut data, BLOCK, &mut Serial).is_err());
-        assert!(Q8Ref::placed(&data, BLOCK).is_none());
-        let mut data = weights(8, 2);
-        data[3 * 2 * BLOCK + BLOCK..][..2].copy_from_slice(&0x7c00u16.to_le_bytes());
-        assert!(Q8Ref::place(&mut data, 2 * BLOCK, &mut Serial).is_err());
-        let mut data = weights(8, 2);
-        Q8Ref::place(&mut data, 2 * BLOCK, &mut Serial).unwrap();
-        let matrix = Q8Ref::placed(&data, 2 * BLOCK).unwrap();
-        let narrow = tokens(1, 1);
-        let group = [Q8Tokens::new(&narrow).unwrap()];
-        assert!(matrix.dot_rows(&group, 0, 8, |_, _, _| {}).is_err());
-        assert!(matrix.dot_rows(&[], 0, 8, |_, _, _| {}).is_err());
-        let one = Q8Tokens::single(&tokens(1, 2)[0]).unwrap();
-        assert!(matrix.dot_one(&one, 1, 8, |_, _| {}).is_err());
+        for (kind, width) in KINDS {
+            let mut data = weights(9, 1, width);
+            assert!(Ref32::place(kind, &mut data, width, &mut Serial).is_err());
+            assert!(Ref32::placed(kind, &data, width).is_none());
+            let mut data = weights(8, 2, width);
+            data[3 * 2 * width + width..][..2].copy_from_slice(&0x7c00u16.to_le_bytes());
+            assert!(Ref32::place(kind, &mut data, 2 * width, &mut Serial).is_err());
+            let mut data = weights(8, 2, width);
+            assert!(Ref32::place(Kind::Q5_0, &mut data, 2 * width, &mut Serial).is_err());
+            assert!(Ref32::placed(Kind::Q5_0, &data, 2 * width).is_none());
+            Ref32::place(kind, &mut data, 2 * width, &mut Serial).unwrap();
+            let matrix = Ref32::placed(kind, &data, 2 * width).unwrap();
+            let narrow = tokens(1, 1);
+            let group = [Q8Tokens::new(&narrow).unwrap()];
+            assert!(matrix.dot_rows(&group, 0, 8, |_, _, _| {}).is_err());
+            assert!(matrix.dot_rows(&[], 0, 8, |_, _, _| {}).is_err());
+            let one = Q8Tokens::single(&tokens(1, 2)[0]).unwrap();
+            assert!(matrix.dot_one(&one, 1, 8, |_, _| {}).is_err());
+        }
         assert!(Q8Tokens::new(&[]).is_err());
     }
 }

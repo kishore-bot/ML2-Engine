@@ -113,20 +113,22 @@ macro_rules! repacked {
         }
     };
 }
-/// A Q8_0 matrix that `Reader::place` repacked. It never has a separate copy.
-macro_rules! placed_q8 {
+/// A Q8_0 or Q4_0 matrix that `Reader::place` repacked. It never has a separate
+/// copy.
+macro_rules! placed_32 {
     ($reader:ident, $span:expr) => {
-        ($reader.placed && $span.kind == Kind::Q8_0)
+        ($reader.placed && matches!($span.kind, Kind::Q8_0 | Kind::Q4_0))
             .then(|| placed_bytes(&$reader.resident, &$reader.holes, $span))
             .flatten()
-            .and_then(|data| quant::Q8Ref::placed(data, $span.stride))
+            .and_then(|data| quant::Ref32::placed($span.kind, data, $span.stride))
     };
 }
 /// A matrix that `Reader::place` repacked, for one token.
 pub(super) enum Placed<'a> {
     Q4(quant::Q4kRef<'a>),
     Q6(quant::Q6kRef<'a>),
-    Q8(quant::Q8Ref<'a>),
+    /// Q8_0 or Q4_0.
+    Small(quant::Ref32<'a>),
 }
 
 /// One activation in the forms that a set of `Placed` matrices reads.
@@ -141,7 +143,7 @@ impl PlacedToken {
         let any = |f: fn(&Placed<'_>) -> bool| matrices.iter().any(f);
         let q4 = any(|m| matches!(m, Placed::Q4(_)));
         let q6 = any(|m| matches!(m, Placed::Q6(_)));
-        let q8 = any(|m| matches!(m, Placed::Q8(_)));
+        let q8 = any(|m| matches!(m, Placed::Small(_)));
         let k = (q4 || q6).then(|| quant::PackedK::new(x)).transpose()?;
         let k = k.as_ref();
         Ok(Self {
@@ -156,7 +158,7 @@ impl PlacedToken {
 
 impl Placed<'_> {
     /// Row groups of every repacked format. Chunks are whole groups.
-    const ROWS: usize = quant::Q8Ref::ROWS;
+    const ROWS: usize = quant::Ref32::ROWS;
 
     pub(super) fn chunk(rows: usize, threads: usize) -> usize {
         rows.div_ceil(threads * super::pool::PARTS)
@@ -174,7 +176,7 @@ impl Placed<'_> {
         match self {
             Self::Q4(m) => m.dot_one(x.q4.as_ref().ok_or(MISSING)?, first, count, consume),
             Self::Q6(m) => m.dot_one(x.q6.as_ref().ok_or(MISSING)?, first, count, consume),
-            Self::Q8(m) => m.dot_one(x.q8.as_ref().ok_or(MISSING)?, first, count, consume),
+            Self::Small(m) => m.dot_one(x.q8.as_ref().ok_or(MISSING)?, first, count, consume),
         }
     }
 }
@@ -266,7 +268,9 @@ impl Reader {
             match s.kind {
                 Kind::Q4K => quant::Q4kRef::placed(data, s.stride).map(Placed::Q4),
                 Kind::Q6K => quant::Q6kRef::placed(data, s.stride).map(Placed::Q6),
-                Kind::Q8_0 => quant::Q8Ref::placed(data, s.stride).map(Placed::Q8),
+                Kind::Q8_0 | Kind::Q4_0 => {
+                    quant::Ref32::placed(s.kind, data, s.stride).map(Placed::Small)
+                }
                 _ => None,
             }
         });
@@ -288,7 +292,7 @@ impl Reader {
         match kind {
             Kind::Q4K | Kind::Q6K => self.placed || self.once() && self.panels.enabled(),
             Kind::Q5_0 => self.panels.decode_enabled(),
-            Kind::Q8_0 => self.placed,
+            Kind::Q8_0 | Kind::Q4_0 => self.placed,
             _ => false,
         }
     }
@@ -355,13 +359,13 @@ impl Reader {
         {
             return Ok(());
         }
-        for s in self.repackable(spans, &[Kind::Q4K, Kind::Q6K, Kind::Q8_0])? {
+        for s in self.repackable(spans, &[Kind::Q4K, Kind::Q6K, Kind::Q8_0, Kind::Q4_0])? {
             let end = s.start + s.rows * s.stride;
             let data = &mut self.resident[s.start..end];
             let done = match s.kind {
                 _ if !s.rows.is_multiple_of(quant::Q4kMatrix::ROWS) => continue,
                 Kind::Q4K => quant::Q4kMatrix::place(data, s.stride, pool),
-                Kind::Q8_0 => quant::Q8Ref::place(data, s.stride, pool),
+                Kind::Q8_0 | Kind::Q4_0 => quant::Ref32::place(s.kind, data, s.stride, pool),
                 _ => quant::Q6kMatrix::place(data, s.stride, pool),
             };
             if done.is_err() {
@@ -595,7 +599,7 @@ impl Reader {
                 .dot_one(&token, 0, s.rows, consume)
                 .map_err(String::from);
         }
-        if let Some(matrix) = placed_q8!(self, s) {
+        if let Some(matrix) = placed_32!(self, s) {
             let token = quant::Q8Tokens::single(&quant::Packed32::new(x)?)?;
             return matrix
                 .dot_one(&token, 0, s.rows, consume)
@@ -1001,8 +1005,15 @@ impl Reader {
         );
         resident_one!(
             Kind::Q8_0,
-            placed_q8!(self, s),
-            quant::Q8Ref,
+            placed_32!(self, s),
+            quant::Ref32,
+            quant::Packed32,
+            quant::Q8Tokens::single
+        );
+        resident_one!(
+            Kind::Q4_0,
+            placed_32!(self, s),
+            quant::Ref32,
             quant::Packed32,
             quant::Q8Tokens::single
         );
@@ -1380,12 +1391,12 @@ impl Reader {
                         Q6kMatrix
                     );
                     resident_rows!(
-                        grouped && s.kind == Kind::Q8_0,
+                        grouped && matches!(s.kind, Kind::Q8_0 | Kind::Q4_0),
                         KTokens::q8_tokens(packed),
-                        placed_q8!(self, s),
+                        placed_32!(self, s),
                         interleaved8,
                         Q8Tokens,
-                        Q8Ref
+                        Ref32
                     );
                     // Choose once per matrix, outside the per-worker hot loop.
                     let q5_pair = batched
@@ -2304,13 +2315,18 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect()
         };
-        for kinds in [[Kind::Q8_0; 3], [Kind::Q4K, Kind::Q4K, Kind::Q6K]] {
+        for kinds in [
+            [Kind::Q8_0; 3],
+            [Kind::Q4_0; 3],
+            [Kind::Q4K, Kind::Q4K, Kind::Q6K],
+        ] {
             let mut data: Vec<u8> = Vec::new();
             let mut spans = Vec::new();
             for (kind, rows) in kinds.into_iter().zip([1024, 512, 520]) {
                 // Bytes and columns of a block, and where its scales lie.
                 let (width, cols, scales): (usize, usize, &[usize]) = match kind {
                     Kind::Q8_0 => (34, 32, &[0]),
+                    Kind::Q4_0 => (18, 32, &[0]),
                     Kind::Q4K => (144, 256, &[0, 2]),
                     _ => (210, 256, &[208]),
                 };
@@ -2359,24 +2375,29 @@ mod tests {
     }
 
     #[test]
-    fn q8_repacked_in_place_keeps_bits() {
+    fn q8_and_q4_0_repacked_in_place_keep_bits() {
         if quant::arm_reference() {
             return;
         }
+        repacked_32_keeps_bits::<34>(Kind::Q8_0);
+        repacked_32_keeps_bits::<18>(Kind::Q4_0);
+    }
+
+    fn repacked_32_keeps_bits<const BLOCK: usize>(kind: Kind) {
         // The second matrix has a partial group, so it stays as in the file.
         let shape = |start, rows| Span {
             start,
             rows,
             cols: 96,
-            stride: 3 * 34,
-            kind: Kind::Q8_0,
+            stride: 3 * BLOCK,
+            kind,
         };
         let first = shape(0, 4096);
-        let second = shape(4096 * 3 * 34, 13);
-        let mut data: Vec<u8> = (0..(4096 + 13) * 3 * 34u32)
+        let second = shape(4096 * 3 * BLOCK, 13);
+        let mut data: Vec<u8> = (0..(4096 + 13) * 3 * BLOCK as u32)
             .map(|i| i.wrapping_mul(2654435761).to_le_bytes()[3])
             .collect();
-        for b in data.as_chunks_mut::<34>().0 {
+        for b in data.as_chunks_mut::<BLOCK>().0 {
             b[..2].copy_from_slice(&[0x53, 0x17]);
         }
         let x: Vec<Vec<f32>> = (0..7)
@@ -2865,6 +2886,7 @@ mod tests {
     fn split_span(kind: Kind) -> (Span, Vec<u8>) {
         let (cols, stride) = match kind {
             Kind::Q8_0 => (256, 8 * 34),
+            Kind::Q4_0 => (256, 8 * 18),
             Kind::Q5_0 => (256, 8 * 22),
             Kind::Q4K => (256, 144),
             _ => (256, 210),
@@ -2884,6 +2906,11 @@ mod tests {
             match kind {
                 Kind::Q8_0 => {
                     for b in row.as_chunks_mut::<34>().0 {
+                        b[..2].copy_from_slice(&[0, 0x3c]);
+                    }
+                }
+                Kind::Q4_0 => {
+                    for b in row.as_chunks_mut::<18>().0 {
                         b[..2].copy_from_slice(&[0, 0x3c]);
                     }
                 }
@@ -3254,7 +3281,7 @@ mod tests {
 
     #[test]
     fn single_token_row_split_matches_serial_bits() {
-        for kind in [Kind::Q8_0, Kind::Q4K, Kind::Q6K] {
+        for kind in [Kind::Q8_0, Kind::Q4_0, Kind::Q4K, Kind::Q6K] {
             let (s, mut data) = split_span(kind);
             let x: Vec<Vec<f32>> = vec![(0..s.cols).map(|i| (i % 29) as f32 / 7. - 2.).collect()];
             let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 1 << 20).unwrap();
@@ -3317,7 +3344,7 @@ mod tests {
     }
     #[test]
     fn multi_token_projection_matches_per_token_bits() {
-        for kind in [Kind::Q8_0, Kind::Q5_0, Kind::Q4K, Kind::Q6K] {
+        for kind in [Kind::Q8_0, Kind::Q4_0, Kind::Q5_0, Kind::Q4K, Kind::Q6K] {
             let (s, data) = split_span(kind);
             let x: Vec<Vec<f32>> = (0..7)
                 .map(|t| {

@@ -738,8 +738,7 @@ impl Session {
                 None
             };
             let token = pending.take();
-            // A chunk stops at a page boundary when the convolution state at
-            // that boundary is to be saved. Chunk layout does not change logits.
+            // Chunk layout does not change logits.
             let end = ctx.chunk_end((offset + budget.batch.min(batch)).min(ids.len()));
             // Copy drafts from earlier text. The verify pass emits at most
             // drafts + 1 tokens, which must fit the limit and the context.

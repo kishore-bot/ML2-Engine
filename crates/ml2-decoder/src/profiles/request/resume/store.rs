@@ -122,7 +122,7 @@ impl Model {
         let tiled = std::env::var("ML2_ATTN_TILED").unwrap_or_default();
         // Change the last word whenever kernel arithmetic changes.
         Sha256::digest(format!(
-            "{}|{}|{settings:?}|{}|{}|{tiled}|q8-block-sum",
+            "{}|{}|{settings:?}|{}|{}|{tiled}|q8-q4-block-sum",
             self.digest,
             env!("CARGO_PKG_VERSION"),
             self.reader.ggml_repack,
