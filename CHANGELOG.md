@@ -22,10 +22,10 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - ARM vector code prepares Q8_0 inputs. It matches the scalar code bit for bit on the Xiaomi Pad 7.
 - `ml2_wait_event_v1` (C) and `awaitEvent` (Kotlin) wait for the next token instead of polling. The sample app uses them.
 - `scripts/android-bench.py` can wait for the battery and CPU to cool before each trial and records whether a trial was throttled.
-- Saved prompts and chat turns are reused to the exact token, or in 16-token steps for models with convolution layers such as LFM2, and generated tokens are kept for the next turn. Saved prompt files from older versions are not reused. Unit tests pass on a computer and on the Xiaomi Pad 7; the last edits have not been run with a real model.
-- Guess-ahead (`ML2_SPEC_NGRAM`) decides when to draft from costs measured on the device during calibration, and uses the previous fixed costs when calibration has not run. Output does not depend on these costs. Not yet run with a real model.
-- The release build uses fat link-time optimization (`ML2_BUILD_LTO=fat`) and strips symbols. The program is 23% smaller, at the same speed as thin.
-- Q6_K prompt processing scores eight tokens per pass on ARM. On one core of the Xiaomi Pad 7 this kernel takes about 23 to 27% less time on 64 tokens, with identical output. A single group of four tokens takes about 5% longer on the fastest core. Not yet timed with a whole model.
+- Saved prompts and chat turns are reused to the exact token, or in 16-token steps for models with convolution layers such as LFM2, and generated tokens are kept for the next turn. Saved prompt files from older versions are not reused. Unit tests pass on a computer and on the Xiaomi Pad 7. On that tablet a two-turn chat with Qwen3 1.7B reused the first turn, and the first reply matched a single request exactly.
+- Guess-ahead (`ML2_SPEC_NGRAM`) decides when to draft from costs measured on the device during calibration, and uses the previous fixed costs when calibration has not run. Output does not depend on these costs. With Qwen3 1.7B on the Xiaomi Pad 7, replies are the same with guess-ahead on and off.
+- The release build uses fat link-time optimization (`ML2_BUILD_LTO=fat`) and strips symbols. The program is 23% smaller than with thin, at the same speed.
+- Q6_K prompt processing scores eight tokens per pass on ARM. On one core of the Xiaomi Pad 7 this kernel takes about 23 to 27% less time on 64 tokens, with identical output. A single group of four tokens takes about 5% longer on the fastest core. With Qwen3 1.7B Q4_K_M on that tablet, the first token of a 211- or 688-token prompt comes about 6% sooner than in 0.1.0 (medians of five), and reply speed is unchanged.
 
 ## 0.1.0 (2026-12-20)
 
