@@ -36,7 +36,7 @@ impl Driver for Fake {
             info: Ok(DeviceInfo {
                 device_id: 1,
                 chip_id: if self.fail == Some(Stage::Identity) {
-                    0x4405_0000
+                    0x4407_0031
                 } else {
                     self.chip.unwrap_or(ADRENO_810)
                 },
@@ -216,10 +216,10 @@ fn an_unknown_chip_never_gets_past_its_identity() {
         (ADRENO_810 + 1, None),
         // Adreno X1-45, the next ID in Mesa's table.
         (0x4303_0c00, Some(ShaderCheck::Vector)),
-        // Adreno 702, an A6xx design, and 725, which needs more state.
+        // Adreno X2-85 is last. Adreno 702, an A6xx design, and 725, which needs more state.
         (0x0700_0200, None),
         (0x0703_0002, None),
-        (0x4405_0000, Some(ShaderCheck::Attention)),
+        (0x4407_0031, Some(ShaderCheck::Attention)),
     ] {
         let d = fake(chip);
         assert_eq!(run(&d, kernel), Err(error(Stage::Identity, 0)));
@@ -242,6 +242,8 @@ fn a_known_chip_picks_its_generation_and_needs_the_known_driver() {
         (ADRENO_810, Generation::A8xx),
         (0x0701_0000, Generation::A7xx),
         (0x4305_1401, Generation::A7xx),
+        (0x4305_1701, Generation::A7xx),
+        (0x4403_0000, Generation::A8xx),
         (0x4405_0001, Generation::A8xx),
     ] {
         assert_eq!(

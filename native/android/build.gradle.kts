@@ -77,7 +77,7 @@ mavenPublishing {
     publishToMavenCentral()
     // Maven Central needs signatures; a local build without a key still works.
     if (providers.gradleProperty("signingInMemoryKey").isPresent) signAllPublications()
-    coordinates("io.github.kishore-bot", "ml2", "0.3.0")
+    coordinates("io.github.kishore-bot", "ml2", "0.4.0")
     pom {
         name = "ML2 Engine"
         description = "Runs GGUF language models on ARM64 Android devices, with a Kotlin interface"

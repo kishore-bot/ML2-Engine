@@ -1,9 +1,13 @@
 //! The fastest shares of the GPU in a small file, so that only the first start
 //! on a device has to look for them. It holds nothing about texts or models but
 //! their size. Without a folder that can be written, every start looks again.
+//!
+//! A second file exists while an untested chip runs its first jobs. If it is
+//! still there at the next start, the app or the device did not survive them,
+//! and the GPU stays off. It also stays after a wrong result.
 use super::choice::{Choice, Peak};
 use ml_tensor::gguf::Span;
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{env, fs, io, path::PathBuf, time::Duration};
 
 /// Then a start looks again, in case the first was disturbed or the system has
 /// changed.
@@ -15,6 +19,9 @@ type Peaks = [Option<Peak>; 2];
 pub(super) struct Saved {
     path: PathBuf,
     peaks: Peaks,
+    /// The second file, for all models of this version.
+    risk: PathBuf,
+    guarded: bool,
 }
 
 impl Saved {
@@ -31,10 +38,45 @@ impl Saved {
         Self {
             path: dir.join(format!("ml2-gpu-{version}-{kind}-{bytes}")),
             peaks: Peaks::default(),
+            risk: dir.join(format!("ml2-gpu-{version}-off")),
+            guarded: false,
         }
     }
 
+    /// Risky jobs of the layers (0) or the output matrix (1) follow. True if
+    /// they are the first ones, and false if they have worked here before.
+    pub(super) fn guard(&mut self, part: usize) -> bool {
+        if self.guarded || self.peaks[part].is_some_and(|p| p.share > 0) {
+            return false;
+        }
+        let _ = self.mark();
+        self.guarded = true;
+        true
+    }
+
+    /// Reaches the storage before the jobs start, in case the device restarts.
+    fn mark(&self) -> io::Result<()> {
+        fs::File::create(&self.risk)?.sync_all()?;
+        let dir = self.risk.parent().ok_or(io::ErrorKind::NotFound)?;
+        fs::File::open(dir)?.sync_all()
+    }
+
+    /// The jobs are over, and the GPU can still be used or not.
+    pub(super) fn settle(&mut self, usable: bool, wrong: bool) {
+        if wrong && !self.guarded {
+            let _ = self.mark();
+        } else if usable && self.guarded {
+            let _ = fs::remove_file(&self.risk);
+        }
+        self.guarded = false;
+    }
+
     pub(super) fn load(&mut self, layers: &mut Choice, head: &mut Choice) {
+        if self.risk.exists() {
+            layers.turn_off();
+            head.turn_off();
+            return;
+        }
         self.peaks = self.read().unwrap_or_default();
         for (choice, peak) in [layers, head].into_iter().zip(self.peaks) {
             if let Some(peak) = peak {
@@ -107,6 +149,48 @@ mod tests {
         Choice::new(&[35, 70])
     }
 
+    fn saved(path: &std::path::Path) -> Saved {
+        Saved {
+            path: path.into(),
+            peaks: Peaks::default(),
+            risk: path.with_extension("off"),
+            guarded: false,
+        }
+    }
+
+    #[test]
+    fn the_gpu_stays_off_after_first_jobs_that_did_not_end_well() {
+        let path = env::temp_dir().join(format!("ml2-risk-{}", std::process::id()));
+        let off = || {
+            let (mut layers, mut head) = (choice(), choice());
+            saved(&path).load(&mut layers, &mut head);
+            layers.is_off() && head.is_off()
+        };
+        let mut session = saved(&path);
+        assert!(session.guard(0));
+        // Another start at this point follows a crash.
+        assert!(off());
+        session.settle(true, false);
+        assert!(!off());
+        // A timeout during the first jobs, and one much later.
+        assert!(session.guard(1));
+        session.settle(false, false);
+        assert!(off());
+        fs::remove_file(path.with_extension("off")).unwrap();
+        session.settle(false, false);
+        assert!(!off());
+        // Known to work, then wrong all the same.
+        session.peaks[0] = Some(Peak {
+            share: 70,
+            time: 0.01,
+            threads: 5,
+        });
+        assert!(!session.guard(0));
+        session.settle(false, true);
+        assert!(off());
+        fs::remove_file(path.with_extension("off")).unwrap();
+    }
+
     #[test]
     fn a_file_gives_back_what_was_written_and_nothing_else() {
         let peak = Peak {
@@ -134,9 +218,7 @@ mod tests {
         let path = env::temp_dir().join(format!("ml2-saved-{}", std::process::id()));
         let load = || {
             let (mut layers, mut head) = (choice(), choice());
-            let peaks = Peaks::default();
-            let path = path.clone();
-            Saved { path, peaks }.load(&mut layers, &mut head);
+            saved(&path).load(&mut layers, &mut head);
             (layers.kept(), head.is_off())
         };
         assert_eq!(load(), (0, false));
