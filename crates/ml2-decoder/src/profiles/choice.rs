@@ -139,11 +139,6 @@ impl Choice {
         self.peak = Some(peak);
     }
 
-    pub(super) fn trace(&self) -> String {
-        let t = self.trial.as_ref().map(|t| (t.up, t.at, t.warm, t.times.len()));
-        format!("{} {} {} {} {t:?}", self.kept, self.since, self.wait, self.threads)
-    }
-
     pub(super) fn peak(&self) -> Option<Peak> {
         self.peak
     }
