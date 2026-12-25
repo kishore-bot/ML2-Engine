@@ -2,6 +2,7 @@
 mod attention;
 mod audit;
 mod cache;
+mod choice;
 mod document;
 mod experts;
 mod fusion;
@@ -902,14 +903,12 @@ impl Model {
         workspace: &mut BatchWorkspace,
         score: usize,
     ) -> Result<()> {
-        if let ([_], Some(gpu)) = (ids, self.reader.gpu.get_mut()) {
-            gpu.start();
+        if ids.len() == 1 {
+            self.reader.start_token(self.pool.threads());
         }
         let result = self.layers(ids, states, workspace, score);
         // Also after an error, or the GPU would wait for the rest.
-        if let Some(gpu) = self.reader.gpu.get_mut() {
-            gpu.end();
-        }
+        self.reader.end_token();
         result
     }
 

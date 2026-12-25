@@ -52,6 +52,7 @@ fn phase(p: &Phases, compute: Duration, dispatch: &KernelProfile) -> Value {
     json!({
         "context": context,
         "compute_ms": ms(compute), "pool_threads": p.pool_threads,
+        "gpu_percent": p.gpu_percent, "gpu_ratio": p.gpu_ratio,
         "placement": w.placement, "placement_fallback": w.placement_fallback, "schedule": w.schedule,
         "pinned_workers": p.pinned_workers, "workers": workers, "kernels": kernels,
         "logits_hash": format!("{:016x}", p.logits_hash),

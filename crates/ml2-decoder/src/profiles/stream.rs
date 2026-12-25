@@ -1,5 +1,6 @@
 //! A bounded two-tile reader. Only the worker owns the file cursor.
 use super::{
+    choice::Choice,
     phases::{Timer, kind_index, since},
     pool::Pool,
 };
@@ -226,6 +227,9 @@ pub(super) struct Reader {
     placed: bool,
     /// Reads `resident`, so it goes before the buffer does.
     pub(super) gpu: RefCell<Option<super::gpu::Gpu>>,
+    /// Shares of the GPU in the layers and in `screen`. They outlive `gpu`.
+    pub(super) share: Choice,
+    pub(super) head_share: Choice,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
@@ -256,6 +260,30 @@ impl Reader {
         self.single = false;
         self.drop_screen();
     }
+    /// A pass over one token begins.
+    pub(super) fn start_token(&mut self, threads: usize) {
+        if let Some(gpu) = self.gpu.get_mut() {
+            gpu.start(self.share.next(threads));
+        }
+    }
+
+    /// The layers of a pass are over, complete or not.
+    pub(super) fn end_token(&mut self) {
+        let gpu = self.gpu.get_mut();
+        let Some(running) = gpu.as_mut().filter(|gpu| gpu.runs()) else {
+            return;
+        };
+        match running.end() {
+            Some(time) => self.share.record(time),
+            None => self.share.turn_off(),
+        }
+        if self.share.is_off() {
+            // Gives the pages and the GPU context back.
+            *gpu = None;
+            self.screen_gpu = None;
+        }
+    }
+
     /// Whether decode reads the repacked copies and originals are released.
     fn once(&self) -> bool {
         self.q4_once || self.single || self.placed
@@ -394,8 +422,13 @@ impl Reader {
             self.holes.push((s.start, end));
             self.placed = true;
         }
-        if self.placed {
-            *self.gpu.get_mut() = super::gpu::Gpu::open(&self.resident, spans);
+        if self.placed && !self.share.is_off() {
+            let gpu = super::gpu::Gpu::open(&self.resident, spans);
+            if gpu.as_ref().is_some_and(super::gpu::Gpu::tested) {
+                self.share.expect_gain();
+                self.head_share.expect_gain();
+            }
+            *self.gpu.get_mut() = gpu;
         }
         Ok(())
     }
@@ -510,6 +543,8 @@ impl Reader {
             holes: Vec::new(),
             placed: false,
             gpu: RefCell::new(None),
+            share: Choice::new(super::gpu::SHARES),
+            head_share: Choice::new(super::gpu::HEAD_SHARES),
             jobs,
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
@@ -712,8 +747,10 @@ impl Reader {
         let built = self
             .held_rows(s)
             .and_then(|rows| quant::HeadScreen::new_with(s.kind, rows, s.stride, pool).ok());
-        // Only where the GPU also takes part in the layers.
-        if let (Some(screen), Some(_)) = (&built, self.gpu.get_mut()) {
+        // Only where the GPU may also take part in the layers.
+        if let (Some(screen), Some(_), false) =
+            (&built, self.gpu.get_mut(), self.head_share.is_off())
+        {
             self.screen_gpu = super::gpu::HeadGpu::open(screen);
         }
         self.screen = built.map(|screen| (s.start, screen));
@@ -727,13 +764,28 @@ impl Reader {
     ) -> Result<Option<(f32, usize)>, String> {
         let mut estimates = std::mem::take(&mut self.head_scratch);
         estimates.resize(s.rows, 0.);
+        // One trial at a time, and only if the GPU helps in the layers.
         let mut gpu = self.screen_gpu.take();
+        let choose = self.share.kept() > 0;
+        if let Some(gpu) = &mut gpu {
+            let share = if choose {
+                self.head_share.next(pool.threads())
+            } else {
+                0
+            };
+            gpu.set_share(share);
+        }
         let started = std::time::Instant::now();
         let found = self.search(pool, s, x, &mut estimates, gpu.as_mut());
-        if let Some(gpu) = &mut gpu {
-            gpu.record(started.elapsed());
+        if let Some(gpu) = &gpu {
+            if choose {
+                self.head_share.record(started.elapsed());
+            }
+            if !gpu.usable() {
+                self.head_share.turn_off();
+            }
         }
-        self.screen_gpu = gpu;
+        self.screen_gpu = gpu.filter(|_| !self.head_share.is_off());
         self.head_scratch = estimates;
         found
     }

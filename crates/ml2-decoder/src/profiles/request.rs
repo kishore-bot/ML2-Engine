@@ -706,9 +706,13 @@ impl RequestContext<'_> {
 
     /// Split the counters at a token boundary without disturbing sequence state.
     pub fn take_profile(&mut self) -> Option<Phases> {
-        let timer = &mut self.model.reader.timer;
+        let reader = &mut self.model.reader;
+        let shares = [&reader.share, &reader.head_share];
+        let timer = &mut reader.timer;
         timer.enabled.then(|| {
             let mut phases = std::mem::take(&mut timer.phases);
+            phases.gpu_percent = shares.map(super::choice::Choice::kept);
+            phases.gpu_ratio = shares.map(super::choice::Choice::ratio);
             phases.pool_threads = self.model.pool.threads();
             phases.pinned_workers = self.model.pool.pinned();
             phases.workers = self.model.pool.take_worker_times();
