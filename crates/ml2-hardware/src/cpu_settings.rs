@@ -28,6 +28,16 @@ pub enum CoreSet {
     FastCluster,
 }
 
+impl CoreSet {
+    /// Stable name for reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OsPlacement => "os_placement",
+            Self::FastCluster => "fast_cluster",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuSettings {
     /// Threads per parallel step, calling thread included. 1 is serial.
@@ -126,9 +136,10 @@ impl CpuHardware {
         let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
         #[cfg(not(target_arch = "aarch64"))]
         let dotprod = false;
+        let eligible = affinity::eligible_cpus();
         Self {
-            eligible: affinity::eligible_cpus(),
-            max_khz: topology::eligible_max_khz(),
+            max_khz: topology::max_khz(&eligible),
+            eligible,
             available: std::thread::available_parallelism().map_or(1, |n| n.get()),
             dotprod,
         }
@@ -171,10 +182,7 @@ impl CpuSelection {
         let s = self.settings;
         let values = [
             s.threads.to_string(),
-            match s.core_set {
-                CoreSet::OsPlacement => "os_placement".into(),
-                CoreSet::FastCluster => "fast_cluster".into(),
-            },
+            s.core_set.name().into(),
             s.attention_min.to_string(),
             s.decode_split.to_string(),
             s.multi_token_kernel.to_string(),

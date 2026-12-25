@@ -1,7 +1,8 @@
-# Builds the Android ARM64 release files and runs the unit tests. Started by hand. It signs and publishes nothing.
+# Builds the Android ARM64 release files and runs the checks of CONTRIBUTING.md, for pull requests
+# and when started by hand. It signs and publishes nothing.
 name: Android build
 
-on: workflow_dispatch
+on: [workflow_dispatch, pull_request]
 
 permissions:
   contents: read
@@ -14,10 +15,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the unit tests with Rust 1.100
+      - name: Check format, lints and tests with Rust 1.100
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          cargo +1.100.0 test --workspace --locked
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.100.0
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

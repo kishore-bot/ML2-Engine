@@ -219,6 +219,19 @@ pub enum Access {
     Unverified = 5,
 }
 
+impl Access {
+    /// Stable name for reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::Missing => "missing",
+            Self::Denied => "denied",
+            Self::OpenFailed => "open_failed",
+            Self::Unverified => "opened",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Probe {
     pub access: Access,

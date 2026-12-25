@@ -189,7 +189,7 @@ pub fn worker_order(eligible: &[u32], clocks: &BTreeMap<u32, u64>, workers: usiz
     if ids.len() <= workers {
         return Vec::new();
     }
-    let floor = clocks[&ids[0]] * 4 / 5;
+    let floor = super::topology::fast_floor(clocks[&ids[0]]);
     ids.retain(|id| clocks[id] >= floor);
     // Leave one performance CPU available to the calling thread.
     if ids.len() <= workers {

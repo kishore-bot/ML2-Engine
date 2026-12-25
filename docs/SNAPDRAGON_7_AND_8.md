@@ -2,7 +2,7 @@
 
 ML2 uses Android's existing CPU scheduler, memory manager, and Adreno kernel driver from userspace. The engine selects CPU kernels using the instruction sets Android exposes to the process. Direct GPU compute uses KGSL on qualified GPUs. Android and the device firmware manage clocks and the DRAM controller.
 
-Run `ml2 hardware` from the process environment being tested. It prints JSON and needs no model. CPU fields include the allowed CPU IDs, available clock limits, the smallest reported L1 data cache across allowed CPUs, and NEON, DOTPROD, and I8MM availability. GPU fields include the read-only KGSL access result, raw hexadecimal chip ID and interface versions when available. Memory fields report kernel-visible RAM, estimated available RAM, and page size in bytes. Missing readings appear as `null` or empty collections. A shell and an installed Android app can have different GPU permissions.
+Run `ml2 hardware` from the process environment being tested. It prints JSON and needs no model. CPU fields include the allowed CPU IDs, available clock limits, the smallest reported L1 data cache across allowed CPUs, and NEON, DOTPROD, and I8MM availability. GPU fields include the read-only KGSL access result, raw hexadecimal chip ID and interface versions when available. Memory fields report kernel-visible RAM, estimated available RAM, and page size in bytes. Missing readings appear as `null` or empty collections. `automatic_placement` is `fast_cluster` or `os_placement`. `kgsl_access` is `opened`, `missing`, `denied`, `open_failed` or `unsupported_platform`. `schema_version` rises when a field changes its meaning or goes away. A shell and an installed Android app can have different GPU permissions.
 
 ## Snapdragon 7 platforms
 

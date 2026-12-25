@@ -130,6 +130,8 @@ pub(in crate::device) struct Rows {
     running: Option<usize>,
     /// Last submission, while jobs of it may still wait.
     live: Option<u32>,
+    /// The jobs of the current token are with the GPU.
+    open: bool,
     changes: usize,
     /// The context has to be made again.
     broken: bool,
@@ -179,6 +181,7 @@ impl Rows {
             at: 0,
             running: None,
             live: None,
+            open: false,
             changes: 0,
             broken: false,
             failures: 0,
@@ -250,6 +253,7 @@ impl Rows {
             }
             self.broken |= self.driver.wait(self.context, last, WAIT_MS).is_err();
         }
+        self.open = false;
         self.at = 0;
         self.running = None;
     }
@@ -341,6 +345,31 @@ impl Rows {
             self.learning = self.script.is_empty();
             self.dead = !self.learning && self.build().is_err();
         }
+        if !self.dead && self.ready.is_some() {
+            self.launch();
+        }
+    }
+
+    /// Hand the GPU all jobs of the token. Each one waits for its number in
+    /// `mark`. The GPU wakes up while the CPU prepares the first activation.
+    fn launch(&mut self) {
+        let (Some(ready), Some(mark)) = (&self.ready, &self.mark) else {
+            return;
+        };
+        // Every job of the last token has finished.
+        mark.put(0, &[0]);
+        mark.put(DONE, &[0]);
+        let (code, out) = (ready.code.alloc, ready.out.alloc);
+        match self
+            .driver
+            .submit(self.context, code, out, ready.command_bytes)
+        {
+            Ok(last) => {
+                self.live = Some(last);
+                self.open = true;
+            }
+            Err(_) => self.broken = true,
+        }
     }
 
     /// The token is over, complete or not. No job stays behind on the GPU.
@@ -348,9 +377,10 @@ impl Rows {
     pub fn end(&mut self) -> bool {
         self.learning = false;
         let whole = self.ready.is_some() && self.at == self.script.len();
-        if self.at != 0 && !whole {
+        if self.open && !whole {
             self.drain();
         }
+        self.open = false;
         self.at = 0;
         whole
     }
@@ -386,22 +416,6 @@ impl Rows {
         let (Some(ready), Some(mark)) = (&self.ready, &self.mark) else {
             return false;
         };
-        if self.at == 0 {
-            // Every job of the last token has finished.
-            mark.put(0, &[0]);
-            mark.put(DONE, &[0]);
-            let (code, out) = (ready.code.alloc, ready.out.alloc);
-            match self
-                .driver
-                .submit(self.context, code, out, ready.command_bytes)
-            {
-                Ok(last) => self.live = Some(last),
-                Err(_) => {
-                    self.broken = true;
-                    return false;
-                }
-            }
-        }
         let mut first = 0;
         for (values, scale) in x {
             let words = block_words(values, scale);

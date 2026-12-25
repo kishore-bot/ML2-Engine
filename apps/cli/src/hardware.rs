@@ -23,6 +23,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_arch = "aarch64"))]
     let (neon, i8mm) = (false, false);
     let report = json!({
+        "schema_version": 1,
         "soc_model": model,
         "snapdragon": platform.map(|part| json!({
             "series": part.series,
@@ -36,13 +37,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "common_l1_bytes": topology::common_l1_bytes(&cpu.eligible),
             "available_parallelism": cpu.available,
             "automatic_threads": settings.threads,
-            "automatic_placement": format!("{:?}", settings.core_set),
+            "automatic_placement": settings.core_set.name(),
             "neon": neon,
             "dotprod": cpu.dotprod,
             "i8mm": i8mm,
         },
         "gpu": {
-            "kgsl_access": format!("{:?}", gpu.access),
+            "kgsl_access": gpu.access.name(),
             "os_error": gpu.os_error,
             "model_label": gpu.model_label,
             "device_id": info.map(|info| info.device_id),

@@ -1,5 +1,9 @@
 //! Apply a CPU mask on a thread this process created for inference, or for
 //! the length of one scope on a borrowed thread.
+
+/// Restrict the calling thread to the cores `ids`. An empty list changes nothing.
+///
+/// An error leaves the mask as it was.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub fn restrict_current(ids: &[u32]) -> Result<(), String> {
     if ids.is_empty() {
@@ -20,15 +24,14 @@ pub fn restrict_current(ids: &[u32]) -> Result<(), String> {
             }
             libc::CPU_SET(id, &mut requested);
         }
-        if libc::sched_setaffinity(0, bytes, &requested) != 0
-            || libc::sched_getaffinity(0, bytes, &mut allowed) != 0
-        {
+        if libc::sched_setaffinity(0, bytes, &requested) != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        if ids
-            .iter()
-            .any(|&id| !libc::CPU_ISSET(id as usize, &allowed))
-        {
+        let mut actual: libc::cpu_set_t = std::mem::zeroed();
+        let read = libc::sched_getaffinity(0, bytes, &mut actual) == 0;
+        let kept = read && ids.iter().all(|&id| libc::CPU_ISSET(id as usize, &actual));
+        if !kept {
+            libc::sched_setaffinity(0, bytes, &allowed);
             return Err("kernel narrowed requested CPU set".into());
         }
     }
@@ -68,7 +71,6 @@ pub fn pin_scoped(id: u32) -> Result<Restore, String> {
         set,
         _thread: Default::default(),
     };
-    // This can fail after changing the mask. Dropping `restore` undoes that.
     restrict_current(&[id])?;
     Ok(restore)
 }
