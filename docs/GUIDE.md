@@ -94,6 +94,8 @@ ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 
 `ml2 bandwidth [--mib 512] [--seconds 2] [--json]` measures streaming read bandwidth by core set. It needs no model.
 
+`ml2 hardware` prints as JSON what ML2 can see of the processor, GPU and memory. It needs no model either. The [Snapdragon 7 and 8 page](SNAPDRAGON_7_AND_8.md) explains the fields.
+
 ## Settings
 
 Settings are environment variables. They are read once per process, so start a new process for each comparison. The defaults are the fastest settings measured. This table has the ones you are most likely to use. The [settings page](SETTINGS.md) has the full list and marks the experiments.

@@ -9,6 +9,10 @@ mod submission;
 #[cfg(all(feature = "smol", target_os = "android", target_arch = "aarch64"))]
 pub(crate) use submission::run_smol;
 
+// Mesa lists this ID as FD735. The device driver calls it Adreno 732.
+const ADRENO_732: u32 = 0x4303_0b00;
+const KGSL_COMPATIBILITY: [u32; 2] = [3, 14];
+
 /// Failure stage for the fixed command-processor diagnostic. Stable C ABI values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -184,6 +188,20 @@ pub struct Identity {
     pub compatibility: Result<[u32; 4], i32>,
 }
 
+impl Identity {
+    /// Whether the read-only properties match the Q8_0 row backend's gate.
+    /// The submission path separately opens KGSL and verifies the results.
+    pub fn matches_q8_rows(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_ok_and(|info| info.chip_id == ADRENO_732)
+            && self
+                .compatibility
+                .as_ref()
+                .is_ok_and(|version| version[..2] == KGSL_COMPATIBILITY)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub device_id: u32,
@@ -266,6 +284,25 @@ pub fn probe() -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q8_rows_requires_the_qualified_chip_and_kgsl_interface() {
+        let mut identity = Identity {
+            info: Ok(DeviceInfo {
+                device_id: 1,
+                chip_id: ADRENO_732,
+            }),
+            compatibility: Ok([3, 14, 3, 1]),
+        };
+        assert!(identity.matches_q8_rows());
+        identity.compatibility = Ok([3, 13, 3, 1]);
+        assert!(!identity.matches_q8_rows());
+        identity.compatibility = Ok([3, 14, 3, 1]);
+        identity.info.as_mut().unwrap().chip_id = 0x4401_0000;
+        assert!(!identity.matches_q8_rows());
+        identity.info = Err(13);
+        assert!(!identity.matches_q8_rows());
+    }
 
     #[test]
     fn opening_a_node_never_qualifies_gpu_execution() {

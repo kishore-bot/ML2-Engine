@@ -146,7 +146,10 @@ impl Rows {
     /// for the GPU even if the caller frees them first.
     pub fn open(weights: &[u8]) -> Result<Self> {
         let driver = super::open()?;
-        if admit(driver.identity())?.0 != ADRENO_732 {
+        let identity = driver.identity();
+        let qualified = identity.matches_q8_rows();
+        admit(identity)?;
+        if !qualified {
             return Err(error(Stage::Identity, 0));
         }
         // Android tags heap pointers in the top byte. The kernel wants none.
