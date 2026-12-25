@@ -365,8 +365,7 @@ impl Rows {
         let Some(&RowPart { format, cols, .. }) = parts.first() else {
             return false;
         };
-        let alike =
-            |p: &RowPart| self.fits(p) && p.cols == cols && p.format.shares_input(format);
+        let alike = |p: &RowPart| self.fits(p) && p.cols == cols && p.format.shares_input(format);
         if self.dead
             || self.broken
             || !parts.iter().all(alike)

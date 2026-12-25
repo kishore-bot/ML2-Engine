@@ -5,7 +5,9 @@
 //! where a submission per job costs 60 to 90.
 use super::shader::{PRELOAD, packet, register};
 use crate::device::RowPart;
-use crate::kernel::a8xx::rows::{Head, Shape, block_len, head_words, max_blocks, program, registers};
+use crate::kernel::a8xx::rows::{
+    Head, Shape, block_len, head_words, max_blocks, program, registers,
+};
 
 /// Where the buffers of a token are in GPU memory.
 #[derive(Clone, Copy)]

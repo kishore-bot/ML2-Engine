@@ -378,16 +378,15 @@ impl HeadScreen {
         groups + size_of_val(&*self.margins) + lead
     }
 
-    /// The groups of a Q8_0 matrix: per eight rows and 32 columns, eight half
-    /// precision scales, then the top bits as `Coarse8` holds them.
-    pub fn q8_groups(&self) -> Option<&[u8]> {
-        match &self.groups {
-            Groups::Q6(_) => None,
-            // SAFETY: `Coarse8` consists of bytes, without padding.
-            Groups::Q8(g) => {
-                Some(unsafe { std::slice::from_raw_parts(g.as_ptr().cast(), size_of_val(&**g)) })
-            }
-        }
+    /// The format of the matrix and its groups of eight rows, as `Coarse` or
+    /// `Coarse8` hold them.
+    pub fn groups(&self) -> (Kind, &[u8]) {
+        let (kind, first, bytes): (_, *const u8, _) = match &self.groups {
+            Groups::Q6(g) => (Kind::Q6K, g.as_ptr().cast(), size_of_val(&**g)),
+            Groups::Q8(g) => (Kind::Q8_0, g.as_ptr().cast(), size_of_val(&**g)),
+        };
+        // SAFETY: Both consist of plain numbers, without padding.
+        (kind, unsafe { std::slice::from_raw_parts(first, bytes) })
     }
 
     /// Fails for rows the proof does not cover, such as nonfinite scales.

@@ -1128,10 +1128,7 @@ impl Reader {
         let threads = pool.threads();
         let parallel = pool.config.split_decode && threads > 1;
         let mut guard = self.gpu.borrow_mut();
-        let Some(gpu) = guard
-            .as_mut()
-            .filter(|gpu| parallel && gpu.takes(&[s]))
-        else {
+        let Some(gpu) = guard.as_mut().filter(|gpu| parallel && gpu.takes(&[s])) else {
             return Ok(false);
         };
         let Some(matrices) = self.placed_all([s]) else {

@@ -6,7 +6,7 @@
 //! has to show row by row. After any error or difference the CPU does it all.
 use super::stream::{Placed, PlacedToken};
 use ml_tensor::gguf::{Kind, Span};
-use ml_tensor::quant::{HeadActivation, HeadScreen};
+use ml_tensor::quant::{HeadActivation, HeadScreen, PackedK};
 use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart};
 
 /// Percent of the rows that the GPU takes. Measured on SM7675: 60 to 80 are
@@ -28,6 +28,20 @@ fn format(kind: Kind) -> Option<RowFormat> {
         Kind::Q6K => Some(RowFormat::Q6K),
         _ => None,
     }
+}
+
+fn small<'a>((values, scale): (&'a [u8; 32], f32)) -> Activation<'a> {
+    Activation::Small { values, scale }
+}
+
+fn wide(x: &PackedK) -> impl ExactSizeIterator<Item = Activation<'_>> {
+    let block = |(values, scale, sums, halves)| Activation::K {
+        values,
+        scale,
+        sums,
+        halves,
+    };
+    x.activation().map(block)
 }
 
 pub(super) struct Gpu {
@@ -93,16 +107,9 @@ impl Gpu {
         };
         let parts: [RowPart; N] = std::array::from_fn(part);
         let started = if formats[0] == RowFormat::Q8 {
-            let small = |(values, scale)| Activation::Small { values, scale };
             self.device.begin(&parts, x.q8()?.blocks().map(small))
         } else {
-            let k = |(values, scale, sums, halves)| Activation::K {
-                values,
-                scale,
-                sums,
-                halves,
-            };
-            self.device.begin(&parts, x.k()?.activation().map(k))
+            self.device.begin(&parts, wide(x.k()?))
         };
         started.then_some(cut)
     }
@@ -143,10 +150,11 @@ impl Gpu {
     }
 }
 
-/// Part of the first pass over a Q8_0 output matrix on the GPU. A session of
+/// Part of the first pass over a Q8_0 or Q6_K output matrix on the GPU. A session of
 /// its own, because the word is chosen after the layers have let the GPU go.
 pub(super) struct HeadGpu {
     device: RowGpu,
+    format: RowFormat,
     /// One pass gave the bits of the CPU.
     checked: bool,
 }
@@ -154,9 +162,14 @@ pub(super) struct HeadGpu {
 impl HeadGpu {
     /// `screen` must not change while this value is in use.
     pub(super) fn open(screen: &HeadScreen) -> Option<Self> {
-        let device = RowGpu::open(screen.q8_groups()?).ok()?;
+        let (kind, groups) = screen.groups();
         Some(Self {
-            device,
+            device: RowGpu::open(groups).ok()?,
+            format: match kind {
+                Kind::Q8_0 => RowFormat::Q8Top,
+                Kind::Q6K => RowFormat::Q6Top,
+                _ => return None,
+            },
             checked: false,
         })
     }
@@ -164,28 +177,26 @@ impl HeadGpu {
     /// Start the estimates of the last rows. Returns the rows that stay with
     /// the CPU, all of them without a GPU.
     pub(super) fn begin(&mut self, rows: usize, cols: usize, x: &HeadActivation) -> usize {
-        let group = RowFormat::Q8Top.group_rows();
+        let format = self.format;
+        let group = format.group_rows();
         let part = rows * HEAD_SHARE / 100 / group * group;
         let cut = rows - part;
-        let bytes = cols / 32 * RowFormat::Q8Top.block_bytes();
+        let bytes = cols / format.block_cols() * format.block_bytes();
         if part * bytes < JOB_BYTES || !cut.is_multiple_of(HeadScreen::ROWS) {
             return rows;
         }
         self.device.start();
         let part = RowPart {
-            format: RowFormat::Q8Top,
+            format,
             offset: (cut * bytes) as u64,
             rows: part as u32,
             cols: cols as u32,
         };
-        let blocks = x
-            .blocks()
-            .map(|(values, scale)| Activation::Small { values, scale });
-        if self.device.begin(&[part], blocks) {
-            cut
-        } else {
-            rows
-        }
+        let started = match x {
+            HeadActivation::K(x) => self.device.begin(&[part], wide(x)),
+            HeadActivation::Eight(_) => self.device.begin(&[part], x.blocks().map(small)),
+        };
+        if started { cut } else { rows }
     }
 
     /// Write the estimates that `begin` started. `cpu` computes them if the

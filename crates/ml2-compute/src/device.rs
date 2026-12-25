@@ -70,6 +70,8 @@ pub enum RowFormat {
     Q4K,
     /// Q6_K blocks, `Q6kRef` in ml2-tensor.
     Q6K,
+    /// Their top four bits, `HeadScreen` in ml2-tensor.
+    Q6Top,
 }
 
 impl RowFormat {
@@ -77,7 +79,7 @@ impl RowFormat {
     pub const fn block_cols(self) -> usize {
         match self {
             Self::Q8 | Self::Q8Top => 32,
-            Self::Q4K | Self::Q6K => 256,
+            Self::Q4K | Self::Q6K | Self::Q6Top => 256,
         }
     }
 
@@ -88,6 +90,7 @@ impl RowFormat {
             Self::Q8Top => 18,
             Self::Q4K => 144,
             Self::Q6K => 210,
+            Self::Q6Top => 148,
         }
     }
 
@@ -101,8 +104,9 @@ impl RowFormat {
     }
 
     /// Whether both read the same form of an activation.
-    pub const fn shares_input(self, other: Self) -> bool {
-        self.block_cols() == other.block_cols()
+    pub fn shares_input(self, other: Self) -> bool {
+        let k = |f| matches!(f, Self::Q4K | Self::Q6K);
+        self == other || k(self) && k(other)
     }
 }
 
@@ -111,7 +115,7 @@ impl RowFormat {
 pub enum Activation<'a> {
     /// For `Q8` and `Q8Top`.
     Small { values: &'a [u8; 32], scale: f32 },
-    /// For `Q4K` and `Q6K`, with the sums of 32 and of 16 adjacent values.
+    /// For the other formats, with the sums of 32 and of 16 adjacent values.
     K {
         values: &'a [i8; 256],
         scale: f32,

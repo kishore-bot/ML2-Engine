@@ -64,7 +64,7 @@ pub(crate) struct Shape {
 pub(crate) const fn max_blocks(format: RowFormat) -> usize {
     match format {
         RowFormat::Q8 | RowFormat::Q8Top => 80,
-        RowFormat::Q4K | RowFormat::Q6K => 10,
+        RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => 10,
     }
 }
 
@@ -73,7 +73,7 @@ pub(crate) const fn block_len(format: RowFormat) -> usize {
     match format {
         // 32 activations, scale, bias.
         RowFormat::Q8 | RowFormat::Q8Top => 10,
-        RowFormat::Q4K | RowFormat::Q6K => k::BLOCK_WORDS,
+        RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => k::BLOCK_WORDS,
     }
 }
 
@@ -81,7 +81,7 @@ pub(crate) const fn block_len(format: RowFormat) -> usize {
 pub(crate) const fn registers(format: RowFormat) -> u32 {
     match format {
         RowFormat::Q8 | RowFormat::Q8Top => ((WORK + 8 * BATCH as u64) / 4) as u32,
-        RowFormat::Q4K | RowFormat::Q6K => k::REGISTERS,
+        RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => k::REGISTERS,
     }
 }
 
@@ -131,7 +131,7 @@ impl Head {
 pub(crate) fn block_words(format: RowFormat, x: Activation, out: &mut Vec<u32>) {
     let (values, scale) = match x {
         Activation::Small { values, scale } => (values, scale),
-        Activation::K { .. } => return k::block_words(x, out),
+        Activation::K { .. } => return k::block_words(format, x, out),
     };
     let words = values.as_chunks::<4>().0;
     let sum: i32 = values.iter().map(|&v| i32::from(v as i8)).sum();
@@ -319,6 +319,7 @@ pub(crate) fn program(shape: Shape) -> Image {
         RowFormat::Q8 | RowFormat::Q8Top => small(shape),
         RowFormat::Q4K => k::q4(shape),
         RowFormat::Q6K => k::q6(shape),
+        RowFormat::Q6Top => k::q6_top(shape),
     }
 }
 
@@ -471,6 +472,7 @@ mod tests {
             RowFormat::Q8Top,
             RowFormat::Q4K,
             RowFormat::Q6K,
+            RowFormat::Q6Top,
         ] {
             let most = max_blocks(format);
             assert!((most * block_len(format)).is_multiple_of(16));
