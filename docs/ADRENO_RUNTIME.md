@@ -93,7 +93,13 @@ A reply is limited by how fast the CPU reads the weights, and the GPU has its ow
 * **Interruptions.** Another app can take the GPU between two launches. Without a wait before every launch, some whole matrices then came out wrong, about 20 of 6,000 jobs with an interruption every millisecond. With the wait none of 7,500 did. Test changes here with a second GPU user running, because an idle tablet hides this.
 * **Errors.** After a timeout or a refused submission the CPU computes the rows, and the next token gets a new context. After more than three failures the CPU keeps all rows.
 
-The NPU of the same chip was tried and not used. A throwaway test on its Hexagon v73 gave correct integer results, but it read memory at 10 to 15 GB/s, where the CPU reaches about 33.
+The NPU of the same chip was tried and not used. An earlier version of this page said that it reads memory at only 10 to 15 GB/s. That came from a test without DMA or a clock request. With the Snapdragon build of llama.cpp (b13708) the Hexagon v73 wrote replies at a rate that needs about 45 GB/s. These are the results on the Xiaomi Pad 7 with Q8_0 models:
+
+* **Prompts.** The matrix unit of this chip seems to have no FP16, a [known limit](https://github.com/ggml-org/llama.cpp/issues/29473) of v73 parts with less than 8 MB of NPU memory. This one has 4 MB. The default mode read prompts of Qwen3 0.6B at 3,110 tokens/s, but the text was garbage. Without the matrix unit the greedy replies to the test prompts were those of the llama.cpp CPU backend, at 191 tokens/s (256-token prompt) against 367 on the CPU (512 tokens).
+* **Replies.** On a prompt of 748 to 856 tokens the NPU alone, without the matrix unit, reached 61.4 tokens/s with LFM2 700M and 53.9 with Qwen3 0.6B. The CPU and GPU together reach 61.5 and 56.2 here on the same prompt file. The NPU replies were 22 or 23 tokens long, the others 91 and 128.
+* **All three.** An NPU reply beside a CPU and GPU reply gave about 62 to 68 tokens/s in total by estimate, and the NPU alone gave 70. Memory is the limit, so a three-way split was not built.
+
+Power use was not measured.
 
 ## Offline Adreno machine code
 
