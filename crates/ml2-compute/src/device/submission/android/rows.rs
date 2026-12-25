@@ -138,9 +138,6 @@ pub(in crate::device) struct Rows {
     broken: bool,
     failures: usize,
     dead: bool,
-    probe: u32,
-    log: Vec<(u64, u32, u32, u32)>,
-    tokens: usize,
 }
 
 // SAFETY: the mappings and the file belong to this value alone, and KGSL calls
@@ -188,9 +185,6 @@ impl Rows {
             broken: false,
             failures: 0,
             dead: false,
-            probe: std::env::var("ML2_GPU_PROBE").map_or(0, |v| v.parse().unwrap_or(0)),
-            log: Vec::new(),
-            tokens: 0,
         };
         // From here on `drop` releases what exists.
         let mut info = Info {
@@ -356,24 +350,6 @@ impl Rows {
     /// The token is over, complete or not. No job stays behind on the GPU.
     /// True if it computed its part of every job.
     pub fn end(&mut self) -> bool {
-        if self.probe > 0 && !self.log.is_empty() {
-            self.tokens += 1;
-            if self.tokens.is_multiple_of(20) {
-                let sum = |f: fn(&(u64, u32, u32, u32)) -> u64| self.log.iter().map(f).sum::<u64>();
-                eprintln!(
-                    "probe jobs={} bytes={} begin_ns={} gpu_ns={} wait_ns={}",
-                    self.log.len(),
-                    sum(|v| v.0),
-                    sum(|v| u64::from(v.1)),
-                    sum(|v| u64::from(v.2)),
-                    sum(|v| u64::from(v.3))
-                );
-                if self.tokens == 40 {
-                    eprintln!("probe_jobs {:?}", self.log);
-                }
-            }
-            self.log.clear();
-        }
         self.learning = false;
         let whole = self.ready.is_some() && self.at == self.script.len();
         if self.at != 0 && !whole {
@@ -415,7 +391,6 @@ impl Rows {
         let (Some(ready), Some(mark)) = (&self.ready, &self.mark) else {
             return false;
         };
-        let began = Instant::now();
         if self.at == 0 {
             // Every job of the last token has finished.
             mark.put(0, &[0]);
@@ -440,19 +415,6 @@ impl Rows {
         barrier();
         mark.put(0, &[self.at as u32 + 1]);
         barrier();
-        if self.probe > 0 {
-            let bytes = parts.iter().map(|p| {
-                let blocks = p.cols as usize / p.format.block_cols();
-                (p.rows as usize * blocks * p.format.block_bytes()) as u64
-            });
-            let begin = began.elapsed().as_nanos() as u32;
-            let gone = Instant::now();
-            while self.probe == 1 && mark.get(DONE) <= self.at as u32 && gone.elapsed() < PATIENCE {
-                std::hint::spin_loop();
-            }
-            let gpu = gone.elapsed().as_nanos() as u32;
-            self.log.push((bytes.sum(), begin, gpu, 0));
-        }
         self.running = Some(parts.iter().map(|p| p.rows as usize).sum());
         true
     }
@@ -473,9 +435,6 @@ impl Rows {
             std::hint::spin_loop();
         }
         barrier();
-        if let Some(l) = self.log.last_mut() {
-            l.3 = started.elapsed().as_nanos() as u32;
-        }
         self.at += 1;
         Some(self.scores(rows))
     }
