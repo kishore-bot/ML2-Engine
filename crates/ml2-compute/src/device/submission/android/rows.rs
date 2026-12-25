@@ -117,6 +117,9 @@ struct Ready {
 pub(in crate::device) struct Rows {
     driver: Kgsl,
     context: u32,
+    generation: Generation,
+    /// Whether this was tested on this chip.
+    pub tested: bool,
     /// The caller's weights in GPU memory: object, address, bytes.
     weights: (u32, u64, u64),
     mark: Option<Buffer>,
@@ -147,11 +150,8 @@ impl Rows {
     pub fn open(weights: &[u8]) -> Result<Self> {
         let driver = super::open()?;
         let identity = driver.identity();
-        let qualified = identity.matches_q8_rows();
-        admit(identity)?;
-        if !qualified {
-            return Err(error(Stage::Identity, 0));
-        }
+        let tested = identity.matches_q8_rows();
+        let (_, generation) = admit(identity)?;
         // Android tags heap pointers in the top byte. The kernel wants none.
         let start = weights.as_ptr() as u64 & ((1 << 56) - 1);
         if weights.is_empty() || !start.is_multiple_of(16) {
@@ -171,6 +171,8 @@ impl Rows {
         let mut rows = Self {
             driver,
             context: 0,
+            generation,
+            tested,
             weights: (import.id, 0, weights.len() as u64),
             mark: None,
             script: Vec::new(),
@@ -289,7 +291,7 @@ impl Rows {
             go: mark.alloc.gpu,
             done: mark.alloc.gpu + 4 * DONE as u64,
         };
-        let programs = Programs::new(&self.script);
+        let programs = Programs::new(&self.script, self.generation);
         // Sizes do not depend on the addresses.
         let plan = token(&self.script, &programs, at);
         let d = &self.driver;
@@ -336,7 +338,8 @@ impl Rows {
             self.release();
             self.failures += 1;
             self.broken = false;
-            self.dead = self.failures > FAILURES || self.connect().is_err();
+            let allowed = if self.tested { FAILURES } else { 0 };
+            self.dead = self.failures > allowed || self.connect().is_err();
         }
         if !self.dead && self.ready.is_none() {
             self.learning = self.script.is_empty();

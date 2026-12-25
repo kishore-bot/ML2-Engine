@@ -28,12 +28,37 @@ enum Generation {
     A8xx,
 }
 
-/// The chips every shader check has passed on. A related ID is not enough:
-/// a wrong register can hang the GPU for the whole device.
+impl Generation {
+    /// Cycles after which an ALU instruction can read the result of another.
+    /// The other instructions need three more.
+    fn alu_lag(self) -> usize {
+        match self {
+            Self::A7xx => 3,
+            Self::A8xx => 4,
+        }
+    }
+}
+
+/// Phone and tablet chips that Mesa and the KGSL driver describe alike. The
+/// shader checks have passed on the 732 and the 810. Left out are the 702 and
+/// 704, which are A6xx designs in spite of their numbers, and the 725 and A32,
+/// which need a dispatch of their own before others work.
 fn generation(chip_id: u32) -> Option<Generation> {
     match chip_id {
-        ADRENO_732 => Some(Generation::A7xx),
-        ADRENO_810 => Some(Generation::A8xx),
+        0x0701_0000 // 710
+        | 0x4302_0000 // 720
+        | 0x4302_0100 // 722
+        | 0x0703_0001 // 730
+        | ADRENO_732
+        | 0x4305_0a01 // 740
+        | 0x4305_0b00 // 740 of the Quest 3
+        | 0x4305_1401 // 750
+        => Some(Generation::A7xx),
+        ADRENO_810
+        | 0x4403_0a20 // 829
+        | 0x4405_0001 // 830
+        | 0x4405_0a31 // 840
+        => Some(Generation::A8xx),
         _ => None,
     }
 }

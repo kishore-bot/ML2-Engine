@@ -135,7 +135,7 @@ pub struct RowPart {
 }
 
 /// A GPU that computes part of the rows of a model beside the CPU, with the
-/// same bits. Only on chips where this was tested.
+/// same bits.
 pub struct RowGpu {
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     rows: submission::Rows,
@@ -147,6 +147,12 @@ impl RowGpu {
     /// value exists.
     pub fn open(weights: &[u8]) -> Result<Self, SubmissionError> {
         submission::Rows::open(weights).map(|rows| Self { rows })
+    }
+
+    /// Whether this was tested on this chip. The others are known from the
+    /// tables of Mesa and the KGSL driver, and the caller should check them.
+    pub fn tested(&self) -> bool {
+        self.rows.tested
     }
 
     /// A generated token begins. Jobs are only accepted until `end`.
@@ -193,6 +199,10 @@ impl RowGpu {
             stage: Stage::UnsupportedPlatform,
             errno: 0,
         })
+    }
+
+    pub fn tested(&self) -> bool {
+        false
     }
 
     pub fn start(&mut self) {}
@@ -255,7 +265,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Whether the read-only properties match the Q8_0 row backend's gate.
+    /// Whether the GPU rows were tested on this chip and driver version.
     /// The submission path separately opens KGSL and verifies the results.
     pub fn matches_q8_rows(&self) -> bool {
         self.info
