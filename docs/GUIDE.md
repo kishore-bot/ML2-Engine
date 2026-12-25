@@ -166,7 +166,7 @@ The usual pattern is one worker thread that owns the model. It opens the model, 
 
 ## Known limits
 
-- Replies from Q8_0 and Q4_K_M models also use the Adreno GPU on some Snapdragon chips. The speed gain is measured only on the Adreno 732 of the Snapdragon SM7675. Ten other A7xx and A8xx chips use it with extra checks if a short trial shows that it helps. Of these only the 810 was tested, and there it does not. The rest run on the CPU. See [which chips](ADRENO_RUNTIME.md#which-chips). The Hexagon path is an experiment and is never chosen automatically.
+- Replies from Q8_0 and Q4_K_M models also use the Adreno GPU on some Snapdragon chips. The speed gain is measured only on the Adreno 732 of the Snapdragon SM7675. 15 other A7xx and A8xx chips use it with extra checks if a short trial shows that it helps. Of these only the 810 was tested, and there it does not. The rest run on the CPU. See [which chips](ADRENO_RUNTIME.md#which-chips). The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial, with single runs.
 - LFM2-8B-A1B decodes about 2x slower than llama.cpp on a computer, and it has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. Llama 3.2 3B and Gemma 3 4B are checked only with synthetic models.
