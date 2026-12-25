@@ -59,29 +59,72 @@ pub enum ShaderCheck {
     Attention,
 }
 
-/// How the weights of eight interleaved rows are stored, per 32 columns.
+/// How the weights of eight interleaved rows are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowFormat {
     /// Q8_0 blocks, `Ref32` in ml2-tensor.
     Q8,
     /// Their top four bits, `HeadScreen` in ml2-tensor.
     Q8Top,
+    /// Q4_K blocks, `Q4kRef` in ml2-tensor.
+    Q4K,
+    /// Q6_K blocks, `Q6kRef` in ml2-tensor.
+    Q6K,
 }
 
 impl RowFormat {
-    /// Bytes of 32 columns of one row.
+    /// Columns of a block.
+    pub const fn block_cols(self) -> usize {
+        match self {
+            Self::Q8 | Self::Q8Top => 32,
+            Self::Q4K | Self::Q6K => 256,
+        }
+    }
+
+    /// Bytes of a block of one row.
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::Q8 => 34,
             Self::Q8Top => 18,
+            Self::Q4K => 144,
+            Self::Q6K => 210,
         }
+    }
+
+    /// Rows of one work group.
+    pub const fn group_rows(self) -> usize {
+        match self {
+            // A lane computes two rows, whose weights share their bytes.
+            Self::Q4K => 128,
+            _ => 64,
+        }
+    }
+
+    /// Whether both read the same form of an activation.
+    pub const fn shares_input(self, other: Self) -> bool {
+        self.block_cols() == other.block_cols()
     }
 }
 
-/// Rows of an eight-row interleaved matrix: whole groups of 64 from byte
+/// One block of an activation.
+#[derive(Debug, Clone, Copy)]
+pub enum Activation<'a> {
+    /// For `Q8` and `Q8Top`.
+    Small { values: &'a [u8; 32], scale: f32 },
+    /// For `Q4K` and `Q6K`, with the sums of 32 and of 16 adjacent values.
+    K {
+        values: &'a [i8; 256],
+        scale: f32,
+        sums: &'a [i32; 8],
+        halves: &'a [i16; 16],
+    },
+}
+
+/// Rows of an eight-row interleaved matrix: whole work groups from byte
 /// `offset` of the weights on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowPart {
+    pub format: RowFormat,
     pub offset: u64,
     pub rows: u32,
     pub cols: u32,
@@ -98,8 +141,8 @@ pub struct RowGpu {
 impl RowGpu {
     /// The GPU reads `weights` where they are. They must not change while this
     /// value exists.
-    pub fn open(weights: &[u8], format: RowFormat) -> Result<Self, SubmissionError> {
-        submission::Rows::open(weights, format).map(|rows| Self { rows })
+    pub fn open(weights: &[u8]) -> Result<Self, SubmissionError> {
+        submission::Rows::open(weights).map(|rows| Self { rows })
     }
 
     /// A generated token begins. Jobs are only accepted until `end`.
@@ -113,12 +156,12 @@ impl RowGpu {
         self.rows.end()
     }
 
-    /// Start one job: the products of all parts with one activation, given as
-    /// values and scale of each block. False if the caller has to compute it.
+    /// Start one job: the products of all parts with one activation, given
+    /// block by block. False if the caller has to compute it.
     pub fn begin<'a>(
         &mut self,
         parts: &[RowPart],
-        x: impl ExactSizeIterator<Item = (&'a [u8; 32], f32)>,
+        x: impl ExactSizeIterator<Item = Activation<'a>>,
     ) -> bool {
         self.rows.begin(parts, x)
     }
@@ -141,7 +184,7 @@ impl RowGpu {
 
 #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
 impl RowGpu {
-    pub fn open(_: &[u8], _: RowFormat) -> Result<Self, SubmissionError> {
+    pub fn open(_: &[u8]) -> Result<Self, SubmissionError> {
         Err(SubmissionError {
             stage: Stage::UnsupportedPlatform,
             errno: 0,
@@ -157,7 +200,7 @@ impl RowGpu {
     pub fn begin<'a>(
         &mut self,
         _: &[RowPart],
-        _: impl ExactSizeIterator<Item = (&'a [u8; 32], f32)>,
+        _: impl ExactSizeIterator<Item = Activation<'a>>,
     ) -> bool {
         false
     }

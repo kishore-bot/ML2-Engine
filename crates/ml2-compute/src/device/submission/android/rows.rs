@@ -1,8 +1,8 @@
 //! One GPU session that computes rows of a model beside the CPU.
 use super::super::rows::{Place, Programs, command_space, launches, token};
 use super::*;
-use crate::device::{RowFormat, RowPart};
-use crate::kernel::a8xx::rows::block_words;
+use crate::device::{Activation, RowPart};
+use crate::kernel::a8xx::rows::{block_len, block_words};
 use std::time::{Duration, Instant};
 
 const IO_COHERENT: u32 = 1 << 31;
@@ -119,7 +119,6 @@ pub(in crate::device) struct Rows {
     context: u32,
     /// The caller's weights in GPU memory: object, address, bytes.
     weights: (u32, u64, u64),
-    format: RowFormat,
     mark: Option<Buffer>,
     /// The jobs of a token, in order. Learned from the first one.
     script: Vec<Vec<RowPart>>,
@@ -145,7 +144,7 @@ unsafe impl Send for Rows {}
 impl Rows {
     /// The GPU only reads `weights`. KGSL holds their pages, so they stay valid
     /// for the GPU even if the caller frees them first.
-    pub fn open(weights: &[u8], format: RowFormat) -> Result<Self> {
+    pub fn open(weights: &[u8]) -> Result<Self> {
         let driver = super::open()?;
         let identity = driver.identity();
         let qualified = identity.matches_q8_rows();
@@ -173,7 +172,6 @@ impl Rows {
             driver,
             context: 0,
             weights: (import.id, 0, weights.len() as u64),
-            format,
             mark: None,
             script: Vec::new(),
             learning: false,
@@ -229,12 +227,13 @@ impl Rows {
     }
 
     fn fits(&self, p: &RowPart) -> bool {
-        let stride = u64::from(p.cols / 32) * self.format.block_bytes() as u64;
+        let cols = p.format.block_cols() as u32;
+        let stride = u64::from(p.cols / cols) * p.format.block_bytes() as u64;
         p.cols > 0
-            && p.cols.is_multiple_of(32)
+            && p.cols.is_multiple_of(cols)
             && p.cols <= 1 << 16
             && p.rows > 0
-            && p.rows.is_multiple_of(64)
+            && p.rows.is_multiple_of(p.format.group_rows() as u32)
             && p.rows <= 1 << 18
             && p.offset.is_multiple_of(16)
             && stride * u64::from(p.rows) < 1 << 30
@@ -290,13 +289,13 @@ impl Rows {
             go: mark.alloc.gpu,
             done: mark.alloc.gpu + 4 * DONE as u64,
         };
-        let programs = Programs::new(&self.script, self.format);
+        let programs = Programs::new(&self.script);
         // Sizes do not depend on the addresses.
         let plan = token(&self.script, &programs, at);
         let d = &self.driver;
         let code = Buffer::new(d, READ_ONLY, space + programs.code.len())?;
         let table = Buffer::new(d, READ_ONLY, 4 * plan.table.len());
-        let out = Buffer::new(d, CACHED | IO_COHERENT, 4 * plan.out_rows);
+        let out = Buffer::new(d, CACHED | IO_COHERENT, 4 * plan.out_words);
         let (table, out) = match (table, out) {
             (Ok(t), Ok(o)) => (t, o),
             (t, o) => {
@@ -361,15 +360,17 @@ impl Rows {
     pub fn begin<'a>(
         &mut self,
         parts: &[RowPart],
-        x: impl ExactSizeIterator<Item = (&'a [u8; 32], f32)>,
+        x: impl ExactSizeIterator<Item = Activation<'a>>,
     ) -> bool {
+        let Some(&RowPart { format, cols, .. }) = parts.first() else {
+            return false;
+        };
+        let alike =
+            |p: &RowPart| self.fits(p) && p.cols == cols && p.format.shares_input(format);
         if self.dead
             || self.broken
-            || parts.is_empty()
-            || !parts
-                .iter()
-                .all(|p| self.fits(p) && p.cols == parts[0].cols)
-            || x.len() != parts[0].cols as usize / 32
+            || !parts.iter().all(alike)
+            || x.len() != cols as usize / format.block_cols()
         {
             return false;
         }
@@ -404,12 +405,11 @@ impl Rows {
                 }
             }
         }
-        let mut first = 0;
-        for (values, scale) in x {
-            let words = block_words(self.format, values, scale);
-            ready.table.put(first, &words);
-            first += words.len();
+        let mut words = Vec::with_capacity(x.len() * block_len(format));
+        for block in x {
+            block_words(format, block, &mut words);
         }
+        ready.table.put(0, &words);
         barrier();
         mark.put(0, &[self.at as u32 + 1]);
         barrier();

@@ -54,6 +54,9 @@ const _: () = {
     assert!(size_of::<CacheLine>() == 64);
 };
 
+/// One block of `PackedK::activation`.
+pub type KActivation<'a> = (&'a [i8; 256], f32, &'a [i32; 8], &'a [i16; 16]);
+
 pub struct PackedK {
     lines: Box<[CacheLine]>,
     count: usize,
@@ -100,6 +103,15 @@ impl PackedK {
         let values = chunk.map(|v| (v * inv).round_ties_even() as i8);
         let scale = if inv == 0. { 0. } else { inv.recip() };
         Ok((values, scale))
+    }
+
+    /// Values, scale, and the sums of 32 and of 16 values of each block, for a
+    /// device that computes part of the rows. Empty for the form of SMMLA.
+    pub fn activation(&self) -> impl ExactSizeIterator<Item = KActivation<'_>> {
+        let blocks = if self.gemm { &[] } else { self.blocks() };
+        blocks
+            .iter()
+            .map(|b| (&b.values, b.scale, &b.sums, &b.halves))
     }
 
     pub fn new(x: &[f32]) -> Result<Self, &'static str> {

@@ -103,6 +103,9 @@ dependencies = [
 [[package]]
 name = "ml2-compute"
 version = "0.3.0"
+dependencies = [
+ "ml2-tensor",
+]
 
 [[package]]
 name = "ml2-decoder"

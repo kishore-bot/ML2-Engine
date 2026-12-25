@@ -19,9 +19,11 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
           rustup default 1.100.0
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          # Each check reports, also after another one failed.
+          cargo fmt --all --check && formatted=true || formatted=false
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings && clean=true || clean=false
           cargo test --locked --workspace --all-features
+          $formatted && $clean
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

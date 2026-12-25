@@ -134,6 +134,8 @@ pub(super) enum Placed<'a> {
 
 /// One activation in the forms that a set of `Placed` matrices reads.
 pub(super) struct PlacedToken {
+    /// What `q4` and `q6` are made from.
+    k: Option<quant::PackedK>,
     q4: Option<quant::Q4kTokens>,
     q6: Option<quant::Q6kTokens>,
     q8: Option<quant::Q8Tokens>,
@@ -144,19 +146,24 @@ impl PlacedToken {
         self.q8.as_ref()
     }
 
+    pub(super) fn k(&self) -> Option<&quant::PackedK> {
+        self.k.as_ref()
+    }
+
     pub(super) fn new(x: &[f32], matrices: &[Placed<'_>]) -> Result<Self, &'static str> {
         let any = |f: fn(&Placed<'_>) -> bool| matrices.iter().any(f);
         let q4 = any(|m| matches!(m, Placed::Q4(_)));
         let q6 = any(|m| matches!(m, Placed::Q6(_)));
         let q8 = any(|m| matches!(m, Placed::Small(_)));
         let k = (q4 || q6).then(|| quant::PackedK::new(x)).transpose()?;
-        let k = k.as_ref();
+        let of = |wanted: bool| k.as_ref().filter(|_| wanted);
         Ok(Self {
-            q4: k.filter(|_| q4).map(quant::Q4kTokens::single).transpose()?,
-            q6: k.filter(|_| q6).map(quant::Q6kTokens::single).transpose()?,
+            q4: of(q4).map(quant::Q4kTokens::single).transpose()?,
+            q6: of(q6).map(quant::Q6kTokens::single).transpose()?,
             q8: q8
                 .then(|| quant::Q8Tokens::single(&quant::Packed32::new(x)?))
                 .transpose()?,
+            k,
         })
     }
 }
@@ -982,36 +989,14 @@ impl Reader {
         {
             return Err("projection batch shape mismatch".into());
         }
-        macro_rules! alone {
-            ($reader:ident, $parallel:ident, $matrix:ident, $token:ident, $out:ident, $run:ident) => {
-                $run($out, 0)?
-            };
-        }
-        // The GPU takes the last rows if it can.
-        macro_rules! shared {
-            ($reader:ident, $parallel:ident, $matrix:ident, $token:ident, $out:ident, $run:ident) => {{
-                let mut gpu = $reader.gpu.borrow_mut();
-                let gpu = gpu.as_mut().filter(|_| $parallel);
-                if let Some((gpu, [cut])) =
-                    gpu.and_then(|gpu| gpu.begin([s], &$token).map(|cut| (gpu, cut)))
-                {
-                    let (own, rest) = $out.split_at_mut(cut);
-                    $run(own, 0)?;
-                    if let Some(scores) = gpu.finish([$matrix], [s.rows], [cut], &$token) {
-                        for (y, &value) in rest.iter_mut().zip(scores) {
-                            *y = update(*y, value);
-                        }
-                    } else {
-                        $run(rest, cut)?;
-                    }
-                } else {
-                    $run($out, 0)?;
-                }
-            }};
+        if let ([x], [y]) = (inputs, &mut *out)
+            && self.project_shared(pool, s, x, y, &update)?
+        {
+            return Ok(());
         }
         // Released matrices are only readable through their repacked copy.
         macro_rules! resident_one {
-            ($kind:expr, $found:expr, $matrix:ty, $packed:ty, $tokens:expr, $share:ident) => {
+            ($kind:expr, $found:expr, $matrix:ty, $packed:ty, $tokens:expr) => {
                 if let [x] = inputs
                     && s.kind == $kind
                     && self.decodes_panels($kind)
@@ -1026,24 +1011,21 @@ impl Reader {
                             && pool.threads() > 1
                             && s.stride * s.rows >= PARALLEL_BYTES;
                         let threads = if parallel { pool.threads() } else { 1 };
-                        let mut run = |out: &mut [f32], first: usize| {
-                            let chunk = if parallel {
-                                out.len()
-                                    .div_ceil(threads * super::pool::PARTS)
-                                    .next_multiple_of(<$matrix>::ROWS)
-                            } else {
-                                out.len()
-                            };
-                            pool.for_chunks(parallel, out, chunk, |i, ys| {
-                                matrix
-                                    .dot_one(&token, first + i * chunk, ys.len(), |j, value| {
-                                        ys[j] = update(ys[j], value);
-                                    })
-                                    .map_err(String::from)
-                            })
-                        };
                         let out = &mut out[0];
-                        $share!(self, parallel, matrix, token, out, run);
+                        let chunk = if parallel {
+                            out.len()
+                                .div_ceil(threads * super::pool::PARTS)
+                                .next_multiple_of(<$matrix>::ROWS)
+                        } else {
+                            out.len()
+                        };
+                        pool.for_chunks(parallel, out, chunk, |i, ys| {
+                            matrix
+                                .dot_one(&token, i * chunk, ys.len(), |j, value| {
+                                    ys[j] = update(ys[j], value);
+                                })
+                                .map_err(String::from)
+                        })?;
                         if start.is_some() {
                             self.timer.phases.repack += repack;
                             self.timer.phases.panel_calls += 1;
@@ -1061,32 +1043,28 @@ impl Reader {
             repacked!(self, s, get_q4k, Q4kRef, pool),
             quant::Q4kMatrix,
             quant::PackedK,
-            quant::Q4kTokens::single,
-            alone
+            quant::Q4kTokens::single
         );
         resident_one!(
             Kind::Q6K,
             repacked!(self, s, get_q6k, Q6kRef, pool),
             quant::Q6kMatrix,
             quant::PackedK,
-            quant::Q6kTokens::single,
-            alone
+            quant::Q6kTokens::single
         );
         resident_one!(
             Kind::Q8_0,
             placed_32!(self, s),
             quant::Ref32,
             quant::Packed32,
-            quant::Q8Tokens::single,
-            shared
+            quant::Q8Tokens::single
         );
         resident_one!(
             Kind::Q4_0,
             placed_32!(self, s),
             quant::Ref32,
             quant::Packed32,
-            quant::Q8Tokens::single,
-            shared
+            quant::Q8Tokens::single
         );
         if let [x] = inputs
             && s.kind == Kind::Q5_0
@@ -1135,6 +1113,62 @@ impl Reader {
             return self.project(s, x, |i, v| out[0][i] = update(out[0][i], v));
         }
         self.project_cpu(pool, [s], inputs, [out], update)
+    }
+
+    /// One activation through a repacked matrix, with the last rows on the GPU.
+    /// False if it has no part in this, and then nothing has run.
+    fn project_shared(
+        &mut self,
+        pool: &mut Pool,
+        s: Span,
+        x: &[f32],
+        out: &mut [f32],
+        update: &(impl Fn(f32, f32) -> f32 + Sync),
+    ) -> Result<bool, String> {
+        let threads = pool.threads();
+        let parallel = pool.config.split_decode && threads > 1;
+        let mut guard = self.gpu.borrow_mut();
+        let Some(gpu) = guard
+            .as_mut()
+            .filter(|gpu| parallel && gpu.takes(&[s]))
+        else {
+            return Ok(false);
+        };
+        let Some(matrices) = self.placed_all([s]) else {
+            return Ok(false);
+        };
+        let started = self.timer.start();
+        let token = PlacedToken::new(x, &matrices)?;
+        let pack = since(started);
+        let mut run = |out: &mut [f32], first: usize| {
+            let chunk = Placed::chunk(out.len(), threads);
+            pool.for_chunks(true, out, chunk, |i, y| {
+                matrices[0]
+                    .dot_one(&token, first + i * chunk, y.len(), |j, value| {
+                        y[j] = update(y[j], value);
+                    })
+                    .map_err(String::from)
+            })
+        };
+        if let Some([cut]) = gpu.begin([s], &token) {
+            let (own, rest) = out.split_at_mut(cut);
+            run(own, 0)?;
+            if let Some(scores) = gpu.finish(&matrices, [s.rows], [cut], &token) {
+                for (y, &value) in rest.iter_mut().zip(scores) {
+                    *y = update(*y, value);
+                }
+            } else {
+                run(rest, cut)?;
+            }
+        } else {
+            run(out, 0)?;
+        }
+        drop(guard);
+        self.record_job(&[s], started, pack, threads);
+        if started.is_some() {
+            self.timer.phases.panel_calls += 1;
+        }
+        Ok(true)
     }
 
     /// Q, K and V can share one Q8 activation per token. Only share within
@@ -1189,10 +1223,9 @@ impl Reader {
             let threads = pool.threads();
             let rows = spans.map(|s| s.rows);
             let mut gpu = self.gpu.borrow_mut();
-            let shared = gpu.as_mut().and_then(|gpu| {
-                let (small, x) = super::gpu::small(&matrices, &token)?;
-                Some((gpu.begin(spans, x)?, gpu, small, x))
-            });
+            let shared = gpu
+                .as_mut()
+                .and_then(|gpu| Some((gpu.begin(spans, &token)?, gpu)));
             let cut = shared.as_ref().map_or(rows, |s| s.0);
             let mut run = |outputs: [&mut [f32]; 3], first: [usize; 3]| {
                 let chunks = [0, 1, 2].map(|m| Placed::chunk(outputs[m].len(), threads));
@@ -1210,8 +1243,8 @@ impl Reader {
                 v.split_at_mut(cut[2]),
             );
             run([q.0, k.0, v.0], [0; 3])?;
-            if let Some((_, gpu, small, x)) = shared {
-                if let Some(mut scores) = gpu.finish(small, rows, cut, x) {
+            if let Some((_, gpu)) = shared {
+                if let Some(mut scores) = gpu.finish(&matrices, rows, cut, &token) {
                     for y in [q.1, k.1, v.1] {
                         let (own, rest) = scores.split_at(y.len());
                         y.copy_from_slice(own);

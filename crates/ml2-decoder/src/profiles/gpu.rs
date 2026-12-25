@@ -1,4 +1,4 @@
-//! Part of the Q8_0 rows of a generated token on the GPU.
+//! Part of the Q8_0, Q4_K and Q6_K rows of a generated token on the GPU.
 //!
 //! Replies are limited by how fast the CPU reads the weights, and the GPU has
 //! its own path to memory. It takes the last rows of each large matrix. Its
@@ -6,8 +6,8 @@
 //! has to show row by row. After any error or difference the CPU does it all.
 use super::stream::{Placed, PlacedToken};
 use ml_tensor::gguf::{Kind, Span};
-use ml_tensor::quant::{HeadActivation, HeadScreen, Q8Tokens, Ref32};
-use ml2_compute::device::{RowFormat, RowGpu, RowPart};
+use ml_tensor::quant::{HeadActivation, HeadScreen};
+use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart};
 
 /// Percent of the rows that the GPU takes. Measured on SM7675: 60 to 80 are
 /// within 2% of the best.
@@ -17,10 +17,18 @@ const SHARE: usize = 70;
 const HEAD_SHARE: usize = 85;
 /// Bytes of a job from which sharing it pays.
 const JOB_BYTES: usize = 2 << 20;
-/// Q8_0 bytes of a model from which the GPU is opened.
+/// Bytes in these formats of a model from which the GPU is opened.
 const MODEL_BYTES: usize = 64 << 20;
-/// Rows of one GPU work group.
-const GROUP: usize = 64;
+
+/// The layout of a repacked matrix, if the GPU has a program for it.
+fn format(kind: Kind) -> Option<RowFormat> {
+    match kind {
+        Kind::Q8_0 => Some(RowFormat::Q8),
+        Kind::Q4K => Some(RowFormat::Q4K),
+        Kind::Q6K => Some(RowFormat::Q6K),
+        _ => None,
+    }
+}
 
 pub(super) struct Gpu {
     device: RowGpu,
@@ -37,13 +45,13 @@ impl Gpu {
     pub(super) fn open(weights: &[u8], spans: &[Span]) -> Option<Self> {
         let bytes: usize = spans
             .iter()
-            .filter(|s| s.kind == Kind::Q8_0)
+            .filter(|s| format(s.kind).is_some())
             .map(|s| s.rows * s.stride)
             .sum();
         if bytes < MODEL_BYTES || std::env::var_os("ML2_BACKEND").is_some_and(|v| v == "cpu") {
             return None;
         }
-        let device = RowGpu::open(weights, RowFormat::Q8).ok()?;
+        let device = RowGpu::open(weights).ok()?;
         Some(Self {
             device,
             token: false,
@@ -67,30 +75,52 @@ impl Gpu {
     pub(super) fn begin<const N: usize>(
         &mut self,
         spans: [Span; N],
-        x: &Q8Tokens,
+        x: &PlacedToken,
     ) -> Option<[usize; N]> {
-        let bytes: usize = spans.iter().map(|s| s.rows * s.stride).sum();
-        if !self.token || bytes < JOB_BYTES || spans.iter().any(|s| s.kind != Kind::Q8_0) {
+        if !self.takes(&spans) {
             return None;
         }
-        let cut = spans.map(|s| s.rows - s.rows * SHARE / 100 / GROUP * GROUP);
+        let formats = spans.map(|s| format(s.kind).unwrap_or(RowFormat::Q8));
+        let cut = std::array::from_fn(|i| {
+            let (rows, group) = (spans[i].rows, formats[i].group_rows());
+            rows - rows * SHARE / 100 / group * group
+        });
         let part = |i: usize| RowPart {
+            format: formats[i],
             offset: (spans[i].start + cut[i] * spans[i].stride) as u64,
             rows: (spans[i].rows - cut[i]) as u32,
             cols: spans[i].cols as u32,
         };
         let parts: [RowPart; N] = std::array::from_fn(part);
-        self.device.begin(&parts, x.blocks()).then_some(cut)
+        let started = if formats[0] == RowFormat::Q8 {
+            let small = |(values, scale)| Activation::Small { values, scale };
+            self.device.begin(&parts, x.q8()?.blocks().map(small))
+        } else {
+            let k = |(values, scale, sums, halves)| Activation::K {
+                values,
+                scale,
+                sums,
+                halves,
+            };
+            self.device.begin(&parts, x.k()?.activation().map(k))
+        };
+        started.then_some(cut)
+    }
+
+    /// Whether a job of these matrices is worth starting.
+    pub(super) fn takes(&self, spans: &[Span]) -> bool {
+        let bytes: usize = spans.iter().map(|s| s.rows * s.stride).sum();
+        self.token && bytes >= JOB_BYTES && spans.iter().all(|s| format(s.kind).is_some())
     }
 
     /// Scores of the rows from `cut` on, matrix after matrix. None if the CPU
     /// has to compute them.
     pub(super) fn finish<const N: usize>(
         &mut self,
-        matrices: [Ref32<'_>; N],
+        matrices: &[Placed<'_>; N],
         rows: [usize; N],
         cut: [usize; N],
-        x: &Q8Tokens,
+        x: &PlacedToken,
     ) -> Option<&[f32]> {
         if !self.checked {
             let scores = self.device.finish()?;
@@ -124,7 +154,7 @@ pub(super) struct HeadGpu {
 impl HeadGpu {
     /// `screen` must not change while this value is in use.
     pub(super) fn open(screen: &HeadScreen) -> Option<Self> {
-        let device = RowGpu::open(screen.q8_groups()?, RowFormat::Q8Top).ok()?;
+        let device = RowGpu::open(screen.q8_groups()?).ok()?;
         Some(Self {
             device,
             checked: false,
@@ -134,7 +164,8 @@ impl HeadGpu {
     /// Start the estimates of the last rows. Returns the rows that stay with
     /// the CPU, all of them without a GPU.
     pub(super) fn begin(&mut self, rows: usize, cols: usize, x: &HeadActivation) -> usize {
-        let part = rows * HEAD_SHARE / 100 / GROUP * GROUP;
+        let group = RowFormat::Q8Top.group_rows();
+        let part = rows * HEAD_SHARE / 100 / group * group;
         let cut = rows - part;
         let bytes = cols / 32 * RowFormat::Q8Top.block_bytes();
         if part * bytes < JOB_BYTES || !cut.is_multiple_of(HeadScreen::ROWS) {
@@ -142,11 +173,15 @@ impl HeadGpu {
         }
         self.device.start();
         let part = RowPart {
+            format: RowFormat::Q8Top,
             offset: (cut * bytes) as u64,
             rows: part as u32,
             cols: cols as u32,
         };
-        if self.device.begin(&[part], x.blocks()) {
+        let blocks = x
+            .blocks()
+            .map(|(values, scale)| Activation::Small { values, scale });
+        if self.device.begin(&[part], blocks) {
             cut
         } else {
             rows
@@ -175,19 +210,4 @@ impl HeadGpu {
         self.device.end();
         Ok(())
     }
-}
-
-/// The matrices and the activation, if all are Q8_0 or Q4_0.
-pub(super) fn small<'a, 'b, const N: usize>(
-    matrices: &[Placed<'a>; N],
-    x: &'b PlacedToken,
-) -> Option<([Ref32<'a>; N], &'b Q8Tokens)> {
-    let found: Vec<Ref32<'a>> = matrices
-        .iter()
-        .filter_map(|m| match m {
-            Placed::Small(m) => Some(*m),
-            _ => None,
-        })
-        .collect();
-    Some((found.try_into().ok()?, x.q8()?))
 }
