@@ -118,12 +118,14 @@ impl Costs {
 
     /// The constants for this processor. The I8MM kernels compute a tile in
     /// less time: 1.6, 2.9, 4.3 and 5.5 steps on a Snapdragon 7+ Gen 3 with an
-    /// LFM2 700M Q4_K_M file.
-    pub fn built_in(i8mm: bool) -> Self {
-        if i8mm {
-            Self::linear(0.3, 1.3)
-        } else {
-            Self::default()
+    /// LFM2 700M Q4_K_M file. Where the GPU shares single tokens, a step is
+    /// shorter and passes are not: 2.2 to 2.6 and 3.8 steps with that file, 1.8
+    /// to 2 and 3 with Q8_0.
+    pub fn built_in(i8mm: bool, gpu: bool) -> Self {
+        match (i8mm, gpu) {
+            (true, true) => Self::linear(0.6, 1.6),
+            (true, false) => Self::linear(0.3, 1.3),
+            _ => Self::default(),
         }
     }
 
@@ -300,7 +302,7 @@ mod tests {
         // Shorter occurrences have no say.
         assert!(agree(&[2, 3, 9, 1, 2, 3, 7, 1, 2, 3]));
 
-        let costs = Costs::built_in(true);
+        let costs = Costs::built_in(true, false);
         // A list of names behind the same words, each with its own text.
         let words = [1, 2, 3, 4, 5, 6];
         let list = |names: [i32; 3]| -> Vec<i32> {

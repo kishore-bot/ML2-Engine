@@ -551,6 +551,11 @@ impl Model {
         !self.reader.resident.is_empty()
     }
 
+    /// Whether the GPU computes part of the rows of single tokens.
+    pub fn shares_with_gpu(&self) -> bool {
+        self.reader.gpu.borrow().is_some()
+    }
+
     /// Running hash of every scored vocabulary row in the latest generation.
     pub fn generation_logits_hash(&self) -> Option<u64> {
         self.reader
