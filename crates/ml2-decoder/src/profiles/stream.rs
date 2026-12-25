@@ -799,7 +799,6 @@ impl Reader {
                 self.head_share.turn_off();
             }
         }
-        eprintln!("trace head {choose} {} {}", gpu.is_some(), self.head_share.trace());
         self.screen_gpu = gpu.filter(|_| !self.head_share.is_off());
         self.head_scratch = estimates;
         found
