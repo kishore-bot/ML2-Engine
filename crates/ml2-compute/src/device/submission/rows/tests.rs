@@ -4,7 +4,8 @@ use crate::kernel::a8xx::rows::block_words;
 use ml_tensor::gguf::Kind;
 use ml_tensor::quant::fill::Serial;
 use ml_tensor::quant::{
-    Packed32, PackedK, Q4kMatrix, Q4kRef, Q4kTokens, Q6kMatrix, Q8Tokens, Ref32,
+    HeadActivation, HeadScreen, Packed32, PackedK, Q4kMatrix, Q4kRef, Q4kTokens, Q6kMatrix,
+    Q8Tokens, Ref32,
 };
 
 #[test]
@@ -121,8 +122,7 @@ impl Machine {
                 (false, _, 0x34) if data[0] & (1 << 14) != 0 => {
                     let slot = (data[0] & 0x3fff) as usize * 4;
                     for i in 0..(data[0] >> 22) as usize * 4 {
-                        self.constants[slot + i] =
-                            self.word(wide(data[1], data[2]) + 4 * i as u64);
+                        self.constants[slot + i] = self.word(wide(data[1], data[2]) + 4 * i as u64);
                     }
                 }
                 (false, _, 0x33) => {
@@ -160,9 +160,8 @@ impl Machine {
                     }
                 }
             };
-            let base = |slot: usize| {
-                u64::from(constants[slot + 1]) << 32 | u64::from(constants[slot])
-            };
+            let base =
+                |slot: usize| u64::from(constants[slot + 1]) << 32 | u64::from(constants[slot]);
             let float = f32::from_bits;
             at += 1;
             match bits(61, 3) {
@@ -187,8 +186,8 @@ impl Machine {
                 }
                 2 => {
                     let [a, b] = [bits(0, 14), bits(16, 14)].map(read);
-                    let [x, y] = [(a, 14), (b, 30)]
-                        .map(|(v, sign)| float(v ^ (bits(sign, 1) as u32) << 31));
+                    let [x, y] =
+                        [(a, 14), (b, 30)].map(|(v, sign)| float(v ^ (bits(sign, 1) as u32) << 31));
                     r[bits(32, 8)] = match bits(53, 6) {
                         0 => (x + y).to_bits(),
                         3 => (x * y).to_bits(),
@@ -308,6 +307,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
     let mut weights = vec![0u8; 16];
     let mut want: Vec<Vec<f32>> = Vec::new();
     let mut parts = Vec::new();
+    let mut tops = Vec::new();
     for (format, block, rows) in [
         (RowFormat::Q4K, 144, 128),
         (RowFormat::Q6K, 210, 64),
@@ -330,6 +330,19 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         }
         let mut scores = vec![0f32; rows];
         let raw = data.clone();
+        let top = match format {
+            RowFormat::Q6K => Some((RowFormat::Q6Top, Kind::Q6K)),
+            RowFormat::Q8 => Some((RowFormat::Q8Top, Kind::Q8_0)),
+            _ => None,
+        };
+        if let Some((format, kind)) = top {
+            let screen = HeadScreen::new_with(kind, &raw, stride, &mut Serial).unwrap();
+            let x = HeadActivation::new(kind, &x).unwrap();
+            let mut want = vec![0f32; rows];
+            let token = screen.token(&x).unwrap();
+            screen.estimate(&token, 0, &mut want).unwrap();
+            tops.push((format, screen.groups().1.to_vec(), want));
+        }
         match format {
             RowFormat::Q4K => {
                 Q4kMatrix::place(&mut data, stride, &mut Serial).unwrap();
@@ -359,21 +372,40 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         weights.resize(weights.len().next_multiple_of(16), 0);
         want.push(scores);
     }
+    let mut top = |(format, data, want): (RowFormat, Vec<u8>, Vec<f32>)| {
+        let part = RowPart {
+            format,
+            offset: weights.len() as u64,
+            rows: want.len() as u32,
+            cols: cols as u32,
+        };
+        weights.extend(data);
+        weights.resize(weights.len().next_multiple_of(16), 0);
+        (vec![part], want)
+    };
+    let q8_top = top(tops.pop().unwrap());
+    let q6_top = top(tops.pop().unwrap());
     let q8 = parts.pop().unwrap();
     let q8_scores = want.pop().unwrap();
 
-    let of_k = k.activation().map(|(values, scale, sums, halves)| Activation::K {
-        values,
-        scale,
-        sums,
-        halves,
-    });
+    let of_k = k
+        .activation()
+        .map(|(values, scale, sums, halves)| Activation::K {
+            values,
+            scale,
+            sums,
+            halves,
+        });
     let of_small = small
         .blocks()
         .map(|(values, scale)| Activation::Small { values, scale });
-    for (job, x, want) in [
-        (parts, of_k.collect::<Vec<_>>(), want.concat()),
-        (vec![q8], of_small.collect(), q8_scores),
+    let of_k: Vec<_> = of_k.collect();
+    let of_small: Vec<_> = of_small.collect();
+    for ((job, want), x) in [
+        ((parts, want.concat()), &of_k),
+        (q6_top, &of_k),
+        ((vec![q8], q8_scores), &of_small),
+        (q8_top, &of_small),
     ] {
         let format = job[0].format;
         let jobs = [job];
@@ -388,7 +420,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         };
         let t = token(&jobs, &programs, at);
         let mut table = Vec::new();
-        for block in x {
+        for &block in x {
             block_words(format, block, &mut table);
         }
         let own = table.len();
@@ -399,7 +431,10 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
             memory: vec![
                 (at.weights, weights.clone()),
                 (at.code, code),
-                (at.table, table.iter().flat_map(|w| w.to_le_bytes()).collect()),
+                (
+                    at.table,
+                    table.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                ),
                 (at.out, vec![0; 4 * t.out_words]),
             ],
             constants: vec![0; 1024],
@@ -407,7 +442,11 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         machine.run(&t.commands);
         for (row, want) in want.iter().enumerate() {
             let got = f32::from_bits(machine.word(at.out + 4 * row as u64));
-            assert_eq!(got.to_bits(), want.to_bits(), "{format:?} {row}: {got} {want}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{format:?} {row}: {got} {want}"
+            );
         }
     }
 }

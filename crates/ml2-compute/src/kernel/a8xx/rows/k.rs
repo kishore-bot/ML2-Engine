@@ -1,5 +1,5 @@
-//! Programs for the Q4_K and Q6_K blocks of 256 columns (`Wide` and `Wide6` in
-//! ml2-tensor). The integer sums of a block are exact, and its float steps are
+//! Programs for the Q4_K and Q6_K blocks of 256 columns (`Wide`, `Wide6` and
+//! `Coarse` in ml2-tensor). The integer sums of a block are exact, and its float steps are
 //! those of the ARM kernels.
 use super::*;
 
@@ -25,7 +25,7 @@ pub(super) const REGISTERS: u32 = ((WORK + 16) / 4) as u32;
 const WORD: u64 = 3;
 const HALF: u64 = 0;
 
-pub(super) fn block_words(x: Activation, out: &mut Vec<u32>) {
+pub(super) fn block_words(format: RowFormat, x: Activation, out: &mut Vec<u32>) {
     let Activation::K {
         values,
         scale,
@@ -36,6 +36,12 @@ pub(super) fn block_words(x: Activation, out: &mut Vec<u32>) {
         return;
     };
     let first = out.len();
+    // The first pass wants twice the centered weight, 8 * w - 61 with w the
+    // top four bits.
+    let (scale, bias) = match format {
+        RowFormat::Q6Top => (scale * 0.5, -61),
+        _ => (scale, -32),
+    };
     let word = |v: &[i32]| v.iter().rev().fold(0, |w, &v| w << 8 | (v as u32 & 255));
     out.extend(
         values
@@ -48,7 +54,7 @@ pub(super) fn block_words(x: Activation, out: &mut Vec<u32>) {
     let (low, high) = (sums.map(|s| s & 127), sums.map(|s| s >> 7));
     out.extend([word(&low[..4]), word(&low[4..])]);
     out.extend([word(&high[..4]), word(&high[4..])]);
-    out.extend(halves.iter().map(|&h| (-32 * i32::from(h)) as u32));
+    out.extend(halves.iter().map(|&h| (bias * i32::from(h)) as u32));
     out.resize(first + BLOCK_WORDS, 0);
 }
 
@@ -216,12 +222,7 @@ pub(super) fn q4(shape: Shape) -> Image {
     for i in 0..2 {
         code.push(store_word(SCORE[i], fixed + OUT, OFFSET, 16 * i as u64));
         if !shape.last {
-            code.push(store_word(
-                OFFSETS[i],
-                fixed + SPILL,
-                OFFSET,
-                16 * i as u64,
-            ));
+            code.push(store_word(OFFSETS[i], fixed + SPILL, OFFSET, 16 * i as u64));
         }
     }
     code.push(SY | SS);
@@ -338,13 +339,131 @@ pub(super) fn q6(shape: Shape) -> Image {
                 let scale = BANK + 12 + g;
                 batch.alu(SHL, scale, scale, SHIFT);
                 batch.alu(ASHR, scale, scale, imm(24));
-                batch.mad24(TOTAL, low, scale, if first && g == 0 { ZERO } else { TOTAL });
+                batch.mad24(
+                    TOTAL,
+                    low,
+                    scale,
+                    if first && g == 0 { ZERO } else { TOTAL },
+                );
             }
             if end {
                 let v = eight(WORK + 8);
                 batch.float(v[4], AUX + 3, true);
                 batch.alu(MUL_F, v[4], v[4], c(x + X_SCALE));
                 batch.float(v[3], TOTAL, false);
+                batch.fused(SCORE, v[3], v[4], c(fixed + SPLIT), eight(BANK), v);
+            }
+            batch.schedule(&mut code);
+        }
+    }
+    code.extend([
+        NON_ALU_DELAY,
+        store_word(SCORE, fixed + OUT, OFFSET, 0),
+        SY | SS,
+    ]);
+    finish(code)
+}
+
+/// The top four bits of Q6_K weights. A byte holds two columns, which are 16
+/// columns apart.
+pub(super) fn q6_top(shape: Shape) -> Image {
+    const SCORE: u64 = ACC;
+    const D: u64 = SCALE;
+    // Two sums, so that products need not wait for each other.
+    const TOTAL: [u64; 2] = [3, 13];
+    const SCALES: u64 = 4;
+    const ROW: u64 = 5;
+    const SHIFT: u64 = 6;
+    const BASE: [u64; 4] = [0, 1, 2, 8];
+    /// Where the weights of a block start.
+    const WEIGHTS: u64 = 160;
+    let blocks = shape.blocks;
+    let fixed = 2 * blocks;
+    let c = |i: usize| 0x1000 | i as u64;
+    let imm = |v: u64| IMMEDIATE | v;
+
+    let mut code = begin(shape);
+    let mut batch = Batch::default();
+    let [group, row, start, four] = [WORK, WORK + 1, WORK + 2, WORK + 3];
+    let [half, byte] = [WORK + 4, WORK + 5];
+    batch.alu(SHR, group, INDEX, imm(3));
+    batch.alu(AND, row, INDEX, imm(7));
+    batch.alu(SUB, ZERO, INDEX, INDEX);
+    batch.alu(MUL_U24, start, group, c(fixed + STRIDE));
+    batch.alu(AND, half, row, imm(4));
+    batch.alu(ADD, SCALES, start, half);
+    // Moves the scale of this row to the top byte of its word.
+    batch.alu(AND, byte, row, imm(3));
+    batch.alu(SHL, byte, byte, imm(3));
+    batch.alu(XOR, SHIFT, byte, imm(24));
+    batch.alu(SHL, four, row, imm(2));
+    batch.alu(ADD, ROW, start, four);
+    batch.alu(ADD, BASE[0], ROW, imm(WEIGHTS));
+    for i in 1..BASE.len() {
+        batch.alu(ADD, BASE[i], BASE[i - 1], imm(256));
+    }
+    if !shape.resume {
+        batch.alu(ADD, SCORE, ZERO, ZERO);
+    }
+    batch.schedule(&mut code);
+    code.push(NON_ALU_DELAY);
+    if shape.resume {
+        code.push(load(WORD, 1, SCORE, (fixed + OUT) as u64, OFFSET, 0));
+        code.push(SY);
+    }
+    let scales: [u64; 8] = std::array::from_fn(|s| if s < 4 { AUX } else { WORK - 4 } + s as u64);
+    let sums = eight(WORK + 4);
+    for b in 0..blocks {
+        let base = 2 * b as u64;
+        let x = head_words(blocks) + BLOCK_WORDS * b;
+        for half in 0..2 {
+            for i in 0..16 {
+                let at = 512 * half + 32 * i;
+                let (reg, near) = (BASE[(at / 256) as usize], at % 256);
+                code.push(load(WORD, 1, BANK + i, base, reg, near));
+            }
+            for (s, &scale) in scales.iter().enumerate() {
+                let near = 32 + 64 * half + 8 * s as u64;
+                code.push(load(WORD, 1, scale, base, SCALES, near));
+            }
+            if half == 1 {
+                code.push(load(WORD, 1, D, base, ROW, 0));
+            }
+            code.push(SY);
+            let half = half as usize;
+            let mut batch = Batch::default();
+            let mut free = (WORK + 12..WORK + 16).chain(14..16).cycle();
+            for i in 0..4 {
+                for pair in 0..4 {
+                    let w = BANK + (4 * pair + i) as u64;
+                    let value = x + 8 * (4 * half + pair) + i;
+                    let t = free.next().unwrap();
+                    let [low, high] = [sums[2 * pair], sums[2 * pair + 1]];
+                    batch.alu(AND, t, w, c(fixed + X0F));
+                    batch.dot(low, c(value), t, if i == 0 { ZERO } else { low });
+                    batch.alu(AND, w, w, c(fixed + XF0));
+                    batch.dot(high, c(value + 4), w, if i == 0 { ZERO } else { high });
+                }
+            }
+            for (s, (&sum, &scale)) in sums.iter().zip(&scales).enumerate() {
+                // Eight times the sum. The high nibbles gave sixteen times.
+                if s % 2 == 0 {
+                    batch.alu(SHL, sum, sum, imm(3));
+                } else {
+                    batch.alu(ASHR, sum, sum, imm(1));
+                }
+                batch.alu(ADD_S, sum, sum, c(x + X_BIAS + 8 * half + s));
+                batch.alu(SHL, scale, scale, SHIFT);
+                batch.alu(ASHR, scale, scale, imm(24));
+                let total = TOTAL[s % 2];
+                let before = if half == 0 && s < 2 { ZERO } else { total };
+                batch.mad24(total, sum, scale, before);
+            }
+            if half == 1 {
+                let v = eight(WORK + 8);
+                batch.alu(ADD_S, TOTAL[0], TOTAL[0], TOTAL[1]);
+                batch.alu(MUL_F, v[4], D, c(x + X_SCALE));
+                batch.float(v[3], TOTAL[0], false);
                 batch.fused(SCORE, v[3], v[4], c(fixed + SPLIT), eight(BANK), v);
             }
             batch.schedule(&mut code);
