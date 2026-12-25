@@ -155,9 +155,10 @@ impl RowGpu {
         self.rows.tested
     }
 
-    /// A generated token begins. Jobs are only accepted until `end`.
-    pub fn start(&mut self) {
-        self.rows.start();
+    /// A generated token begins. Jobs are only accepted until `end`. False if
+    /// another session, of this program or another, has the GPU until its `end`.
+    pub fn start(&mut self) -> bool {
+        self.rows.start()
     }
 
     /// The token is over, complete or not. True if the GPU computed its part of
@@ -215,7 +216,9 @@ impl RowGpu {
         false
     }
 
-    pub fn start(&mut self) {}
+    pub fn start(&mut self) -> bool {
+        false
+    }
 
     pub fn end(&mut self) -> bool {
         false

@@ -29,6 +29,7 @@ pub use request::{ExactPrefix, PREFIX_PAGE, PrefixIdentity, SavedPrefix, StateMe
 mod residency;
 use pool::Pool;
 pub use request::{MAX_BATCH, RequestContext, RequestVocabulary};
+mod saved;
 mod smollm2;
 mod stream;
 #[cfg(test)]

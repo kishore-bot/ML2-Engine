@@ -49,12 +49,13 @@ fn wide(x: &PackedK) -> impl ExactSizeIterator<Item = Activation<'_>> {
 }
 
 /// Start a token on `device`, which learns its jobs again for another share.
-fn begin(device: &mut RowGpu, known: &mut usize, share: usize) {
+/// False if another session has the GPU.
+fn begin(device: &mut RowGpu, known: &mut usize, share: usize) -> bool {
     if *known != share {
         device.relearn();
         *known = share;
     }
-    device.start();
+    device.start()
 }
 
 /// First of the `SAMPLE` rows of `count` to look at, others in every turn.
@@ -67,6 +68,8 @@ pub(super) struct Gpu {
     /// Percent of the rows in this token, and in the jobs that `device` knows.
     share: usize,
     known: usize,
+    /// Another session has the GPU during this token.
+    busy: bool,
     started: Instant,
     /// A generated token runs. Prompt batches stay with the CPU, which
     /// computes them faster.
@@ -93,6 +96,7 @@ impl Gpu {
             device: RowGpu::open(weights).ok()?,
             share: 0,
             known: 0,
+            busy: false,
             started: Instant::now(),
             token: false,
             checked: false,
@@ -109,18 +113,20 @@ impl Gpu {
     pub(super) fn start(&mut self, share: usize) {
         self.token = true;
         self.started = Instant::now();
-        self.share = share;
-        if share > 0 {
-            begin(&mut self.device, &mut self.known, share);
-        }
+        self.busy = share > 0 && !begin(&mut self.device, &mut self.known, share);
+        self.share = if self.busy { 0 } else { share };
     }
 
-    /// The time of the token that `start` began. None if the GPU cannot be used
-    /// any more.
+    /// The time of the token that `start` began. None if another session had
+    /// the GPU.
     pub(super) fn end(&mut self) -> Option<Duration> {
         self.token = false;
         self.checked |= self.device.end();
-        self.device.usable().then(|| self.started.elapsed())
+        (!self.busy).then(|| self.started.elapsed())
+    }
+
+    pub(super) fn usable(&self) -> bool {
+        self.device.usable()
     }
 
     pub(super) fn runs(&self) -> bool {
@@ -207,6 +213,7 @@ pub(super) struct HeadGpu {
     /// As in `Gpu`.
     share: usize,
     known: usize,
+    busy: bool,
     format: RowFormat,
     /// One pass gave the bits of the CPU.
     checked: bool,
@@ -222,6 +229,7 @@ impl HeadGpu {
             device: RowGpu::open(groups).ok()?,
             share: 0,
             known: 0,
+            busy: false,
             format: match kind {
                 Kind::Q8_0 => RowFormat::Q8Top,
                 Kind::Q6K => RowFormat::Q6Top,
@@ -232,9 +240,16 @@ impl HeadGpu {
         })
     }
 
-    /// Percent of the rows for the GPU from now on.
-    pub(super) fn set_share(&mut self, share: usize) {
-        self.share = share;
+    /// A pass begins, with `share` percent of the rows for the GPU.
+    pub(super) fn start(&mut self, share: usize) {
+        self.busy = share > 0 && !begin(&mut self.device, &mut self.known, share);
+        self.share = if self.busy { 0 } else { share };
+    }
+
+    /// The pass is over, complete or not. False if another session had the GPU.
+    pub(super) fn end(&mut self) -> bool {
+        self.device.end();
+        !self.busy
     }
 
     pub(super) fn usable(&self) -> bool {
@@ -252,7 +267,6 @@ impl HeadGpu {
         if part * bytes < JOB_BYTES || !cut.is_multiple_of(HeadScreen::ROWS) {
             return rows;
         }
-        begin(&mut self.device, &mut self.known, self.share);
         let part = RowPart {
             format,
             offset: (cut * bytes) as u64,
@@ -298,7 +312,6 @@ impl HeadGpu {
             }
             None => cpu(0, out)?,
         }
-        self.device.end();
         Ok(())
     }
 }

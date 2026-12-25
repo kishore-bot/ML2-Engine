@@ -14,6 +14,8 @@ const AGAIN: usize = 1000;
 /// The same after a share that had helped lost a trial. Something else may have
 /// used the GPU for a moment. Doubles with every further loss.
 const RETRY: usize = 64;
+/// A share this much slower than usual gets a trial early.
+const SLOW: f32 = 1.25;
 /// Tokens after a new share that are not timed. The GPU learns its jobs in two.
 const WARM: usize = 4;
 const TURNS: usize = 5;
@@ -30,7 +32,8 @@ struct Trial {
     at: usize,
     warm: usize,
     times: Vec<f32>,
-    best: (f32, usize),
+    /// Time against the CPU alone, share and seconds per token.
+    best: (f32, usize, f32),
 }
 
 impl Trial {
@@ -47,12 +50,27 @@ impl Trial {
         ratios
     }
 
+    /// Median time of a token with the share.
+    fn pace(&self) -> f32 {
+        let mut times: Vec<f32> = self.times.as_chunks::<4>().0.iter().map(|t| t[1]).collect();
+        times.sort_by(f32::total_cmp);
+        times[times.len() / 2]
+    }
+
     /// All turns are over, or most of them were bad already.
     fn decided(&self) -> bool {
         let ratios = self.ratios();
         let bad = ratios.iter().filter(|&&r| r >= self.limit()).count();
         ratios.len() == TURNS || bad > TURNS / 2
     }
+}
+
+/// The fastest share, its seconds per token (0 if unknown) and the threads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Peak {
+    pub share: usize,
+    pub time: f32,
+    pub threads: usize,
 }
 
 pub(super) struct Choice {
@@ -68,9 +86,12 @@ pub(super) struct Choice {
     wait: usize,
     /// `wait` after the next loss. None if no share has helped yet.
     retry: Option<usize>,
-    /// Moving average of the time per token, and what it was after the trial.
+    /// Moving average of the time per token, and what it was in the trial.
     mean: f32,
     usual: f32,
+    /// What the last trial that says something about this device found, for the
+    /// next start. A loss after a gain does not.
+    peak: Option<Peak>,
     threads: usize,
     off: bool,
 }
@@ -87,6 +108,7 @@ impl Choice {
             retry: None,
             mean: 0.,
             usual: 0.,
+            peak: None,
             threads: 0,
             off: false,
         }
@@ -98,6 +120,34 @@ impl Choice {
             self.kept = self.shares[self.shares.len() - 1];
             self.wait = AGAIN;
             self.retry = Some(RETRY);
+        }
+    }
+
+    /// Begin with what an earlier start found, if nothing is known yet.
+    pub(super) fn resume(&mut self, peak: Peak) {
+        if self.peak.is_some() || self.kept > 0 || self.off {
+            return;
+        }
+        if peak.share == 0 {
+            self.off = true;
+        } else if self.shares.contains(&peak.share) {
+            (self.kept, self.usual, self.threads) = (peak.share, peak.time, peak.threads);
+            (self.wait, self.retry) = (AGAIN, Some(RETRY));
+        } else {
+            return;
+        }
+        self.peak = Some(peak);
+    }
+
+    pub(super) fn peak(&self) -> Option<Peak> {
+        self.peak
+    }
+
+    /// Another session had the GPU during this token, which says nothing about
+    /// a share then. A trial starts over.
+    pub(super) fn pause(&mut self) {
+        if let Some(t) = &mut self.trial {
+            t.times.clear();
         }
     }
 
@@ -128,7 +178,7 @@ impl Choice {
             self.threads = threads;
             self.since = 0;
             if self.kept > 0 && self.usual > 0. {
-                self.wait = FIRST;
+                (self.wait, self.usual) = (FIRST, 0.);
             }
             if let Some(t) = &mut self.trial {
                 t.times.clear();
@@ -163,11 +213,11 @@ impl Choice {
             self.mean = time;
         }
         self.mean += (time - self.mean) / 8.;
-        if self.since == FIRST {
+        if self.since == FIRST && self.usual == 0. {
             self.usual = self.mean;
         }
-        let shift = self.mean / self.usual;
-        let shifted = self.kept > 0 && self.since > 4 * FIRST && !(0.8..1.25).contains(&shift);
+        let slow = self.mean > SLOW * self.usual;
+        let shifted = self.kept > 0 && self.since > 4 * FIRST && slow;
         if self.since >= self.wait || shifted {
             let up = self.kept == 0;
             let at = self.shares.iter().position(|&s| s == self.kept);
@@ -176,7 +226,7 @@ impl Choice {
                 at: at.unwrap_or(0),
                 warm: WARM,
                 times: Vec::with_capacity(4 * TURNS),
-                best: (if up { START } else { STAY }, 0),
+                best: (if up { START } else { STAY }, 0, 0.),
             });
         }
     }
@@ -189,7 +239,7 @@ impl Choice {
         let ratio = ratios[ratios.len() / 2];
         let good = ratio < t.limit();
         if ratio < t.best.0 {
-            t.best = (ratio, self.shares[t.at]);
+            t.best = (ratio, self.shares[t.at], t.pace());
         }
         let next = match (t.up, good) {
             (true, true) => Some(t.at + 1).filter(|&at| at < self.shares.len()),
@@ -203,7 +253,14 @@ impl Choice {
             self.trial = Some(t);
             return;
         }
-        self.kept = t.best.1;
+        (self.kept, self.usual) = (t.best.1, t.best.2);
+        if self.kept > 0 || self.retry.is_none() {
+            self.peak = Some(Peak {
+                share: self.kept,
+                time: self.usual,
+                threads: self.threads,
+            });
+        }
         self.since = 0;
         (self.wait, self.retry) = match self.retry {
             _ if self.kept > 0 => (AGAIN, Some(RETRY)),
@@ -296,6 +353,49 @@ mod tests {
         choice.turn_off();
         choice.expect_gain();
         assert_eq!(choice.next(4), 0);
+    }
+
+    #[test]
+    fn later_starts_begin_with_the_peak() {
+        let fast = |s: usize, _| 14. - s as f32 / 15.;
+        let slow = |s: usize, _| 14. + s as f32 / 10.;
+        let mut first = new();
+        run(&mut first, 200, fast);
+        let peak = first.peak().unwrap();
+        assert_eq!((peak.share, peak.threads), (70, 4));
+        assert!((peak.time * 1000. - fast(70, 0)).abs() < 0.01);
+        let mut later = new();
+        later.resume(peak);
+        assert!(run(&mut later, AGAIN, fast).iter().all(|&s| s == 70));
+        // Not that fast today: the CPU takes over, and the peak stays saved.
+        let mut busy = new();
+        busy.resume(peak);
+        run(&mut busy, 4 * FIRST + 40, slow);
+        assert_eq!((busy.kept(), busy.peak()), (0, Some(peak)));
+        run(&mut busy, 200, fast);
+        assert_eq!(busy.kept(), 70);
+        // A device where no share helps, and a value that is none.
+        let mut none = new();
+        run(&mut none, 100, slow);
+        let mut later = new();
+        later.resume(none.peak().unwrap());
+        assert!(later.is_off());
+        let mut other = new();
+        other.resume(Peak { share: 99, ..peak });
+        assert_eq!((other.kept(), other.is_off()), (0, false));
+    }
+
+    #[test]
+    fn tokens_without_the_gpu_do_not_count() {
+        let mut choice = new();
+        let fast = |s: usize, _| 14. - s as f32 / 15.;
+        run(&mut choice, FIRST + WARM + 5, fast);
+        for _ in 0..500 {
+            assert_eq!(choice.next(4), 35);
+            choice.pause();
+        }
+        run(&mut choice, 60, fast);
+        assert_eq!(choice.kept(), 70);
     }
 
     #[test]
