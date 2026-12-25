@@ -359,7 +359,10 @@ mod tests {
         let h: Vec<i32> = [5, 6, 7].repeat(8);
         // Passes that cost as much as a decode step: draft to the maximum.
         let cheap = Costs::measured([1.; TILES]).unwrap();
-        assert_eq!(Drafter::with_costs(cheap).draft(&h, MAX_DRAFT).len(), MAX_DRAFT);
+        assert_eq!(
+            Drafter::with_costs(cheap).draft(&h, MAX_DRAFT).len(),
+            MAX_DRAFT
+        );
         // Passes a hundred times a decode step never pay: no draft.
         let dear = Costs::measured([100.; TILES]).unwrap();
         assert!(Drafter::with_costs(dear).draft(&h, MAX_DRAFT).is_empty());
