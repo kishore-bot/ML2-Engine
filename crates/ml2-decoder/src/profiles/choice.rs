@@ -11,6 +11,9 @@ const FIRST: usize = 16;
 /// Tokens between trials while the GPU is in use. A trial costs about as much
 /// as the CPU alone would for ten tokens.
 const AGAIN: usize = 1000;
+/// The same after a share that had helped lost a trial. Something else may have
+/// used the GPU for a moment. Doubles with every further loss.
+const RETRY: usize = 64;
 /// Tokens after a new share that are not timed. The GPU learns its jobs in two.
 const WARM: usize = 4;
 const TURNS: usize = 5;
@@ -63,6 +66,8 @@ pub(super) struct Choice {
     /// Tokens since the last trial, and how many there should be.
     since: usize,
     wait: usize,
+    /// `wait` after the next loss. None if no share has helped yet.
+    retry: Option<usize>,
     /// Moving average of the time per token, and what it was after the trial.
     mean: f32,
     usual: f32,
@@ -79,6 +84,7 @@ impl Choice {
             trial: None,
             since: 0,
             wait: FIRST,
+            retry: None,
             mean: 0.,
             usual: 0.,
             threads: 0,
@@ -91,6 +97,7 @@ impl Choice {
         if self.kept == 0 && self.trial.is_none() && !self.off {
             self.kept = self.shares[self.shares.len() - 1];
             self.wait = AGAIN;
+            self.retry = Some(RETRY);
         }
     }
 
@@ -100,7 +107,7 @@ impl Choice {
         self.off = true;
     }
 
-    /// The CPU alone is faster, or the GPU failed.
+    /// No share ever helped, or the GPU failed.
     pub(super) fn is_off(&self) -> bool {
         self.off
     }
@@ -197,8 +204,15 @@ impl Choice {
             return;
         }
         self.kept = t.best.1;
-        self.off = self.kept == 0;
-        (self.since, self.wait) = (0, AGAIN);
+        self.since = 0;
+        (self.wait, self.retry) = match self.retry {
+            _ if self.kept > 0 => (AGAIN, Some(RETRY)),
+            Some(wait) => (wait, Some(AGAIN.min(2 * wait))),
+            None => {
+                self.off = true;
+                (AGAIN, None)
+            }
+        };
     }
 }
 
@@ -271,9 +285,15 @@ mod tests {
         let shares = run(&mut choice, AGAIN, fast);
         assert_eq!(shares.iter().filter(|&&s| s == 0).count(), 2 * TURNS);
         assert_eq!(choice.kept(), 70);
-        // Something else needs the GPU now.
-        run(&mut choice, 200, |s, _| 14. + s as f32 / 10.);
-        assert!(choice.is_off());
+        // Something else needs the GPU now, for longer and longer.
+        let slow = |s: usize, _| 14. + s as f32 / 10.;
+        run(&mut choice, 200, slow);
+        assert_eq!((choice.kept(), choice.is_off()), (0, false));
+        let shares = run(&mut choice, 2 * AGAIN, slow);
+        assert!(shares.iter().filter(|&&s| s > 0).count() < 60);
+        run(&mut choice, AGAIN + 100, fast);
+        assert_eq!(choice.kept(), 70);
+        choice.turn_off();
         choice.expect_gain();
         assert_eq!(choice.next(4), 0);
     }
