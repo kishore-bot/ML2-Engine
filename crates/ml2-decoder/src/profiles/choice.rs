@@ -30,6 +30,28 @@ struct Trial {
     best: (f32, usize),
 }
 
+impl Trial {
+    /// Time per token against the CPU alone from which the share is bad.
+    fn limit(&self) -> f32 {
+        if self.up { ONWARD } else { STAY }
+    }
+
+    /// Time per token against the CPU alone in each turn so far, sorted.
+    fn ratios(&self) -> Vec<f32> {
+        let turns = self.times.as_chunks::<4>().0;
+        let mut ratios: Vec<f32> = turns.iter().map(|t| t[1] / t[3]).collect();
+        ratios.sort_by(f32::total_cmp);
+        ratios
+    }
+
+    /// All turns are over, or most of them were bad already.
+    fn decided(&self) -> bool {
+        let ratios = self.ratios();
+        let bad = ratios.iter().filter(|&&r| r >= self.limit()).count();
+        ratios.len() == TURNS || bad > TURNS / 2
+    }
+}
+
 pub(super) struct Choice {
     /// Percent, ascending. Never 100, the CPU always keeps some rows.
     shares: &'static [usize],
@@ -124,7 +146,7 @@ impl Choice {
                 return;
             }
             t.times.push(time);
-            if t.times.len() == 4 * TURNS {
+            if t.decided() {
                 self.judge();
             }
             return;
@@ -156,11 +178,9 @@ impl Choice {
         let Some(mut t) = self.trial.take() else {
             return;
         };
-        let turns = t.times.as_chunks::<4>().0;
-        let mut ratios: Vec<f32> = turns.iter().map(|t| t[1] / t[3]).collect();
-        ratios.sort_by(f32::total_cmp);
-        let ratio = ratios[TURNS / 2];
-        let good = ratio < if t.up { ONWARD } else { STAY };
+        let ratios = t.ratios();
+        let ratio = ratios[ratios.len() / 2];
+        let good = ratio < t.limit();
         if ratio < t.best.0 {
             t.best = (ratio, self.shares[t.at]);
         }
@@ -219,6 +239,10 @@ mod tests {
             // Ten tokens of a trial, and those that learn, may be slower.
             let tried = shares.iter().filter(|&&s| s != kept).count();
             assert!(tried <= FIRST + 2 * (WARM + 4 * TURNS));
+            // Three bad turns settle it.
+            if kept == 0 {
+                assert_eq!(shares.iter().filter(|&&s| s > 0).count(), WARM + 2 * 3);
+            }
         }
     }
 
