@@ -648,9 +648,7 @@ impl Session {
             );
         }
         let setup = profile.as_ref().map(|_| Instant::now());
-        let reused = saved
-            .as_ref()
-            .map_or(0, |s| s.reusable(&ids, context));
+        let reused = saved.as_ref().map_or(0, |s| s.reusable(&ids, context));
         self.model.expect_prompt(ids.len().saturating_sub(reused));
         let mut ctx = self
             .model
@@ -994,7 +992,9 @@ mod prefix_reuse_tests {
                 match i {
                     0 => assert_eq!(warm.reused, whole),
                     1 | 4 => assert!(warm.reused >= (first.prompt - 1) / grain * grain),
-                    2 => assert!(warm.reused > 0 && warm.reused < (first.prompt - 1) / grain * grain),
+                    2 => {
+                        assert!(warm.reused > 0 && warm.reused < (first.prompt - 1) / grain * grain)
+                    }
                     _ => assert_eq!(warm.reused, 0),
                 }
             }
