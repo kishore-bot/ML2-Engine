@@ -73,11 +73,7 @@ pub(crate) fn head(
 }
 
 /// The constants of one activation block.
-pub(crate) fn block_words(
-    format: RowFormat,
-    values: &[u8; 32],
-    scale: f32,
-) -> [u32; BLOCK_WORDS] {
+pub(crate) fn block_words(format: RowFormat, values: &[u8; 32], scale: f32) -> [u32; BLOCK_WORDS] {
     let words = values.as_chunks::<4>().0;
     let sum: i32 = values.iter().map(|&v| i32::from(v as i8)).sum();
     // The dot product takes unsigned weights, w + 128. The first pass wants
