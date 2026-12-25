@@ -3,6 +3,7 @@ use super::super::rows::{Place, Programs, command_space, launches, token};
 use super::*;
 use crate::device::{Activation, RowPart};
 use crate::kernel::a8xx::rows::{block_len, block_words};
+use std::fs::TryLockError;
 use std::time::{Duration, Instant};
 
 const IO_COHERENT: u32 = 1 << 31;
@@ -331,9 +332,16 @@ impl Rows {
         Ok(())
     }
 
-    /// A token begins. The first one only teaches the order of its jobs.
-    pub fn start(&mut self) {
+    /// A token begins. The first one only teaches the order of its jobs. False
+    /// if another session has the GPU. A job waits there for its CPU, and with
+    /// two sessions each would wait for the other's too.
+    pub fn start(&mut self) -> bool {
         self.end();
+        // All programs open the same device file, so its lock works between
+        // apps, and it ends with the process.
+        if let Err(TryLockError::WouldBlock) = self.driver.file.try_lock() {
+            return false;
+        }
         if self.broken && !self.dead {
             self.release();
             self.failures += 1;
@@ -345,6 +353,7 @@ impl Rows {
             self.learning = self.script.is_empty();
             self.dead = !self.learning && self.build().is_err();
         }
+        true
     }
 
     /// The token is over, complete or not. No job stays behind on the GPU.
@@ -356,6 +365,7 @@ impl Rows {
             self.drain();
         }
         self.at = 0;
+        let _ = self.driver.file.unlock();
         whole
     }
 

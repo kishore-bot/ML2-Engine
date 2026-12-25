@@ -3,6 +3,7 @@ use super::{
     choice::Choice,
     phases::{Timer, kind_index, since},
     pool::Pool,
+    saved::Saved,
 };
 use ml_tensor::{
     gguf::{Kind, Span},
@@ -230,6 +231,7 @@ pub(super) struct Reader {
     /// Shares of the GPU in the layers and in `screen`. They outlive `gpu`.
     pub(super) share: Choice,
     pub(super) head_share: Choice,
+    saved: Option<Saved>,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
@@ -274,13 +276,17 @@ impl Reader {
             return;
         };
         match running.end() {
+            _ if !running.usable() => self.share.turn_off(),
             Some(time) => self.share.record(time),
-            None => self.share.turn_off(),
+            None => self.share.pause(),
         }
         if self.share.is_off() {
             // Gives the pages and the GPU context back.
             *gpu = None;
             self.screen_gpu = None;
+        }
+        if let Some(saved) = &mut self.saved {
+            saved.update(&self.share, &self.head_share);
         }
     }
 
@@ -423,12 +429,16 @@ impl Reader {
             self.placed = true;
         }
         if self.placed && !self.share.is_off() {
-            let gpu = super::gpu::Gpu::open(&self.resident, spans);
-            if gpu.as_ref().is_some_and(super::gpu::Gpu::tested) {
-                self.share.expect_gain();
-                self.head_share.expect_gain();
+            let saved = self.saved.insert(Saved::new(spans));
+            saved.load(&mut self.share, &mut self.head_share);
+            if !self.share.is_off() {
+                let gpu = super::gpu::Gpu::open(&self.resident, spans);
+                if gpu.as_ref().is_some_and(super::gpu::Gpu::tested) {
+                    self.share.expect_gain();
+                    self.head_share.expect_gain();
+                }
+                *self.gpu.get_mut() = gpu;
             }
-            *self.gpu.get_mut() = gpu;
         }
         Ok(())
     }
@@ -545,6 +555,7 @@ impl Reader {
             gpu: RefCell::new(None),
             share: Choice::new(super::gpu::SHARES),
             head_share: Choice::new(super::gpu::HEAD_SHARES),
+            saved: None,
             jobs,
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
@@ -773,13 +784,16 @@ impl Reader {
             } else {
                 0
             };
-            gpu.set_share(share);
+            gpu.start(share);
         }
         let started = std::time::Instant::now();
         let found = self.search(pool, s, x, &mut estimates, gpu.as_mut());
-        if let Some(gpu) = &gpu {
-            if choose {
-                self.head_share.record(started.elapsed());
+        if let Some(gpu) = &mut gpu {
+            let time = started.elapsed();
+            match gpu.end() {
+                true if choose => self.head_share.record(time),
+                true => {}
+                false => self.head_share.pause(),
             }
             if !gpu.usable() {
                 self.head_share.turn_off();
