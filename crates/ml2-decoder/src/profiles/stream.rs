@@ -230,6 +230,8 @@ pub(super) struct Reader {
     head_scratch: Vec<f32>,
     /// File offset and first pass of the output matrix, see `screened`.
     screen: Option<(usize, quant::HeadScreen)>,
+    /// Shares the work of `screen`, which it reads.
+    screen_gpu: Option<super::gpu::HeadGpu>,
     /// Greedy predictions of this request that could have used `screen`.
     heads: usize,
     pub reads: usize,
@@ -245,7 +247,7 @@ impl Reader {
         self.holes.clear();
         self.placed = false;
         self.single = false;
-        self.screen = None;
+        self.drop_screen();
     }
     /// Whether decode reads the repacked copies and originals are released.
     fn once(&self) -> bool {
@@ -509,6 +511,7 @@ impl Reader {
             capture: None,
             head_scratch: Vec::new(),
             screen: None,
+            screen_gpu: None,
             heads: 0,
             reads: 0,
             bytes: 0,
@@ -653,6 +656,7 @@ impl Reader {
     }
     /// Give the first pass back. Predictions then score every row again.
     pub(super) fn drop_screen(&mut self) {
+        self.screen_gpu = None;
         self.screen = None;
     }
 
@@ -697,10 +701,14 @@ impl Reader {
     }
 
     fn build_screen(&mut self, pool: &mut Pool, s: Span) {
-        self.screen = None;
+        self.drop_screen();
         let built = self
             .held_rows(s)
             .and_then(|rows| quant::HeadScreen::new_with(s.kind, rows, s.stride, pool).ok());
+        // Only where the GPU also takes part in the layers.
+        if let (Some(screen), Some(_)) = (&built, self.gpu.get_mut()) {
+            self.screen_gpu = super::gpu::HeadGpu::open(screen);
+        }
         self.screen = built.map(|screen| (s.start, screen));
     }
 
@@ -712,7 +720,9 @@ impl Reader {
     ) -> Result<Option<(f32, usize)>, String> {
         let mut estimates = std::mem::take(&mut self.head_scratch);
         estimates.resize(s.rows, 0.);
-        let found = self.search(pool, s, x, &mut estimates);
+        let mut gpu = self.screen_gpu.take();
+        let found = self.search(pool, s, x, &mut estimates, gpu.as_mut());
+        self.screen_gpu = gpu;
         self.head_scratch = estimates;
         found
     }
@@ -723,6 +733,7 @@ impl Reader {
         s: Span,
         x: &[f32],
         estimates: &mut [f32],
+        gpu: Option<&mut super::gpu::HeadGpu>,
     ) -> Result<Option<(f32, usize)>, String> {
         let (Some((_, screen)), Some(data)) = (&self.screen, self.held_rows(s)) else {
             return Ok(None);
@@ -732,15 +743,28 @@ impl Reader {
             return Ok(None);
         };
         let parallel = pool.config.split_decode && pool.threads() > 1;
-        let chunk = s
-            .rows
-            .div_ceil(pool.threads() * super::pool::PARTS)
-            .next_multiple_of(quant::HeadScreen::ROWS);
-        pool.for_chunks(parallel, estimates, chunk, |i, part| {
-            screen
-                .estimate(&token, i * chunk, part)
-                .map_err(String::from)
-        })?;
+        let threads = pool.threads();
+        let mut estimate = |first: usize, out: &mut [f32]| {
+            let chunk = out
+                .len()
+                .div_ceil(threads * super::pool::PARTS)
+                .next_multiple_of(quant::HeadScreen::ROWS);
+            pool.for_chunks(parallel, out, chunk, |i, part| {
+                screen
+                    .estimate(&token, first + i * chunk, part)
+                    .map_err(String::from)
+            })
+        };
+        // The GPU takes the last rows if it can.
+        let mut gpu = gpu.filter(|_| parallel);
+        let cut = gpu
+            .as_mut()
+            .map_or(s.rows, |gpu| gpu.begin(s.rows, s.cols, &packed));
+        let (own, rest) = estimates.split_at_mut(cut);
+        estimate(0, own)?;
+        if let Some(gpu) = gpu.filter(|_| !rest.is_empty()) {
+            gpu.finish(rest, |out| estimate(cut, out))?;
+        }
         let exact = |row: usize| -> Result<f32, String> {
             packed
                 .score(&data[row * s.stride..][..s.stride])

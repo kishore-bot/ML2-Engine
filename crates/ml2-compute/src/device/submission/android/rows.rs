@@ -1,7 +1,7 @@
-//! One GPU session that computes Q8_0 rows of a model beside the CPU.
+//! One GPU session that computes rows of a model beside the CPU.
 use super::super::rows::{Place, Programs, command_space, launches, token};
 use super::*;
-use crate::device::RowPart;
+use crate::device::{RowFormat, RowPart};
 use crate::kernel::a8xx::rows::block_words;
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,7 @@ pub(in crate::device) struct Rows {
     context: u32,
     /// The caller's weights in GPU memory: object, address, bytes.
     weights: (u32, u64, u64),
+    format: RowFormat,
     mark: Option<Buffer>,
     /// The jobs of a token, in order. Learned from the first one.
     script: Vec<Vec<RowPart>>,
@@ -144,7 +145,7 @@ unsafe impl Send for Rows {}
 impl Rows {
     /// The GPU only reads `weights`. KGSL holds their pages, so they stay valid
     /// for the GPU even if the caller frees them first.
-    pub fn open(weights: &[u8]) -> Result<Self> {
+    pub fn open(weights: &[u8], format: RowFormat) -> Result<Self> {
         let driver = super::open()?;
         let identity = driver.identity();
         let qualified = identity.matches_q8_rows();
@@ -172,6 +173,7 @@ impl Rows {
             driver,
             context: 0,
             weights: (import.id, 0, weights.len() as u64),
+            format,
             mark: None,
             script: Vec::new(),
             learning: false,
@@ -227,7 +229,7 @@ impl Rows {
     }
 
     fn fits(&self, p: &RowPart) -> bool {
-        let stride = u64::from(p.cols / 32 * 34);
+        let stride = u64::from(p.cols / 32) * self.format.block_bytes() as u64;
         p.cols > 0
             && p.cols.is_multiple_of(32)
             && p.cols <= 1 << 16
@@ -288,7 +290,7 @@ impl Rows {
             go: mark.alloc.gpu,
             done: mark.alloc.gpu + 4 * DONE as u64,
         };
-        let programs = Programs::new(&self.script);
+        let programs = Programs::new(&self.script, self.format);
         // Sizes do not depend on the addresses.
         let plan = token(&self.script, &programs, at);
         let d = &self.driver;
@@ -404,7 +406,7 @@ impl Rows {
         }
         let mut first = 0;
         for (values, scale) in x {
-            let words = block_words(values, scale);
+            let words = block_words(self.format, values, scale);
             ready.table.put(first, &words);
             first += words.len();
         }

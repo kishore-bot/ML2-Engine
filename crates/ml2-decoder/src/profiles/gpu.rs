@@ -6,12 +6,14 @@
 //! has to show row by row. After any error or difference the CPU does it all.
 use super::stream::{Placed, PlacedToken};
 use ml_tensor::gguf::{Kind, Span};
-use ml_tensor::quant::{Q8Tokens, Ref32};
-use ml2_compute::device::{RowGpu, RowPart};
+use ml_tensor::quant::{HeadActivation, HeadScreen, Q8Tokens, Ref32};
+use ml2_compute::device::{RowFormat, RowGpu, RowPart};
 
 /// Percent of the rows that the GPU takes. Measured on SM7675: 60 to 80 are
 /// within 2% of the best.
 const SHARE: usize = 70;
+/// The same for the first pass over the output matrix.
+const HEAD_SHARE: usize = 55;
 /// Bytes of a job from which sharing it pays.
 const JOB_BYTES: usize = 2 << 20;
 /// Q8_0 bytes of a model from which the GPU is opened.
@@ -40,7 +42,7 @@ impl Gpu {
         if bytes < MODEL_BYTES || std::env::var_os("ML2_BACKEND").is_some_and(|v| v == "cpu") {
             return None;
         }
-        let device = RowGpu::open(weights).ok()?;
+        let device = RowGpu::open(weights, RowFormat::Q8).ok()?;
         Some(Self {
             device,
             token: false,
@@ -107,6 +109,70 @@ impl Gpu {
             return Some(self.device.scores(at));
         }
         self.device.finish()
+    }
+}
+
+/// Part of the first pass over a Q8_0 output matrix on the GPU. A session of
+/// its own, because the word is chosen after the layers have let the GPU go.
+pub(super) struct HeadGpu {
+    device: RowGpu,
+    /// One pass gave the bits of the CPU.
+    checked: bool,
+}
+
+impl HeadGpu {
+    /// `screen` must not change while this value is in use.
+    pub(super) fn open(screen: &HeadScreen) -> Option<Self> {
+        let device = RowGpu::open(screen.q8_groups()?, RowFormat::Q8Top).ok()?;
+        Some(Self {
+            device,
+            checked: false,
+        })
+    }
+
+    /// Start the estimates of the last rows. Returns the rows that stay with
+    /// the CPU, all of them without a GPU.
+    pub(super) fn begin(&mut self, rows: usize, cols: usize, x: &HeadActivation) -> usize {
+        let part = rows * HEAD_SHARE / 100 / GROUP * GROUP;
+        let cut = rows - part;
+        let bytes = cols / 32 * RowFormat::Q8Top.block_bytes();
+        if part * bytes < JOB_BYTES || !cut.is_multiple_of(HeadScreen::ROWS) {
+            return rows;
+        }
+        self.device.start();
+        let part = RowPart {
+            offset: (cut * bytes) as u64,
+            rows: part as u32,
+            cols: cols as u32,
+        };
+        if self.device.begin(&[part], x.blocks()) {
+            cut
+        } else {
+            rows
+        }
+    }
+
+    /// Write the estimates that `begin` started. `cpu` computes them if the
+    /// GPU could not, and for the comparison of the first pass.
+    pub(super) fn finish(
+        &mut self,
+        out: &mut [f32],
+        cpu: impl FnOnce(&mut [f32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self.device.finish() {
+            Some(scores) if self.checked => out.copy_from_slice(scores),
+            Some(scores) => {
+                cpu(out)?;
+                let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits();
+                self.checked = out.iter().zip(scores).all(same);
+                if !self.checked {
+                    self.device.stop();
+                }
+            }
+            None => cpu(out)?,
+        }
+        self.device.end();
+        Ok(())
     }
 }
 

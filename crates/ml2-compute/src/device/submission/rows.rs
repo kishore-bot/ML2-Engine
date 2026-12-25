@@ -4,7 +4,7 @@
 //! until the CPU has written its activation, which costs a few microseconds
 //! where a submission per job costs 60 to 90.
 use super::shader::{PRELOAD, packet, register};
-use crate::device::RowPart;
+use crate::device::{RowFormat, RowPart};
 use crate::kernel::a8xx::rows::{BLOCK_WORDS, MAX_BLOCKS, REGISTERS, head, head_words, program};
 
 /// Where the buffers of a token are in GPU memory.
@@ -39,20 +39,22 @@ pub(super) fn launches(jobs: &[Vec<RowPart>]) -> usize {
 /// Programs of a token, for `code` after the commands.
 pub(super) struct Programs {
     pub code: Vec<u8>,
+    format: RowFormat,
     /// Blocks, whether it resumes, first byte, bytes.
     known: Vec<((usize, bool), usize, usize)>,
 }
 
 impl Programs {
-    pub fn new(jobs: &[Vec<RowPart>]) -> Self {
+    pub fn new(jobs: &[Vec<RowPart>], format: RowFormat) -> Self {
         let mut programs = Self {
             code: Vec::new(),
+            format,
             known: Vec::new(),
         };
         for part in jobs.iter().flatten() {
             for key in slices(part).map(|(_, key)| key) {
                 if programs.known.iter().all(|&(k, ..)| k != key) {
-                    let image = program(key.0, key.1);
+                    let image = program(format, key.0, key.1);
                     let first = programs.code.len();
                     programs.known.push((key, first, image.bytes().len()));
                     programs.code.extend_from_slice(image.bytes());
@@ -125,7 +127,8 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
         packet(&mut c, 0x46, &[0x33]);
         let (mut rows_before, mut running) = (0, false);
         for part in job {
-            let stride = part.cols as usize / 32 * 34;
+            let block = programs.format.block_bytes();
+            let stride = part.cols as usize / 32 * block;
             for (first, key) in slices(part) {
                 // Also between matrices with the same program. If another app
                 // takes the GPU while one launch runs and the constants of the
@@ -141,8 +144,9 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
                     current = Some(key);
                 }
                 let fixed = at.table + 4 * table.len() as u64;
-                let weights = at.weights + part.offset + 272 * first as u64;
+                let weights = at.weights + part.offset + (8 * block * first) as u64;
                 table.extend(head(
+                    programs.format,
                     key.0,
                     weights,
                     at.out + 4 * rows_before,
@@ -193,7 +197,7 @@ mod tests {
             done: (5 << 32) + 256,
         };
         assert_eq!(launches(&jobs), 5);
-        let programs = Programs::new(&jobs);
+        let programs = Programs::new(&jobs, RowFormat::Q8);
         let t = token(&jobs, &programs, at);
         assert!(t.commands.len() * 4 <= command_space(5));
         assert_eq!(t.out_rows, 192);
@@ -228,7 +232,7 @@ mod tests {
         assert_eq!(idle, 7);
         // 48, 80, 80 resumed and 56 resumed blocks.
         let sizes: usize = [(48, false), (80, false), (80, true), (56, true)]
-            .map(|(b, r)| program(b, r).bytes().len())
+            .map(|(b, r)| program(RowFormat::Q8, b, r).bytes().len())
             .iter()
             .sum();
         assert_eq!(programs.code.len(), sizes);

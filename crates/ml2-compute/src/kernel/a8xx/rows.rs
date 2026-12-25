@@ -6,6 +6,7 @@
 //! the product and the sum with their exact errors and rounds once at the end
 //! (Boldo and Melquiond, "Emulation of FMA and correctly rounded sums").
 use super::*;
+use crate::device::RowFormat;
 
 /// Columns of one program, in 32-column blocks. A wider matrix runs in slices
 /// that continue from the stored sums of the one before.
@@ -13,10 +14,9 @@ pub(crate) const MAX_BLOCKS: usize = 80;
 /// Constant words per block: 32 activations, scale, bias.
 pub(crate) const BLOCK_WORDS: usize = 10;
 /// Constants after the block addresses.
-const FIXED: usize = 6;
+const FIXED: usize = 7;
 /// Blocks whose weights are loaded and computed together.
 const BATCH: usize = 2;
-const GROUP_BYTES: usize = 272;
 
 const MUL_U24: u64 = 48;
 const ADD_S: u64 = 17;
@@ -46,10 +46,17 @@ pub(crate) const fn head_words(blocks: usize) -> usize {
 
 /// Addresses and shape of one dispatch over `blocks` blocks from `weights` on,
 /// the first byte of its first block. `stride` is the byte length of one row.
-pub(crate) fn head(blocks: usize, weights: u64, out: u64, rows: u32, stride: usize) -> Vec<u32> {
+pub(crate) fn head(
+    format: RowFormat,
+    blocks: usize,
+    weights: u64,
+    out: u64,
+    rows: u32,
+    stride: usize,
+) -> Vec<u32> {
     let mut c = Vec::with_capacity(head_words(blocks));
     for b in 0..blocks {
-        let a = weights + (GROUP_BYTES * b) as u64;
+        let a = weights + (8 * format.block_bytes() * b) as u64;
         c.extend([a as u32, (a >> 32) as u32]);
     }
     c.extend([
@@ -59,20 +66,30 @@ pub(crate) fn head(blocks: usize, weights: u64, out: u64, rows: u32, stride: usi
         8 * stride as u32,
         0x8080_8080,
         0xffff_f000,
+        0xf0f0_f0f0,
     ]);
     c.resize(head_words(blocks), 0);
     c
 }
 
 /// The constants of one activation block.
-pub(crate) fn block_words(values: &[u8; 32], scale: f32) -> [u32; BLOCK_WORDS] {
+pub(crate) fn block_words(
+    format: RowFormat,
+    values: &[u8; 32],
+    scale: f32,
+) -> [u32; BLOCK_WORDS] {
     let words = values.as_chunks::<4>().0;
     let sum: i32 = values.iter().map(|&v| i32::from(v as i8)).sum();
+    // The dot product takes unsigned weights, w + 128. The first pass wants
+    // twice the centered weight, 2 * w + 15 with w a multiple of 16.
+    let (scale, bias) = match format {
+        RowFormat::Q8 => (scale, -128),
+        RowFormat::Q8Top => (scale * 0.5, 15 - 2 * 128),
+    };
     std::array::from_fn(|i| match i {
         0..8 => u32::from_le_bytes(words[i]),
         8 => scale.to_bits(),
-        // The dot product takes unsigned weights, w + 128.
-        _ => (-128 * sum) as u32,
+        _ => (bias * sum) as u32,
     })
 }
 
@@ -134,8 +151,8 @@ impl Batch {
 
     /// ACC += f * d with one rounding. `w` are eight and `v` seven free
     /// registers, of which v[3] may be f and v[4] d. `mask` keeps 12 bits of
-    /// a significand. The block sum has 20 bits and the scale 22, so every
-    /// partial product is exact.
+    /// a significand. The block sum has at most 21 bits and the scale 22, so
+    /// every partial product is exact.
     fn fused(&mut self, f: u64, d: u64, mask: u64, w: [u64; 8], v: [u64; 8]) {
         let [p, sh, dh, sl, dl, e, tl, z] = w;
         self.alu(MUL_F, p, f, d);
@@ -227,10 +244,15 @@ fn load(kind: u64, size: u64, dst: u64, base: u64, offset: u64, bytes: u64) -> u
 
 /// The program for `blocks` blocks. `resume` starts from the sums already in
 /// the output.
-pub(crate) fn program(blocks: usize, resume: bool) -> Image {
+pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
     assert!((1..=MAX_BLOCKS).contains(&blocks));
     let c = |i: usize| 0x1000 | i as u64;
     let fixed = 2 * blocks;
+    // Four columns of a row lie together, eight without the low bits.
+    let (row_shift, row_step) = match format {
+        RowFormat::Q8 => (3, 64),
+        RowFormat::Q8Top => (2, 32),
+    };
     let mut code = prologue();
     code[4] = alu(CMP, PREDICATE, INDEX, c(fixed + 2)) | GE;
     for (op, dst, a, b) in [
@@ -238,7 +260,7 @@ pub(crate) fn program(blocks: usize, resume: bool) -> Image {
         (AND, TMP, INDEX, IMMEDIATE | 7),
         (MUL_U24, ROW, ROW, c(fixed + 3)),
         (SHL, SCALE_ROW, TMP, IMMEDIATE | 1),
-        (SHL, TMP, TMP, IMMEDIATE | 3),
+        (SHL, TMP, TMP, IMMEDIATE | row_shift),
         (ADD, SCALE_ROW, SCALE_ROW, ROW),
         (ADD, ROW, ROW, TMP),
         (ADD, ROW, ROW, IMMEDIATE | 16),
@@ -255,7 +277,11 @@ pub(crate) fn program(blocks: usize, resume: bool) -> Image {
         for j in 0..count as u64 {
             let base = 2 * (first as u64 + j);
             for k in 0..4 {
-                code.push(load(3, 2, BANK + 8 * j + 2 * k, base, ROW, 64 * k));
+                let (size, dst) = match format {
+                    RowFormat::Q8 => (2, 2 * k),
+                    RowFormat::Q8Top => (1, 4 + k),
+                };
+                code.push(load(3, size, BANK + 8 * j + dst, base, ROW, row_step * k));
             }
             code.push(load(0, 1, 2 * (SCALE + j), base, SCALE_ROW, 0));
         }
@@ -265,6 +291,14 @@ pub(crate) fn program(blocks: usize, resume: bool) -> Image {
             let w: [u64; 8] = std::array::from_fn(|i| BANK + (8 * j + i) as u64);
             let v: [u64; 8] = std::array::from_fn(|i| WORK + (8 * j + i) as u64);
             let x = head_words(blocks) + BLOCK_WORDS * (first + j);
+            if format == RowFormat::Q8Top {
+                // The low nibbles are columns 0 to 16, the high ones the rest.
+                for k in 0..4 {
+                    batch.alu(SHL, w[k], w[4 + k], IMMEDIATE | 4);
+                    batch.alu(AND, w[k], w[k], c(fixed + 6));
+                    batch.alu(AND, w[4 + k], w[4 + k], c(fixed + 6));
+                }
+            }
             // Three sums, so that dot products need not wait for each other.
             for (k, &w) in w.iter().enumerate() {
                 batch.alu(XOR, w, w, c(fixed + 4));
@@ -275,8 +309,11 @@ pub(crate) fn program(blocks: usize, resume: bool) -> Image {
             batch.float(d, SCALE + j as u64, true);
             batch.alu(MUL_F, d, d, c(x + 8));
             batch.alu(ADD_S, v[1], v[1], v[2]);
-            batch.alu(ADD_S, v[0], v[0], c(x + 9));
             batch.alu(ADD_S, v[0], v[0], v[1]);
+            if format == RowFormat::Q8Top {
+                batch.alu(SHL, v[0], v[0], IMMEDIATE | 1);
+            }
+            batch.alu(ADD_S, v[0], v[0], c(x + 9));
             batch.float(f, v[0], false);
             batch.fused(f, d, c(fixed + 5), w, v);
         }
@@ -337,10 +374,11 @@ mod tests {
             for _ in 0..80 {
                 let (a, b) = (random(), random());
                 let d = scale(a) * scale(b) * if b >> 63 == 1 { -1. } else { 1. };
-                let mut f = ((a >> 32) as i64 % 520_193) as f32;
+                // The largest sum of the first pass, 2^20 + 15 * 2^12.
+                let mut f = ((a >> 32) as i64 % 1_110_017) as f32;
                 if b >> 60 & 7 == 0 && d != 0. {
                     // Nearly cancel the sum.
-                    f = (-acc / d).clamp(-520_192., 520_192.).trunc();
+                    f = (-acc / d).clamp(-1_110_016., 1_110_016.).trunc();
                 }
                 let want = f.mul_add(d, acc);
                 assert_eq!(emulate(acc, f, d), want, "{acc:e} {f:e} {d:e}");
@@ -356,14 +394,16 @@ mod tests {
         for blocks in [1, 2, 3, 48, 80] {
             let words = head_words(blocks) + BLOCK_WORDS * blocks;
             assert!(words <= 1024 && head_words(blocks).is_multiple_of(16));
-            assert_eq!(
-                head(blocks, 1 << 40, 1 << 41, 64, 34).len(),
-                head_words(blocks)
-            );
-            for resume in [false, true] {
-                let image = program(blocks, resume);
-                assert!(image.bytes().len().is_multiple_of(128));
-                assert!(image.instruction_count() < 100 * blocks + 60);
+            for format in [RowFormat::Q8, RowFormat::Q8Top] {
+                assert_eq!(
+                    head(format, blocks, 1 << 40, 1 << 41, 64, 34).len(),
+                    head_words(blocks)
+                );
+                for resume in [false, true] {
+                    let image = program(format, blocks, resume);
+                    assert!(image.bytes().len().is_multiple_of(128));
+                    assert!(image.instruction_count() < 115 * blocks + 60);
+                }
             }
         }
         const { assert!(REGISTERS <= 12) };
@@ -372,10 +412,17 @@ mod tests {
     #[test]
     fn block_constants_hold_the_bias_of_unsigned_weights() {
         let values = std::array::from_fn(|i| (i as i8 - 20) as u8);
-        let words = block_words(&values, 0.5);
+        let words = block_words(RowFormat::Q8, &values, 0.5);
         assert_eq!(words[0], u32::from_le_bytes([236, 237, 238, 239]));
         assert_eq!(words[8], 0.5f32.to_bits());
         let sum: i32 = (0..32).map(|i| i - 20).sum();
         assert_eq!(words[9] as i32, -128 * sum);
+        // The estimate of a weight w is 16 * (w >> 4) + 7.5.
+        let top = block_words(RowFormat::Q8Top, &values, 0.5);
+        assert_eq!((top[8], &top[..8]), (0.25f32.to_bits(), &words[..8]));
+        let weight = |i: i32| (37 * i % 256 - 128) >> 4 << 4;
+        let shifted: i32 = (0..32).map(|i| (weight(i) + 128) * (i - 20)).sum();
+        let want: i32 = (0..32).map(|i| (2 * weight(i) + 15) * (i - 20)).sum();
+        assert_eq!(2 * shifted + top[9] as i32, want);
     }
 }

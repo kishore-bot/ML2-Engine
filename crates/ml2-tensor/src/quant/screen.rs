@@ -149,6 +149,17 @@ impl HeadActivation {
         }
     }
 
+    /// Values and scale of each 32-column block, for a device that computes
+    /// part of the estimates. Empty for Q6_K.
+    pub fn blocks(&self) -> impl ExactSizeIterator<Item = (&[u8; 32], f32)> {
+        let bytes: &[u8] = match self {
+            Self::K(_) => &[],
+            Self::Eight(x) => &x.0,
+        };
+        let blocks = bytes.as_chunks::<{ screen8::BLOCK }>().0.iter();
+        blocks.map(|b| (b.last_chunk().unwrap(), decode_half([b[0], b[1]])))
+    }
+
     /// The score that a full pass gives `row`.
     pub fn score(&self, row: &[u8]) -> Result<f32, &'static str> {
         let mut score = f32::NAN;
@@ -365,6 +376,18 @@ impl HeadScreen {
         };
         let lead = self.lead.get().map_or(0, |l| size_of_val(&*l.parts));
         groups + size_of_val(&*self.margins) + lead
+    }
+
+    /// The groups of a Q8_0 matrix: per eight rows and 32 columns, eight half
+    /// precision scales, then the top bits as `Coarse8` holds them.
+    pub fn q8_groups(&self) -> Option<&[u8]> {
+        match &self.groups {
+            Groups::Q6(_) => None,
+            // SAFETY: `Coarse8` consists of bytes, without padding.
+            Groups::Q8(g) => Some(unsafe {
+                std::slice::from_raw_parts(g.as_ptr().cast(), size_of_val(&**g))
+            }),
+        }
     }
 
     /// Fails for rows the proof does not cover, such as nonfinite scales.
