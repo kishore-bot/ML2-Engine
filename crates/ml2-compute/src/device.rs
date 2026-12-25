@@ -186,6 +186,16 @@ impl RowGpu {
         self.rows.scores(rows)
     }
 
+    /// The next tokens have other jobs than those before.
+    pub fn relearn(&mut self) {
+        self.rows.relearn();
+    }
+
+    /// False after `stop` and after too many errors.
+    pub fn usable(&self) -> bool {
+        self.rows.usable()
+    }
+
     /// Do not use the GPU any more.
     pub fn stop(&mut self) {
         self.rows.stop();
@@ -225,6 +235,12 @@ impl RowGpu {
 
     pub fn scores(&self, _: usize) -> &[f32] {
         &[]
+    }
+
+    pub fn relearn(&mut self) {}
+
+    pub fn usable(&self) -> bool {
+        false
     }
 
     pub fn stop(&mut self) {}

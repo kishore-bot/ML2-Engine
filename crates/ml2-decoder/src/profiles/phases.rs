@@ -63,6 +63,11 @@ pub struct Phases {
     pub workers: WorkerTimes,
     pub pool_threads: usize,
     pub pinned_workers: usize,
+    /// Percent of the rows that the GPU takes in the layers and in the first
+    /// pass over the output matrix, and the time per token against the CPU
+    /// alone in the last comparison.
+    pub gpu_percent: [usize; 2],
+    pub gpu_ratio: [Option<f32>; 2],
     /// Panel lookup and first-use conversion, included in projection.
     pub repack: Duration,
     pub panel_calls: usize,

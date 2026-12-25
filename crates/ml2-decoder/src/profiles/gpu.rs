@@ -10,16 +10,12 @@ use ml_tensor::quant::{HeadActivation, HeadScreen, PackedK};
 use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart};
 use std::time::{Duration, Instant};
 
-/// Percent of the rows that the GPU takes. Measured on SM7675: 60 to 80 are
-/// within 2% of the best. Other chips try all of these.
-const SHARES: &[usize] = &[70, 35, 0];
+/// Percent of the rows that the GPU can take, see `Choice`. On SM7675 60 to 80
+/// are within 2% of the best.
+pub(super) const SHARES: &[usize] = &[35, 70];
 /// The same for the first pass over the output matrix. There 75 to 97 are
 /// within 1% of each other, and 55 is 2% slower.
-const HEAD_SHARES: &[usize] = &[85, 45, 0];
-/// Tokens after a change of the share until the GPU runs as planned, and the
-/// tokens that are timed then.
-const SETTLE: usize = 4;
-const TIMED: usize = 9;
+pub(super) const HEAD_SHARES: &[usize] = &[45, 85];
 /// Rows of each matrix that the CPU also computes on an untested chip, in every
 /// job. The kernels of the CPU work on groups of this size.
 const SAMPLE: usize = 8;
@@ -52,47 +48,13 @@ fn wide(x: &PackedK) -> impl ExactSizeIterator<Item = Activation<'_>> {
     x.activation().map(block)
 }
 
-/// The percent of the rows that the GPU takes. Where that was not measured it
-/// tries a list of them on the first tokens and keeps the fastest.
-struct Share {
-    now: usize,
-    /// Not tried yet, from `now` on. Empty on a tested chip.
-    left: &'static [usize],
-    times: Vec<Duration>,
-    best: (Duration, usize),
-}
-
-impl Share {
-    fn new(list: &'static [usize], tested: bool) -> Self {
-        Self {
-            now: list[0],
-            left: if tested { &[] } else { list },
-            times: Vec::new(),
-            best: (Duration::MAX, 0),
-        }
+/// Start a token on `device`, which learns its jobs again for another share.
+fn begin(device: &mut RowGpu, known: &mut usize, share: usize) {
+    if *known != share {
+        device.relearn();
+        *known = share;
     }
-
-    /// One token took this long. The GPU has to save 5%, because the times of
-    /// a warm phone vary and a wrong choice stays until the next load.
-    fn record(&mut self, time: Duration) {
-        if self.left.is_empty() {
-            return;
-        }
-        self.times.push(time);
-        if self.times.len() < SETTLE + TIMED {
-            return;
-        }
-        let timed = &mut self.times[SETTLE..];
-        timed.sort_unstable();
-        let mut middle = timed[TIMED / 2];
-        if self.now == 0 {
-            middle = middle * 19 / 20;
-        }
-        self.best = self.best.min((middle, self.now));
-        self.times.clear();
-        self.left = &self.left[1..];
-        self.now = self.left.first().copied().unwrap_or(self.best.1);
-    }
+    device.start();
 }
 
 /// First of the `SAMPLE` rows of `count` to look at, others in every turn.
@@ -102,7 +64,9 @@ fn sample(turn: usize, count: usize) -> usize {
 
 pub(super) struct Gpu {
     device: RowGpu,
-    share: Share,
+    /// Percent of the rows in this token, and in the jobs that `device` knows.
+    share: usize,
+    known: usize,
     started: Instant,
     /// A generated token runs. Prompt batches stay with the CPU, which
     /// computes them faster.
@@ -125,33 +89,42 @@ impl Gpu {
         if bytes < MODEL_BYTES || std::env::var_os("ML2_BACKEND").is_some_and(|v| v == "cpu") {
             return None;
         }
-        let device = RowGpu::open(weights).ok()?;
         Some(Self {
-            share: Share::new(SHARES, device.tested()),
+            device: RowGpu::open(weights).ok()?,
+            share: 0,
+            known: 0,
             started: Instant::now(),
-            device,
             token: false,
             checked: false,
             turn: 0,
         })
     }
 
-    pub(super) fn start(&mut self) {
+    /// Whether the GPU was measured to help on this chip.
+    pub(super) fn tested(&self) -> bool {
+        self.device.tested()
+    }
+
+    /// A generated token begins, with `share` percent of the rows for the GPU.
+    pub(super) fn start(&mut self, share: usize) {
         self.token = true;
         self.started = Instant::now();
-        if self.share.now > 0 {
-            self.device.start();
+        self.share = share;
+        if share > 0 {
+            begin(&mut self.device, &mut self.known, share);
         }
     }
 
-    pub(super) fn end(&mut self) {
-        if std::mem::take(&mut self.token) {
-            let checked = self.checked;
-            self.checked |= self.device.end();
-            if checked {
-                self.share.record(self.started.elapsed());
-            }
-        }
+    /// The time of the token that `start` began. None if the GPU cannot be used
+    /// any more.
+    pub(super) fn end(&mut self) -> Option<Duration> {
+        self.token = false;
+        self.checked |= self.device.end();
+        self.device.usable().then(|| self.started.elapsed())
+    }
+
+    pub(super) fn runs(&self) -> bool {
+        self.token
     }
 
     /// Start the job of `spans`, which share the activation `x`. Returns the
@@ -164,7 +137,7 @@ impl Gpu {
         if !self.takes(&spans) {
             return None;
         }
-        let share = self.share.now;
+        let share = self.share;
         let formats = spans.map(|s| format(s.kind).unwrap_or(RowFormat::Q8));
         let cut = std::array::from_fn(|i| {
             let (rows, group) = (spans[i].rows, formats[i].group_rows());
@@ -188,7 +161,7 @@ impl Gpu {
     /// Whether a job of these matrices is worth starting.
     pub(super) fn takes(&self, spans: &[Span]) -> bool {
         let bytes: usize = spans.iter().map(|s| s.rows * s.stride).sum();
-        let wanted = self.token && self.share.now > 0;
+        let wanted = self.token && self.share > 0;
         wanted && bytes >= JOB_BYTES && spans.iter().all(|s| format(s.kind).is_some())
     }
 
@@ -231,7 +204,9 @@ impl Gpu {
 /// its own, because the word is chosen after the layers have let the GPU go.
 pub(super) struct HeadGpu {
     device: RowGpu,
-    share: Share,
+    /// As in `Gpu`.
+    share: usize,
+    known: usize,
     format: RowFormat,
     /// One pass gave the bits of the CPU.
     checked: bool,
@@ -243,10 +218,10 @@ impl HeadGpu {
     /// `screen` must not change while this value is in use.
     pub(super) fn open(screen: &HeadScreen) -> Option<Self> {
         let (kind, groups) = screen.groups();
-        let device = RowGpu::open(groups).ok()?;
         Some(Self {
-            share: Share::new(HEAD_SHARES, device.tested()),
-            device,
+            device: RowGpu::open(groups).ok()?,
+            share: 0,
+            known: 0,
             format: match kind {
                 Kind::Q8_0 => RowFormat::Q8Top,
                 Kind::Q6K => RowFormat::Q6Top,
@@ -257,18 +232,27 @@ impl HeadGpu {
         })
     }
 
+    /// Percent of the rows for the GPU from now on.
+    pub(super) fn set_share(&mut self, share: usize) {
+        self.share = share;
+    }
+
+    pub(super) fn usable(&self) -> bool {
+        self.device.usable()
+    }
+
     /// Start the estimates of the last rows. Returns the rows that stay with
     /// the CPU, all of them without a GPU.
     pub(super) fn begin(&mut self, rows: usize, cols: usize, x: &HeadActivation) -> usize {
         let format = self.format;
         let group = format.group_rows();
-        let part = rows * self.share.now / 100 / group * group;
+        let part = rows * self.share / 100 / group * group;
         let cut = rows - part;
         let bytes = cols / format.block_cols() * format.block_bytes();
         if part * bytes < JOB_BYTES || !cut.is_multiple_of(HeadScreen::ROWS) {
             return rows;
         }
-        self.device.start();
+        begin(&mut self.device, &mut self.known, self.share);
         let part = RowPart {
             format,
             offset: (cut * bytes) as u64,
@@ -316,39 +300,5 @@ impl HeadGpu {
         }
         self.device.end();
         Ok(())
-    }
-
-    /// A whole choice of a word took this long.
-    pub(super) fn record(&mut self, time: Duration) {
-        if self.checked {
-            self.share.record(time);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_untested_chip_keeps_the_fastest_share() {
-        let run = |tested, cost: fn(usize) -> u64| {
-            let mut share = Share::new(SHARES, tested);
-            for i in 0..100 {
-                // The first tokens after a change and a rare slow one do not count.
-                let slow = i % (SETTLE + TIMED) < SETTLE || i % 7 == 0;
-                let time = cost(share.now) + if slow { 1000 } else { 0 };
-                share.record(Duration::from_micros(time));
-            }
-            share.now
-        };
-        assert_eq!(run(false, |s| 200 - s as u64), 70);
-        assert_eq!(run(false, |s| 100 + s.abs_diff(35) as u64), 35);
-        assert_eq!(run(false, |s| 100 + s as u64), 0);
-        assert_eq!(run(false, |s| 1000 - s as u64 / 35), 0);
-        assert_eq!(run(true, |s| 100 + s as u64), 70);
-        for turn in 0..40 {
-            assert!(sample(turn, 64) + SAMPLE <= 64);
-        }
     }
 }
