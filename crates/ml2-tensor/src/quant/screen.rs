@@ -384,9 +384,9 @@ impl HeadScreen {
         match &self.groups {
             Groups::Q6(_) => None,
             // SAFETY: `Coarse8` consists of bytes, without padding.
-            Groups::Q8(g) => Some(unsafe {
-                std::slice::from_raw_parts(g.as_ptr().cast(), size_of_val(&**g))
-            }),
+            Groups::Q8(g) => {
+                Some(unsafe { std::slice::from_raw_parts(g.as_ptr().cast(), size_of_val(&**g)) })
+            }
         }
     }
 
