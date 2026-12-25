@@ -650,6 +650,7 @@ impl Session {
         let setup = profile.as_ref().map(|_| Instant::now());
         let reused = saved.as_ref().map_or(0, |s| s.reusable(&ids, context));
         self.model.expect_prompt(ids.len().saturating_sub(reused));
+        let gpu = self.model.shares_with_gpu();
         let mut ctx = self
             .model
             .open_request_cancellable(context, batch, budget.threads, cfg.reserve_bytes, cancel)
@@ -678,7 +679,7 @@ impl Session {
         let mut drafter = speculate::Drafter::with_costs(
             self.tuning
                 .costs()
-                .unwrap_or_else(|| speculate::Costs::built_in(arm_isa::capabilities().i8mm)),
+                .unwrap_or_else(|| speculate::Costs::built_in(arm_isa::capabilities().i8mm, gpu)),
         );
         let stats = spec > 0 && (profile.is_some() || std::env::var_os("ML2_SPEC_STATS").is_some());
         // Time and number of plain steps, then of passes by tiles of four rows.

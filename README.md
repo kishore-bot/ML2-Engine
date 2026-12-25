@@ -22,7 +22,7 @@
   <a href="CONTRIBUTING.md">🤝 Contributing</a>
 </p>
 
-ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 the GPU helps with replies of Q8_0 models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
+ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 the GPU helps with replies of Q8_0 and Q4_K_M models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
 <p align="center">
   <img src="docs/assets/stats.svg" alt="29.0 tokens per second and 1.09 seconds to the first token with a 177-token prompt, 1.8 times the reply speed of llama.cpp with a 7,151-token prompt, 8K tokens of context" width="100%">
@@ -34,7 +34,7 @@ ML2 runs GGUF models on an Android phone or tablet. The processor does the work,
 | | |
 |---|---|
 | ⚡ **Fast on ARM** | Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports. |
-| 🎮 **GPU help** | On the Adreno 732 the GPU does part of each Q8_0 reply beside the processor, with the same text. |
+| 🎮 **GPU help** | On the Adreno 732 the GPU does part of each Q8_0 or Q4_K_M reply beside the processor, with the same text. |
 | 🪶 **Small in memory** | Weights are rearranged in place, so there is no second copy. |
 | 🔥 **Aware of the device** | The thread count follows heat and free memory. |
 | 🔮 **Faster repeated text** | The engine guesses ahead from earlier text and checks every guess, so the reply stays the same. |
@@ -72,6 +72,8 @@ New in 0.3.0. On the same tablet the GPU works out part of each token while the 
 | Qwen3 1.7B | 18.2 tok/s | **23.1 tok/s** |
 
 Prompts of 781 to 889 tokens, replies of up to 128 tokens, 4 threads, medians of three runs. It also works inside an app: there LFM2 700M ran at 60.6 instead of 41.9 tok/s. The gain shrinks in longer replies, and reading the prompt is not faster. Battery use was not measured. `ML2_BACKEND=cpu` turns the GPU off.
+
+After 0.3.0, not in a release yet: Q4_K_M replies use the GPU too. LFM2 700M went from 69 to 95 tok/s over 450 tokens (5 threads, 24-token prompt).
 
 ## 🚀 Quick start
 
@@ -156,7 +158,7 @@ flowchart TD
     RT --> HW[Hardware and policy<br>threads, heat, memory]
     RT --> DEC[Decoder<br>tokenizer, layers, history]
     DEC --> TEN[Tensor<br>GGUF reader, ARM kernels]
-    DEC -.Q8_0 replies.-> GPU[Adreno GPU]
+    DEC -.Q8_0 and Q4_K_M replies.-> GPU[Adreno GPU]
     classDef app fill:#2563eb,stroke:#1e3a8a,color:#fff
     classDef api fill:#7c3aed,stroke:#4c1d95,color:#fff
     classDef core fill:#be185d,stroke:#831843,color:#fff
@@ -178,7 +180,7 @@ flowchart TD
 | `crates/ml2-tensor` | GGUF reader, number formats and ARM kernels |
 | `crates/ml2-hardware`, `crates/ml2-policy` | Processor detection, thread choice and memory limits |
 | `crates/ml2-ffi`, `include` | C interface |
-| `crates/ml2-compute` | Adreno GPU: rows of Q8_0 replies, and an experiment |
+| `crates/ml2-compute` | Adreno GPU: rows of Q8_0 and Q4_K_M replies, and an experiment |
 | `native` | Kotlin connector and Hexagon experiment |
 | `scripts` | Builds, checks and phone measurements |
 
@@ -204,7 +206,7 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_Q
 
 ## 🚧 Known limits
 
-- Replies from Q8_0 models also use the Adreno 732 GPU of the Snapdragon SM7675, the only chip this was tested on. Everything else runs on the CPU. The Hexagon path is an experiment and is never chosen automatically.
+- Replies from Q8_0 and Q4_K_M models also use the Adreno 732 GPU of the Snapdragon SM7675, the only chip this was tested on. Everything else runs on the CPU. The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial (single runs) and does not cover every prompt length.
 - LFM2-8B-A1B (`lfm2moe`) matched llama.cpp on a computer but decodes about 2x slower there, because its experts are read without repacking. It has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. The chat screen of the sample app has not been run on a device.
