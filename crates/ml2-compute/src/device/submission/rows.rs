@@ -4,8 +4,8 @@
 //! until the CPU has written its activation, which costs a few microseconds
 //! where a submission per job costs 60 to 90.
 use super::shader::{PRELOAD, packet, register};
-use crate::device::{RowFormat, RowPart};
-use crate::kernel::a8xx::rows::{BLOCK_WORDS, MAX_BLOCKS, REGISTERS, head, head_words, program};
+use crate::device::RowPart;
+use crate::kernel::a8xx::rows::{Head, Shape, block_len, head_words, max_blocks, program, registers};
 
 /// Where the buffers of a token are in GPU memory.
 #[derive(Clone, Copy)]
@@ -24,7 +24,8 @@ pub(super) struct Place {
 pub(super) struct Token {
     pub commands: Vec<u32>,
     pub table: Vec<u32>,
-    pub out_rows: usize,
+    /// Scores of the largest job, then what its matrices keep between slices.
+    pub out_words: usize,
 }
 
 /// Bytes the commands get at the start of `code`.
@@ -39,22 +40,20 @@ pub(super) fn launches(jobs: &[Vec<RowPart>]) -> usize {
 /// Programs of a token, for `code` after the commands.
 pub(super) struct Programs {
     pub code: Vec<u8>,
-    format: RowFormat,
-    /// Blocks, whether it resumes, first byte, bytes.
-    known: Vec<((usize, bool), usize, usize)>,
+    /// Shape, first byte, bytes.
+    known: Vec<(Shape, usize, usize)>,
 }
 
 impl Programs {
-    pub fn new(jobs: &[Vec<RowPart>], format: RowFormat) -> Self {
+    pub fn new(jobs: &[Vec<RowPart>]) -> Self {
         let mut programs = Self {
             code: Vec::new(),
-            format,
             known: Vec::new(),
         };
         for part in jobs.iter().flatten() {
             for key in slices(part).map(|(_, key)| key) {
                 if programs.known.iter().all(|&(k, ..)| k != key) {
-                    let image = program(format, key.0, key.1);
+                    let image = program(key);
                     let first = programs.code.len();
                     programs.known.push((key, first, image.bytes().len()));
                     programs.code.extend_from_slice(image.bytes());
@@ -66,11 +65,19 @@ impl Programs {
 }
 
 /// First block of each launch of a matrix, and the program it needs.
-fn slices(p: &RowPart) -> impl Iterator<Item = (usize, (usize, bool))> {
-    let blocks = p.cols as usize / 32;
-    (0..blocks)
-        .step_by(MAX_BLOCKS)
-        .map(move |first| (first, (MAX_BLOCKS.min(blocks - first), first > 0)))
+fn slices(p: &RowPart) -> impl Iterator<Item = (usize, Shape)> {
+    let format = p.format;
+    let blocks = p.cols as usize / format.block_cols();
+    let most = max_blocks(format);
+    (0..blocks).step_by(most).map(move |first| {
+        let shape = Shape {
+            format,
+            blocks: most.min(blocks - first),
+            resume: first > 0,
+            last: first + most >= blocks,
+        };
+        (first, shape)
+    })
 }
 
 fn constants(c: &mut Vec<u32>, slot: usize, address: u64, words: usize) {
@@ -82,10 +89,10 @@ fn constants(c: &mut Vec<u32>, slot: usize, address: u64, words: usize) {
 }
 
 /// Compute state for a program at `address`, for A7xx.
-fn state(c: &mut Vec<u32>, address: u64, bytes: usize, blocks: usize) {
+fn state(c: &mut Vec<u32>, address: u64, bytes: usize, shape: Shape) {
     let (lo, hi) = (address as u32, (address >> 32) as u32);
     let units = (bytes / 128) as u32;
-    let words = head_words(blocks) + BLOCK_WORDS * blocks;
+    let words = head_words(shape.blocks) + block_len(shape.format) * shape.blocks;
     for (first, value) in [
         (0xab02, 0),
         (0xa9be, 0),
@@ -99,7 +106,7 @@ fn state(c: &mut Vec<u32>, address: u64, bytes: usize, blocks: usize) {
     register(c, 0xa9cd, &[0x100 | words.div_ceil(16) as u32]);
     register(c, 0xa9bb, &[0x100, units]);
     // Merged registers, one branch. 256 constant vectors.
-    let control = (1 << 31) | (1 << 13) | (REGISTERS << 7);
+    let control = (1 << 31) | (1 << 13) | (registers(shape.format) << 7);
     register(c, 0xa9b0, &[control, 1 | (2 << 5), 0, 0, lo, hi]);
     register(c, 0xa9c6, &[0]);
     register(c, 0xa9c8, &[0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc, 0xfc00]);
@@ -112,12 +119,15 @@ fn state(c: &mut Vec<u32>, address: u64, bytes: usize, blocks: usize) {
 }
 
 pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> Token {
-    let widest = jobs.iter().flatten().map(|p| p.cols as usize / 32).max();
-    let mut table = vec![0; (widest.unwrap_or(0) * BLOCK_WORDS).next_multiple_of(16)];
+    let input = |p: &RowPart| p.cols as usize / p.format.block_cols() * block_len(p.format);
+    let widest = jobs.iter().flatten().map(input).max();
+    let mut table = vec![0; widest.unwrap_or(0).next_multiple_of(16)];
+    let rows = |job: &Vec<RowPart>| job.iter().map(|p| p.rows as usize).sum::<usize>();
+    let out_rows = jobs.iter().map(rows).max().unwrap_or(0);
+    let spills = jobs.iter().flatten().any(|p| slices(p).count() > 1);
     let first_program = at.code + command_space(launches(jobs)) as u64;
     let mut c = Vec::new();
     let mut current = None;
-    let mut out_rows = 0;
     packet(&mut c, 0x17, &[1 | (1 << 27)]);
     for (i, job) in jobs.iter().enumerate() {
         let number = i as u32 + 1;
@@ -127,8 +137,10 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
         packet(&mut c, 0x46, &[0x33]);
         let (mut rows_before, mut running) = (0, false);
         for part in job {
-            let block = programs.format.block_bytes();
-            let stride = part.cols as usize / 32 * block;
+            let format = part.format;
+            let block = format.block_bytes();
+            let lanes = part.rows / (format.group_rows() / 64) as u32;
+            let out = at.out + 4 * rows_before;
             for (first, key) in slices(part) {
                 // Also between matrices with the same program. If another app
                 // takes the GPU while one launch runs and the constants of the
@@ -140,30 +152,29 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
                     && let Some(&(_, offset, bytes)) =
                         programs.known.iter().find(|&&(k, ..)| k == key)
                 {
-                    state(&mut c, first_program + offset as u64, bytes, key.0);
+                    state(&mut c, first_program + offset as u64, bytes, key);
                     current = Some(key);
                 }
                 let fixed = at.table + 4 * table.len() as u64;
-                let weights = at.weights + part.offset + (8 * block * first) as u64;
-                table.extend(head(
-                    programs.format,
-                    key.0,
-                    weights,
-                    at.out + 4 * rows_before,
-                    part.rows,
-                    stride,
-                ));
-                constants(&mut c, 0, fixed, head_words(key.0));
-                let x = at.table + (4 * BLOCK_WORDS * first) as u64;
-                constants(&mut c, head_words(key.0), x, BLOCK_WORDS * key.0);
-                register(&mut c, 0xa9d4, &[1 | (63 << 2), part.rows, 0, 1, 0, 1, 0]);
+                let head = Head {
+                    weights: at.weights + part.offset + (8 * block * first) as u64,
+                    out,
+                    spill: out + 4 * out_rows as u64,
+                    lanes,
+                    stride: part.cols as usize / format.block_cols() * block,
+                };
+                table.extend(head.words(key));
+                let (words, len) = (head_words(key.blocks), block_len(format));
+                constants(&mut c, 0, fixed, words);
+                let x = at.table + (4 * len * first) as u64;
+                constants(&mut c, words, x, len * key.blocks);
+                register(&mut c, 0xa9d4, &[1 | (63 << 2), lanes, 0, 1, 0, 1, 0]);
                 register(&mut c, 0xa9dc, &[1, 1, 1, 63 << 2]);
-                packet(&mut c, 0x33, &[0, part.rows / 64, 1, 1]);
+                packet(&mut c, 0x33, &[0, lanes / 64, 1, 1]);
                 running = true;
             }
             rows_before += u64::from(part.rows);
         }
-        out_rows = out_rows.max(rows_before as usize);
         packet(&mut c, 0x26, &[]);
         packet(&mut c, 0x46, &[0x32]);
         packet(&mut c, 0x26, &[]);
@@ -173,68 +184,9 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
     Token {
         commands: c,
         table,
-        out_rows,
+        out_words: out_rows * (1 + usize::from(spills)),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_token_waits_once_per_job_and_resumes_wide_matrices() {
-        let part = |offset, rows, cols| RowPart { offset, rows, cols };
-        let jobs = vec![
-            vec![part(0, 128, 1536), part(1 << 20, 64, 1536)],
-            vec![part(1 << 21, 192, 6912)],
-        ];
-        let at = Place {
-            weights: 1 << 32,
-            code: 2 << 32,
-            table: 3 << 32,
-            out: 4 << 32,
-            go: 5 << 32,
-            done: (5 << 32) + 256,
-        };
-        assert_eq!(launches(&jobs), 5);
-        let programs = Programs::new(&jobs, RowFormat::Q8);
-        let t = token(&jobs, &programs, at);
-        assert!(t.commands.len() * 4 <= command_space(5));
-        assert_eq!(t.out_rows, 192);
-        let (mut waits, mut marks, mut groups, mut idle) = (vec![], vec![], vec![], 0);
-        let mut rest = &t.commands[..];
-        while let Some((&h, next)) = rest.split_first() {
-            let (count, id) = match h >> 28 {
-                4 => (h & 127, 0),
-                7 => (h & 0x7fff, (h >> 16) & 127),
-                _ => panic!("unexpected header"),
-            };
-            let (data, next) = next.split_at(count as usize);
-            rest = next;
-            match id {
-                0x3c => waits.push(data[3]),
-                0x3d => marks.push(data[2]),
-                0x33 => groups.push(data[1]),
-                0x26 => idle += 1,
-                0x34 if data[0] & (1 << 14) != 0 => {
-                    // Constants start and end on 16 words and stay in the table.
-                    assert!((data[0] & 0x3fff).is_multiple_of(4));
-                    assert!((data[0] >> 22).is_multiple_of(4));
-                    let end = data[1] as usize / 4 + (data[0] >> 22) as usize * 4;
-                    assert!(data[2] == 3 && end <= t.table.len());
-                }
-                _ => {}
-            }
-        }
-        assert_eq!((waits, marks), (vec![1, 2], vec![1, 2]));
-        assert_eq!(groups, [2, 1, 3, 3, 3]);
-        // Two per job, and one before each launch that follows another.
-        assert_eq!(idle, 7);
-        // 48, 80, 80 resumed and 56 resumed blocks.
-        let sizes: usize = [(48, false), (80, false), (80, true), (56, true)]
-            .map(|(b, r)| program(RowFormat::Q8, b, r).bytes().len())
-            .iter()
-            .sum();
-        assert_eq!(programs.code.len(), sizes);
-    }
-}
+mod tests;

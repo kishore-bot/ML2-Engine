@@ -1,20 +1,30 @@
-//! Q8_0 row products with the bits of the CPU kernels.
+//! Row products with the bits of the CPU kernels.
 //!
-//! One lane owns one row of an eight-row interleaved matrix (`Ref32` in
-//! ml2-tensor) and adds its 32-column blocks in order. The CPU adds each block
-//! with one fused multiply-add. These GPUs have none, so the program computes
-//! the product and the sum with their exact errors and rounds once at the end
-//! (Boldo and Melquiond, "Emulation of FMA and correctly rounded sums").
+//! One lane owns one row of an eight-row interleaved matrix, or two in Q4_K,
+//! and adds its blocks in order. The programs for Q4_K and Q6_K are in `k`.
+//! The CPU adds each block with one fused multiply-add. These GPUs have none,
+//! so a program computes the product and the sum with their exact errors and
+//! rounds once at the end (Boldo and Melquiond, "Emulation of FMA and correctly
+//! rounded sums").
 use super::*;
-use crate::device::RowFormat;
+use crate::device::{Activation, RowFormat};
+mod k;
 
-/// Columns of one program, in 32-column blocks. A wider matrix runs in slices
-/// that continue from the stored sums of the one before.
-pub(crate) const MAX_BLOCKS: usize = 80;
-/// Constant words per block: 32 activations, scale, bias.
-pub(crate) const BLOCK_WORDS: usize = 10;
-/// Constants after the block addresses.
-const FIXED: usize = 7;
+/// Slots after the block addresses, see `Head::words`.
+const OUT: usize = 0;
+const LANES: usize = 2;
+const STRIDE: usize = 3;
+const X80: usize = 4;
+const SPLIT: usize = 5;
+const XF0: usize = 6;
+const SPILL: usize = 7;
+const X0F: usize = 9;
+const X03: usize = 10;
+const X0C: usize = 11;
+const X30: usize = 12;
+const XC0: usize = 13;
+const X3C: usize = 14;
+const FIXED: usize = 15;
 /// Blocks whose weights are loaded and computed together.
 const BATCH: usize = 2;
 
@@ -36,57 +46,103 @@ const ACC: u64 = 11;
 const SCALE: u64 = 12;
 const BANK: u64 = 16;
 const WORK: u64 = BANK + 8 * BATCH as u64;
-/// Vec4 registers the programs use.
-pub(crate) const REGISTERS: u32 = ((WORK + 8 * BATCH as u64) / 4) as u32;
+
+/// What a program depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub format: RowFormat,
+    pub blocks: usize,
+    /// Starts from the sums of the slice before.
+    pub resume: bool,
+    /// Writes scores, not sums for the next slice.
+    pub last: bool,
+}
+
+/// Blocks of one program. A wider matrix runs in slices that continue from the
+/// stored sums of the one before. The activation of a full slice has to end on
+/// 16 constants.
+pub(crate) const fn max_blocks(format: RowFormat) -> usize {
+    match format {
+        RowFormat::Q8 | RowFormat::Q8Top => 80,
+        RowFormat::Q4K | RowFormat::Q6K => 10,
+    }
+}
+
+/// Constants of one activation block.
+pub(crate) const fn block_len(format: RowFormat) -> usize {
+    match format {
+        // 32 activations, scale, bias.
+        RowFormat::Q8 | RowFormat::Q8Top => 10,
+        RowFormat::Q4K | RowFormat::Q6K => k::BLOCK_WORDS,
+    }
+}
+
+/// Vec4 registers of a program.
+pub(crate) const fn registers(format: RowFormat) -> u32 {
+    match format {
+        RowFormat::Q8 | RowFormat::Q8Top => ((WORK + 8 * BATCH as u64) / 4) as u32,
+        RowFormat::Q4K | RowFormat::Q6K => k::REGISTERS,
+    }
+}
 
 /// Constant words before the activations. State loads start on 16 words.
 pub(crate) const fn head_words(blocks: usize) -> usize {
     (2 * blocks + FIXED).next_multiple_of(16)
 }
 
-/// Addresses and shape of one dispatch over `blocks` blocks from `weights` on,
-/// the first byte of its first block. `stride` is the byte length of one row.
-pub(crate) fn head(
-    format: RowFormat,
-    blocks: usize,
-    weights: u64,
-    out: u64,
-    rows: u32,
-    stride: usize,
-) -> Vec<u32> {
-    let mut c = Vec::with_capacity(head_words(blocks));
-    for b in 0..blocks {
-        let a = weights + (8 * format.block_bytes() * b) as u64;
-        c.extend([a as u32, (a >> 32) as u32]);
-    }
-    c.extend([
-        out as u32,
-        (out >> 32) as u32,
-        rows,
-        8 * stride as u32,
-        0x8080_8080,
-        0xffff_f000,
-        0xf0f0_f0f0,
-    ]);
-    c.resize(head_words(blocks), 0);
-    c
+/// Addresses and size of one launch.
+pub(crate) struct Head {
+    /// First byte of the first block.
+    pub weights: u64,
+    pub out: u64,
+    /// Room for a second sum per row between slices.
+    pub spill: u64,
+    pub lanes: u32,
+    /// Bytes of one row.
+    pub stride: usize,
 }
 
-/// The constants of one activation block.
-pub(crate) fn block_words(format: RowFormat, values: &[u8; 32], scale: f32) -> [u32; BLOCK_WORDS] {
+impl Head {
+    pub fn words(&self, shape: Shape) -> Vec<u32> {
+        let mut c = Vec::with_capacity(head_words(shape.blocks));
+        let halves = |a: u64| [a as u32, (a >> 32) as u32];
+        for b in 0..shape.blocks {
+            c.extend(halves(
+                self.weights + (8 * shape.format.block_bytes() * b) as u64,
+            ));
+        }
+        c.extend(halves(self.out));
+        c.extend([
+            self.lanes,
+            8 * self.stride as u32,
+            0x8080_8080,
+            0xffff_f000,
+            0xf0f0_f0f0,
+        ]);
+        c.extend(halves(self.spill));
+        c.extend([0x0f0f_0f0f, 0x0303_0303, 0x0c0c_0c0c]);
+        c.extend([0x3030_3030, 0xc0c0_c0c0, 0x3c3c_3c3c]);
+        c.resize(head_words(shape.blocks), 0);
+        c
+    }
+}
+
+/// Appends the constants of one activation block.
+pub(crate) fn block_words(format: RowFormat, x: Activation, out: &mut Vec<u32>) {
+    let (values, scale) = match x {
+        Activation::Small { values, scale } => (values, scale),
+        Activation::K { .. } => return k::block_words(x, out),
+    };
     let words = values.as_chunks::<4>().0;
     let sum: i32 = values.iter().map(|&v| i32::from(v as i8)).sum();
     // The dot product takes unsigned weights, w + 128. The first pass wants
     // twice the centered weight, 2 * w + 15 with w a multiple of 16.
     let (scale, bias) = match format {
-        RowFormat::Q8 => (scale, -128),
         RowFormat::Q8Top => (scale * 0.5, 15 - 2 * 128),
+        _ => (scale, -128),
     };
-    std::array::from_fn(|i| match i {
-        0..8 => u32::from_le_bytes(words[i]),
-        8 => scale.to_bits(),
-        _ => (bias * sum) as u32,
-    })
+    out.extend(words.iter().map(|&w| u32::from_le_bytes(w)));
+    out.extend([scale.to_bits(), (bias * sum) as u32]);
 }
 
 struct Op {
@@ -121,6 +177,12 @@ impl Batch {
         self.word(word, vec![w, acc], dst);
     }
 
+    /// dst = a * b + c on integers, with a and b in 24 bits.
+    fn mad24(&mut self, dst: u64, a: u64, b: u64, c: u64) {
+        let word = (3 << 61) | (5 << 55) | (dst << 32) | (b << 47) | (c << 16) | a;
+        self.word(word, vec![a, b, c], dst);
+    }
+
     /// dst = a * b + c, rounded twice. `negate` subtracts c.
     fn mad(&mut self, dst: u64, a: u64, b: u64, c: u64, negate: bool) {
         let word = (3 << 61) | (7 << 55) | (u64::from(negate) << 31);
@@ -131,7 +193,9 @@ impl Batch {
     /// F32 from the I32 register `src`, or from F16 in the low half of it.
     fn float(&mut self, dst: u64, src: u64, half: bool) {
         let (kind, reg) = if half { (0, 2 * src) } else { (5, src) };
-        let word = (1 << 61) | (kind << 50) | (1 << 46) | (dst << 32) | reg;
+        // Large integers round to even, as on the CPU.
+        let round = if half { 0 } else { 1 << 55 };
+        let word = (1 << 61) | round | (kind << 50) | (1 << 46) | (dst << 32) | reg;
         self.word(word, vec![src], dst);
     }
 
@@ -145,11 +209,10 @@ impl Batch {
         self.alu(ADD_F, e, u, t);
     }
 
-    /// ACC += f * d with one rounding. `w` are eight and `v` seven free
+    /// acc += f * d with one rounding. `w` are eight and `v` seven free
     /// registers, of which v[3] may be f and v[4] d. `mask` keeps 12 bits of
-    /// a significand. The block sum has at most 21 bits and the scale 22, so
-    /// every partial product is exact.
-    fn fused(&mut self, f: u64, d: u64, mask: u64, w: [u64; 8], v: [u64; 8]) {
+    /// a significand, so every partial product of two floats is exact.
+    fn fused(&mut self, acc: u64, f: u64, d: u64, mask: u64, w: [u64; 8], v: [u64; 8]) {
         let [p, sh, dh, sl, dl, e, tl, z] = w;
         self.alu(MUL_F, p, f, d);
         self.alu(AND, sh, f, mask);
@@ -161,7 +224,7 @@ impl Batch {
             self.mad(e, a, b, e, false);
         }
         let (th, vl, vh, err) = (v[5], v[6], v[7], sl);
-        self.two_sum([th, tl], ACC, e, [v[0], v[1]]);
+        self.two_sum([th, tl], acc, e, [v[0], v[1]]);
         self.two_sum([vh, vl], p, th, [v[2], v[3]]);
         self.two_sum([z, err], tl, vl, [v[0], v[1]]);
         // Round z to odd: toward zero, then set the last bit if inexact.
@@ -173,7 +236,7 @@ impl Batch {
         self.alu(AND, away, away, inexact);
         self.alu(SUB, z, z, away);
         self.alu(OR, z, z, inexact);
-        self.alu(ADD_F, ACC, vh, z);
+        self.alu(ADD_F, acc, vh, z);
     }
 
     /// Longest path first. An ALU result can be read three cycles later.
@@ -238,23 +301,41 @@ fn load(kind: u64, size: u64, dst: u64, base: u64, offset: u64, bytes: u64) -> u
         | 1
 }
 
-/// The program for `blocks` blocks. `resume` starts from the sums already in
-/// the output.
-pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
-    assert!((1..=MAX_BLOCKS).contains(&blocks));
+/// Store a register `bytes` after constant address `base` + register.
+fn store_word(src: u64, base: usize, offset: u64, bytes: u64) -> u64 {
+    GLOBAL
+        | (3 << 54)
+        | (1 << 52)
+        | ((base as u64) << 41)
+        | (1 << 40)
+        | (offset << 32)
+        | (bytes << 14)
+        | (src << 1)
+}
+
+pub(crate) fn program(shape: Shape) -> Image {
+    assert!((1..=max_blocks(shape.format)).contains(&shape.blocks));
+    match shape.format {
+        RowFormat::Q8 | RowFormat::Q8Top => small(shape),
+        RowFormat::Q4K => k::q4(shape),
+        RowFormat::Q6K => k::q6(shape),
+    }
+}
+
+/// Q8_0, or its top bits. Every slice writes its sums where the scores go.
+fn small(shape: Shape) -> Image {
+    let Shape { format, blocks, .. } = shape;
     let c = |i: usize| 0x1000 | i as u64;
     let fixed = 2 * blocks;
     // Four columns of a row lie together, eight without the low bits.
-    let (row_shift, row_step) = match format {
-        RowFormat::Q8 => (3, 64),
-        RowFormat::Q8Top => (2, 32),
-    };
+    let top = format == RowFormat::Q8Top;
+    let (row_shift, row_step) = if top { (2, 32) } else { (3, 64) };
     let mut code = prologue();
-    code[4] = alu(CMP, PREDICATE, INDEX, c(fixed + 2)) | GE;
+    code[4] = alu(CMP, PREDICATE, INDEX, c(fixed + LANES)) | GE;
     for (op, dst, a, b) in [
         (SHR, ROW, INDEX, IMMEDIATE | 3),
         (AND, TMP, INDEX, IMMEDIATE | 7),
-        (MUL_U24, ROW, ROW, c(fixed + 3)),
+        (MUL_U24, ROW, ROW, c(fixed + STRIDE)),
         (SHL, SCALE_ROW, TMP, IMMEDIATE | 1),
         (SHL, TMP, TMP, IMMEDIATE | row_shift),
         (ADD, SCALE_ROW, SCALE_ROW, ROW),
@@ -265,7 +346,7 @@ pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
     ] {
         code.extend([alu(op, dst, a, b), NON_ALU_DELAY]);
     }
-    if resume {
+    if shape.resume {
         code.push(load(3, 1, ACC, fixed as u64, OFFSET, 0));
     }
     for first in (0..blocks).step_by(BATCH) {
@@ -273,10 +354,7 @@ pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
         for j in 0..count as u64 {
             let base = 2 * (first as u64 + j);
             for k in 0..4 {
-                let (size, dst) = match format {
-                    RowFormat::Q8 => (2, 2 * k),
-                    RowFormat::Q8Top => (1, 4 + k),
-                };
+                let (size, dst) = if top { (1, 4 + k) } else { (2, 2 * k) };
                 code.push(load(3, size, BANK + 8 * j + dst, base, ROW, row_step * k));
             }
             code.push(load(0, 1, 2 * (SCALE + j), base, SCALE_ROW, 0));
@@ -286,18 +364,18 @@ pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
         for j in 0..count {
             let w: [u64; 8] = std::array::from_fn(|i| BANK + (8 * j + i) as u64);
             let v: [u64; 8] = std::array::from_fn(|i| WORK + (8 * j + i) as u64);
-            let x = head_words(blocks) + BLOCK_WORDS * (first + j);
-            if format == RowFormat::Q8Top {
+            let x = head_words(blocks) + block_len(format) * (first + j);
+            if top {
                 // The low nibbles are columns 0 to 16, the high ones the rest.
                 for k in 0..4 {
                     batch.alu(SHL, w[k], w[4 + k], IMMEDIATE | 4);
-                    batch.alu(AND, w[k], w[k], c(fixed + 6));
-                    batch.alu(AND, w[4 + k], w[4 + k], c(fixed + 6));
+                    batch.alu(AND, w[k], w[k], c(fixed + XF0));
+                    batch.alu(AND, w[4 + k], w[4 + k], c(fixed + XF0));
                 }
             }
             // Three sums, so that dot products need not wait for each other.
             for (k, &w) in w.iter().enumerate() {
-                batch.alu(XOR, w, w, c(fixed + 4));
+                batch.alu(XOR, w, w, c(fixed + X80));
                 let sum = v[k % 3];
                 batch.dot(sum, c(x + k), w, if k < 3 { ZERO } else { sum });
             }
@@ -306,24 +384,18 @@ pub(crate) fn program(format: RowFormat, blocks: usize, resume: bool) -> Image {
             batch.alu(MUL_F, d, d, c(x + 8));
             batch.alu(ADD_S, v[1], v[1], v[2]);
             batch.alu(ADD_S, v[0], v[0], v[1]);
-            if format == RowFormat::Q8Top {
+            if top {
                 batch.alu(SHL, v[0], v[0], IMMEDIATE | 1);
             }
             batch.alu(ADD_S, v[0], v[0], c(x + 9));
             batch.float(f, v[0], false);
-            batch.fused(f, d, c(fixed + 5), w, v);
+            batch.fused(ACC, f, d, c(fixed + SPLIT), w, v);
         }
         batch.schedule(&mut code);
     }
     code.extend([
         NON_ALU_DELAY,
-        GLOBAL
-            | (3 << 54)
-            | (1 << 52)
-            | ((fixed as u64) << 41)
-            | (1 << 40)
-            | (OFFSET << 32)
-            | (ACC << 1),
+        store_word(ACC, fixed + OUT, OFFSET, 0),
         SY | SS,
     ]);
     finish(code)
@@ -370,8 +442,15 @@ mod tests {
             for _ in 0..80 {
                 let (a, b) = (random(), random());
                 let d = scale(a) * scale(b) * if b >> 63 == 1 { -1. } else { 1. };
-                // The largest sum of the first pass, 2^20 + 15 * 2^12.
+                // The largest sum of the first pass, 2^20 + 15 * 2^12, or any
+                // float as in the K formats.
                 let mut f = ((a >> 32) as i64 % 1_110_017) as f32;
+                let d = if b >> 59 & 1 == 0 {
+                    d
+                } else {
+                    f = ((a >> 32) as i32) as f32;
+                    d * (1. + (b >> 20 & 0x7f_ffff) as f32 * f32::EPSILON)
+                };
                 if b >> 60 & 7 == 0 && d != 0. {
                     // Nearly cancel the sum.
                     f = (-acc / d).clamp(-1_110_016., 1_110_016.).trunc();
@@ -387,38 +466,49 @@ mod tests {
 
     #[test]
     fn programs_fit_the_constant_file_and_name_only_reserved_registers() {
-        for blocks in [1, 2, 3, 48, 80] {
-            let words = head_words(blocks) + BLOCK_WORDS * blocks;
-            assert!(words <= 1024 && head_words(blocks).is_multiple_of(16));
-            for format in [RowFormat::Q8, RowFormat::Q8Top] {
-                assert_eq!(
-                    head(format, blocks, 1 << 40, 1 << 41, 64, 34).len(),
-                    head_words(blocks)
-                );
-                for resume in [false, true] {
-                    let image = program(format, blocks, resume);
+        for format in [
+            RowFormat::Q8,
+            RowFormat::Q8Top,
+            RowFormat::Q4K,
+            RowFormat::Q6K,
+        ] {
+            let most = max_blocks(format);
+            assert!((most * block_len(format)).is_multiple_of(16));
+            assert!(registers(format) <= 13);
+            for blocks in [1, 2, 3, most / 2, most] {
+                let words = head_words(blocks) + block_len(format) * blocks;
+                assert!(words <= 1024 && head_words(blocks).is_multiple_of(16));
+                // Loads and stores name one of the first 256 constants.
+                assert!(2 * blocks + SPILL + 1 < 256);
+                for (resume, last) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let shape = Shape {
+                        format,
+                        blocks,
+                        resume,
+                        last,
+                    };
+                    let head = Head {
+                        weights: 1 << 40,
+                        out: 1 << 41,
+                        spill: 1 << 42,
+                        lanes: 64,
+                        stride: 34,
+                    };
+                    assert_eq!(head.words(shape).len(), head_words(blocks));
+                    let image = program(shape);
                     assert!(image.bytes().len().is_multiple_of(128));
-                    assert!(image.instruction_count() < 115 * blocks + 60);
+                    let per_column = image.instruction_count() / (blocks * format.block_cols());
+                    assert!(per_column <= 5);
+                    for &word in image.bytes().as_chunks::<8>().0 {
+                        let word = u64::from_le_bytes(word);
+                        let target = word >> 32 & 255;
+                        // ALU results and loads stay inside the reserved registers.
+                        if matches!(word >> 61, 1..=3) && target != PREDICATE {
+                            assert!(target < 4 * u64::from(registers(format)));
+                        }
+                    }
                 }
             }
         }
-        const { assert!(REGISTERS <= 12) };
-    }
-
-    #[test]
-    fn block_constants_hold_the_bias_of_unsigned_weights() {
-        let values = std::array::from_fn(|i| (i as i8 - 20) as u8);
-        let words = block_words(RowFormat::Q8, &values, 0.5);
-        assert_eq!(words[0], u32::from_le_bytes([236, 237, 238, 239]));
-        assert_eq!(words[8], 0.5f32.to_bits());
-        let sum: i32 = (0..32).map(|i| i - 20).sum();
-        assert_eq!(words[9] as i32, -128 * sum);
-        // The estimate of a weight w is 16 * (w >> 4) + 7.5.
-        let top = block_words(RowFormat::Q8Top, &values, 0.5);
-        assert_eq!((top[8], &top[..8]), (0.25f32.to_bits(), &words[..8]));
-        let weight = |i: i32| (37 * i % 256 - 128) >> 4 << 4;
-        let shifted: i32 = (0..32).map(|i| (weight(i) + 128) * (i - 20)).sum();
-        let want: i32 = (0..32).map(|i| (2 * weight(i) + 15) * (i - 20)).sum();
-        assert_eq!(2 * shifted + top[9] as i32, want);
     }
 }

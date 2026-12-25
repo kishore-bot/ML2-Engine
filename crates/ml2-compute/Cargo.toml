@@ -7,3 +7,6 @@ license.workspace = true
 
 [features]
 smol = []
+
+[dev-dependencies]
+ml-tensor = { package="ml2-tensor", path="../ml2-tensor" }

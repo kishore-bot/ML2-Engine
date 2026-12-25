@@ -152,10 +152,9 @@ impl Model {
             let threads = self.pool.threads();
             gate[0].resize(g.rows, 0.);
             let mut gpu = self.reader.gpu.borrow_mut();
-            let shared = gpu.as_mut().and_then(|gpu| {
-                let (small, x) = super::gpu::small(&matrices, &token)?;
-                Some((gpu.begin([g, u], x)?, gpu, small, x))
-            });
+            let shared = gpu
+                .as_mut()
+                .and_then(|gpu| Some((gpu.begin([g, u], &token)?, gpu)));
             let cut = shared.as_ref().map_or(g.rows, |s| s.0[0]);
             let pool = &mut self.pool;
             let mut run = |out: &mut [f32], start: usize| {
@@ -173,8 +172,8 @@ impl Model {
             };
             let (own, rest) = gate[0].split_at_mut(cut);
             run(own, 0)?;
-            if let Some((cut, gpu, small, x)) = shared {
-                if let Some(scores) = gpu.finish(small, [g.rows, u.rows], cut, x) {
+            if let Some((cut, gpu)) = shared {
+                if let Some(scores) = gpu.finish(&matrices, [g.rows, u.rows], cut, &token) {
                     let (left, right) = scores.split_at(rest.len());
                     rest.copy_from_slice(left);
                     if PREPARE_SILU {
