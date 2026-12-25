@@ -34,7 +34,7 @@ ML2 runs GGUF models on an Android phone or tablet. The processor does the work,
 | | |
 |---|---|
 | ⚡ **Fast on ARM** | Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports. |
-| 🎮 **GPU help** | The Adreno GPU does part of each Q8_0 or Q4_K_M reply beside the processor, with the same text. Measured on the Adreno 732, chosen by a short speed trial on [ten other chips](docs/ADRENO_RUNTIME.md#which-chips). |
+| 🎮 **GPU help** | The Adreno GPU does part of each Q8_0 or Q4_K_M reply beside the processor, with the same text. Measured on the Adreno 732, chosen by a short speed trial on [15 other Adreno models](docs/ADRENO_RUNTIME.md#which-chips). |
 | 🪶 **Small in memory** | Weights are rearranged in place, so there is no second copy. |
 | 🔥 **Aware of the device** | The thread count follows heat and free memory. |
 | 🔮 **Faster repeated text** | The engine guesses ahead from earlier text and checks every guess, so the reply stays the same. |
@@ -61,9 +61,9 @@ The first token of the reply also arrives sooner:
 
 This is one tablet. A partial comparison on a Nothing Phone (3a) Pro (SM7635) is also in the benchmarks: there ML2 led on the 881- and 3,521-token prompts and was about equal on the 177-token prompt. See [all results, caveats and the method](docs/BENCHMARKS.md).
 
-### Q8_0 replies with the GPU
+### Replies with the GPU
 
-New in 0.3.0. On the same tablet the GPU works out part of each token while the processor does the rest. The text is the same.
+On the same tablet the GPU works out part of each token while the processor does the rest. The text is the same.
 
 | Q8_0 model | Processor only | Processor and GPU |
 |---|---:|---:|
@@ -73,7 +73,14 @@ New in 0.3.0. On the same tablet the GPU works out part of each token while the 
 
 Prompts of 781 to 889 tokens, replies of up to 128 tokens, 4 threads, medians of three runs. It also works inside an app: there LFM2 700M ran at 60.6 instead of 41.9 tok/s. The gain shrinks in longer replies, and reading the prompt is not faster. Battery use was not measured. `ML2_BACKEND=cpu` turns the GPU off.
 
-After 0.3.0, not in a release yet: Q4_K_M replies use the GPU too. LFM2 700M went from 69 to 95 tok/s over 450 tokens (5 threads, 24-token prompt).
+The table is from 0.3.0. Version 0.4.0 uses the GPU for Q4_K_M too:
+
+| LFM2 700M | 0.3.0 | 0.4.0 | 0.4.0, processor only |
+|---|---:|---:|---:|
+| Q4_K_M, 450 tokens | 66.5 tok/s | **91.6 tok/s** | 63.1 tok/s |
+| Q8_0, 300 tokens | 61.8 tok/s | **64.5 tok/s** | 41.1 tok/s |
+
+Xiaomi Pad 7, 5 threads, 24-token prompt, guess-ahead off, medians of three runs taken in turn, the same text in all. ML2 measures how much the GPU helps on each device, saves the result, and lets two apps take turns with it.
 
 ## 🚀 Quick start
 

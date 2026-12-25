@@ -100,20 +100,24 @@ A reply is limited by how fast the CPU reads the weights, and the GPU has its ow
 
 | Adreno | Chip ID | Snapdragon | Rows of a reply |
 |---|---|---|---|
-| 732, 735 | `0x43030B00` | 7+ Gen 3, 8s Gen 3 | On. Measured on the 732 of a Xiaomi Pad 7. The 735 has the same ID in Mesa and was not run |
+| 732, 735 | `0x43030B00` | 7+ Gen 3, 8s Gen 3 | On. Measured on the 732 of a Xiaomi Pad 7. Some 735 have the same ID in Mesa and were not run |
+| 735 | `0x43030E01` | 8s Gen 3 | On with extra checks, untested |
 | 710 | `0x07010000` | 7s Gen 2 | On with extra checks, untested |
 | 720 | `0x43020000` | 7 Gen 3 | On with extra checks, untested |
 | 722 | `0x43020100` | 7 Gen 4 | On with extra checks, untested |
 | 730 | `0x07030001` | 8 Gen 1, 8+ Gen 1 | On with extra checks, untested |
 | 740 | `0x43050A01`, `0x43050B00` (Quest 3) | 8 Gen 2 | On with extra checks, untested |
-| 750 | `0x43051401` | 8 Gen 3 | On with extra checks, untested |
+| 750, 753 | `0x43051401`, `0x43051701` | 8 Gen 3 (750) | On with extra checks, untested |
+| 812 | `0x44010200` | | On with extra checks, untested |
+| 825 | `0x44030000` | 8s Gen 4 | On with extra checks, untested |
 | 829 | `0x44030A20` | 8 Gen 5 | On with extra checks, untested |
-| 830 | `0x44050001` | 8 Elite | On with extra checks, untested |
-| 840 | `0x44050A31` | 8 Elite Gen 5 | On with extra checks, untested |
+| 830, 831 | `0x44050000`, `0x44050001`, `0x44050100` | 8 Elite (830) | On with extra checks, untested |
+| 840 | `0x44050A31`, `0x44050A21` | 8 Elite Gen 5 | On with extra checks, untested |
 | 810 | `0x44010000` | 7s Gen 3, 7s Gen 4 | On with extra checks. Tested on the Nothing Phone (3a) Pro: same text, but slower, so ML2 turns the GPU off after the first trial |
 
 The IDs and the state around a dispatch come from Mesa and the public KGSL driver. The programs differ between A7xx and A8xx only in their waits, and the simulator test checks those for both.
 
+* **First jobs.** Before the first real job, an untested chip adds 64 numbers and has to get them right. A file `ml2-gpu-…-off` in the folder of the saved shares exists until the first jobs of the layers, and later those of the output matrix, have given the bits of the CPU. If the app or the device does not survive them, the next start finds the file and leaves the GPU off, for every model and until ML2 gets a new version. The same happens after a wrong result. Delete the file to try again. Where no file can be written, only the other checks apply.
 * **Extra checks.** On an untested chip the CPU also computes eight rows of each matrix, others in every job, and compares them. The first difference, timeout or refused submission ends the use of the GPU until the model is loaded again. A wrong value in a row that was not looked at can go unseen.
 * **Share.** ML2 measures how much the GPU helps instead of using a value per chip. After 16 generated tokens a trial takes turns: two tokens with 35% of the rows on the GPU, two without, up to five times, and the second token of each pair counts. If that is not clearly slower, 70% gets the same trial. The fastest share stays, and it has to save 3%. The first pass over the output matrix chooses between 45% and 85% in the same way. Only the Adreno 732 starts at 70% and 85% without a trial.
 * **Later starts** begin with the fastest share of the first one. It is saved for seven days in a small file `ml2-gpu-…` for each kind and size of model, in the cache folder of the app (Android 13 or newer) or the folder named by `ML2_ROUTE_CACHE`. If the file cannot be written, every start measures again. The file only sets the speed. The checks above run in any case.
@@ -121,7 +125,7 @@ The IDs and the state around a dispatch come from Mesa and the public KGSL drive
 * **Threads** are not part of the trial. With 3, 4 or 5 threads replies were equally fast on the Xiaomi Pad 7, and with 2 to 4 on the Nothing Phone (3a) Pro. The automatic choice takes 5 and 4 there.
 * **A wrong guess about a chip** could stall its GPU for a moment, and the screen with it. `ML2_BACKEND=cpu` avoids that.
 * **Adreno 810.** On the Nothing Phone (3a) Pro (SM7635, 36 to 38 °C room, 4 threads, LFM2 1.2B Q4_K_M) a token takes 50 to 51 ms on the CPU alone, 54 to 55 with 20% of the rows on the GPU, 58 to 60 with 35% and 67 with 70%. Memory is the limit: a plain read loop on the CPU reaches 15.8 GB/s at most, the CPU kernels already read 15.2, and the GPU alone gets 7 to 9. Both together get 10.5 to 14, less than the CPU alone. The trial costs about 0.15 s, and its result is saved. The text was the same in every run, also with two programs on the GPU at once.
-* **Left out.** The 702 and 704 are A6xx designs. The 725 needs a special dispatch at the start that ML2 does not have. No confirmed ID was found for the 825, 845 and 850. A6xx and older chips have other registers and other instructions for memory, and most lack the 8-bit dot product, so they need programs of their own.
+* **Left out.** The 702 and 704 are A6xx designs. The 725 needs a special dispatch at the start that ML2 does not have. No confirmed ID was found for the 845 and 850. A6xx and older chips have other registers and other instructions for memory, and most lack the 8-bit dot product, so they need programs of their own.
 
 The NPU of the Adreno 732's chip was tried and not used. An earlier version of this page said that it reads memory at only 10 to 15 GB/s. That came from a test without DMA or a clock request. With the Snapdragon build of llama.cpp (b13708) the Hexagon v73 wrote replies at a rate that needs about 45 GB/s. These are the results on the Xiaomi Pad 7 with Q8_0 models:
 
