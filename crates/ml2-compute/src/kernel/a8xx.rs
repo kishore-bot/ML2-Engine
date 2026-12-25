@@ -4,6 +4,8 @@
 use super::{CompileError, Input, Instruction, Kernel};
 use std::ops::Range;
 pub(crate) mod inference;
+#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
+pub(crate) mod rows;
 pub use inference::{Inference, RowDispatch};
 
 pub const GROUP_SIZE: u32 = 64;

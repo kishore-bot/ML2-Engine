@@ -5,6 +5,7 @@ mod cache;
 mod document;
 mod experts;
 mod fusion;
+mod gpu;
 mod kernels;
 mod kv;
 mod loading;
@@ -895,6 +896,24 @@ impl Model {
     /// `score` rows are carried through the final layer's FFN. They are left
     /// at the end of `workspace.x`.
     fn forward(
+        &mut self,
+        ids: &[usize],
+        states: &mut [Cache],
+        workspace: &mut BatchWorkspace,
+        score: usize,
+    ) -> Result<()> {
+        if let ([_], Some(gpu)) = (ids, self.reader.gpu.get_mut()) {
+            gpu.start();
+        }
+        let result = self.layers(ids, states, workspace, score);
+        // Also after an error, or the GPU would wait for the rest.
+        if let Some(gpu) = self.reader.gpu.get_mut() {
+            gpu.end();
+        }
+        result
+    }
+
+    fn layers(
         &mut self,
         ids: &[usize],
         states: &mut [Cache],

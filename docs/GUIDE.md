@@ -113,7 +113,7 @@ Settings are environment variables. They are read once per process, so start a n
 | `ML2_PROFILE=1` | Prints timings and kernel counts as JSON. It slows the run, so do not time with it. |
 | `ML2_PROGRESS=1` | Prints the thread count and batch of every step. |
 | `ML2_SPEC_STATS=1` | Prints guess-ahead passes and their times. |
-| `ML2_BACKEND` | `cpu` is the default and the only backend for normal runs. The GPU and Hexagon paths are experiments and fail with an error here. See [settings](SETTINGS.md#choosing-the-processor). |
+| `ML2_BACKEND` | Unset, a run uses the CPU, and for Q8_0 replies also the GPU where that was tested. `cpu` keeps everything on the CPU, with the same text. The full GPU and Hexagon paths are experiments and fail with an error here. See [settings](SETTINGS.md#choosing-the-processor). |
 
 Test-only variables such as `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` and `ML2_GEMMA3` point the ignored model tests at a GGUF file. See [README checks](../README.md#-checks).
 
@@ -164,7 +164,7 @@ The usual pattern is one worker thread that owns the model. It opens the model, 
 
 ## Known limits
 
-- All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments, and automatic routing never chooses them.
+- Replies from Q8_0 models also use the Adreno 732 GPU of the Snapdragon SM7675, the only chip this was tested on. Everything else runs on the CPU. The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial, with single runs.
 - LFM2-8B-A1B decodes about 2x slower than llama.cpp on a computer, and it has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. Llama 3.2 3B and Gemma 3 4B are checked only with synthetic models.

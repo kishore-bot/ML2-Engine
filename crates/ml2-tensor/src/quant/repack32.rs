@@ -191,6 +191,16 @@ impl Q8Tokens {
         })
     }
 
+    /// Values and scale of each 32-column block of a single token, for a
+    /// device that computes part of the rows. Empty for a group.
+    pub fn blocks(&self) -> impl ExactSizeIterator<Item = (&[u8; 32], f32)> {
+        let blocks: &[OneBlock] = match &self.form {
+            Form::One(b) => b,
+            Form::Batch(_) => &[],
+        };
+        blocks.iter().map(|b| (&b.values, b.scale))
+    }
+
     fn batch(&self) -> &[TokenBlock] {
         match &self.form {
             Form::Batch(b) => b,

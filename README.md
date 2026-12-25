@@ -143,7 +143,7 @@ flowchart TD
     RT --> HW[Hardware and policy<br>threads, heat, memory]
     RT --> DEC[Decoder<br>tokenizer, layers, history]
     DEC --> TEN[Tensor<br>GGUF reader, ARM kernels]
-    DEC -.experiment.-> GPU[Adreno GPU]
+    DEC -.Q8_0 replies.-> GPU[Adreno GPU]
     classDef app fill:#2563eb,stroke:#1e3a8a,color:#fff
     classDef api fill:#7c3aed,stroke:#4c1d95,color:#fff
     classDef core fill:#be185d,stroke:#831843,color:#fff
@@ -165,7 +165,7 @@ flowchart TD
 | `crates/ml2-tensor` | GGUF reader, number formats and ARM kernels |
 | `crates/ml2-hardware`, `crates/ml2-policy` | Processor detection, thread choice and memory limits |
 | `crates/ml2-ffi`, `include` | C interface |
-| `crates/ml2-compute` | Adreno GPU experiment |
+| `crates/ml2-compute` | Adreno GPU: rows of Q8_0 replies, and an experiment |
 | `native` | Kotlin connector and Hexagon experiment |
 | `scripts` | Builds, checks and phone measurements |
 
@@ -191,7 +191,7 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_Q
 
 ## 🚧 Known limits
 
-- All normal runs use the CPU. The Adreno GPU and Hexagon paths are experiments and are never chosen automatically.
+- Replies from Q8_0 models also use the Adreno 732 GPU of the Snapdragon SM7675, the only chip this was tested on. Everything else runs on the CPU. The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial (single runs) and does not cover every prompt length.
 - LFM2-8B-A1B (`lfm2moe`) matched llama.cpp on a computer but decodes about 2x slower there, because its experts are read without repacking. It has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. The chat screen of the sample app has not been run on a device.
