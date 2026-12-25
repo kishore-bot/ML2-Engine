@@ -4,6 +4,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 
 ## Unreleased
 
+- Replies of Q8_0 models on the Adreno 732 are about 5% faster, because the GPU also helps to choose the next word. It estimates 85% of the vocabulary rows in the first pass over the output matrix, from the copy that this pass already keeps, so it needs no second one. The text is the same. On the Xiaomi Pad 7 (5 threads, 24-token prompt, guess-ahead off, means of four runs each, taken in turn) LFM2 700M went from 63.8 to 67.1 tokens/s over 450 tokens, and Qwen3 0.6B from 66.2 to 69.3 over 250. Other weight formats and chips run as before.
 - `ml2 hardware` prints the processor, GPU and memory that ML2 can see, as JSON and without a model. The output has a `schema_version` and fixed names for the core placement and the GPU access state, so other programs can read it.
 - `ML2_PIN_WORKERS=1` is also accepted on more Snapdragon 7 and 8 chips, up to the 8 Elite Gen 6. It stays off by default, and the added chips are not measured. The GPU still helps only on the Adreno 732.
 - Core placement handles three rare cases correctly. Clock speeds are read only for cores that the calling thread may use, a core mask that does not take effect is put back, and the automatic choice and `ML2_PIN_WORKERS=1` use the same limit for a fast core. Speed and text are unchanged on the Xiaomi Pad 7.
