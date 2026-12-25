@@ -1,4 +1,4 @@
-//! Explicit A732 and A810 shell diagnostics. Never invoked automatically.
+//! Explicit Adreno A7xx and A8xx shell diagnostics. Never invoked automatically.
 use ml2_compute::device::{ShaderCheck, check_shader};
 use std::process::ExitCode;
 

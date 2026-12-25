@@ -72,7 +72,8 @@ impl Share {
         }
     }
 
-    /// One token took this long.
+    /// One token took this long. The GPU has to save 5%, because the times of
+    /// a warm phone vary and a wrong choice stays until the next load.
     fn record(&mut self, time: Duration) {
         if self.left.is_empty() {
             return;
@@ -83,7 +84,11 @@ impl Share {
         }
         let timed = &mut self.times[SETTLE..];
         timed.sort_unstable();
-        self.best = self.best.min((timed[TIMED / 2], self.now));
+        let mut middle = timed[TIMED / 2];
+        if self.now == 0 {
+            middle = middle * 19 / 20;
+        }
+        self.best = self.best.min((middle, self.now));
         self.times.clear();
         self.left = &self.left[1..];
         self.now = self.left.first().copied().unwrap_or(self.best.1);
@@ -340,6 +345,7 @@ mod tests {
         assert_eq!(run(false, |s| 200 - s as u64), 70);
         assert_eq!(run(false, |s| 100 + s.abs_diff(35) as u64), 35);
         assert_eq!(run(false, |s| 100 + s as u64), 0);
+        assert_eq!(run(false, |s| 1000 - s as u64 / 35), 0);
         assert_eq!(run(true, |s| 100 + s as u64), 70);
         for turn in 0..40 {
             assert!(sample(turn, 64) + SAMPLE <= 64);

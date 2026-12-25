@@ -151,7 +151,12 @@ impl Rows {
         let driver = super::open()?;
         let identity = driver.identity();
         let tested = identity.matches_q8_rows();
-        let (_, generation) = admit(identity)?;
+        let (chip_id, generation) = admit(identity)?;
+        if chip_id == ADRENO_810 {
+            // Right bits, but slower than without it on SM7635: the CPU alone
+            // already takes what the memory can give.
+            return Err(error(Stage::Identity, 0));
+        }
         // Android tags heap pointers in the top byte. The kernel wants none.
         let start = weights.as_ptr() as u64 & ((1 << 56) - 1);
         if weights.is_empty() || !start.is_multiple_of(16) {

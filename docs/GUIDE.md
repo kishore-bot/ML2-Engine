@@ -4,7 +4,7 @@ This guide takes you from a first run to an app. It links to the detailed pages 
 
 ## What ML2 is
 
-ML2 runs GGUF language models on an ARM64 Android device. The CPU does the work, and on the Snapdragon SM7675 the GPU helps with replies of Q8_0 and Q4_K_M models. It is written in Rust and needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it three ways:
+ML2 runs GGUF language models on an ARM64 Android device. The CPU does the work, and on the Snapdragon SM7675 and some other chips the GPU helps with replies of Q8_0 and Q4_K_M models. It is written in Rust and needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it three ways:
 
 - **Command line program** (`ml2`), to try a model on a device.
 - **C interface** (`include/ml2.h`), for C and C++ apps.
@@ -115,7 +115,7 @@ Settings are environment variables. They are read once per process, so start a n
 | `ML2_PROFILE=1` | Prints timings and kernel counts as JSON. It slows the run, so do not time with it. |
 | `ML2_PROGRESS=1` | Prints the thread count and batch of every step. |
 | `ML2_SPEC_STATS=1` | Prints guess-ahead passes and their times. |
-| `ML2_BACKEND` | Unset, a run uses the CPU, and for Q8_0 and Q4_K_M replies also the GPU where that was tested. `cpu` keeps everything on the CPU, with the same text. The full GPU and Hexagon paths are experiments and fail with an error here. See [settings](SETTINGS.md#choosing-the-processor). |
+| `ML2_BACKEND` | Unset, a run uses the CPU, and for Q8_0 and Q4_K_M replies also the GPU on [some chips](ADRENO_RUNTIME.md#which-chips). `cpu` keeps everything on the CPU, with the same text. The full GPU and Hexagon paths are experiments and fail with an error here. See [settings](SETTINGS.md#choosing-the-processor). |
 
 Test-only variables such as `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` and `ML2_GEMMA3` point the ignored model tests at a GGUF file. See [README checks](../README.md#-checks).
 
@@ -166,7 +166,7 @@ The usual pattern is one worker thread that owns the model. It opens the model, 
 
 ## Known limits
 
-- Replies from Q8_0 and Q4_K_M models also use the Adreno 732 GPU of the Snapdragon SM7675, the only chip this was tested on. Everything else runs on the CPU. The Hexagon path is an experiment and is never chosen automatically.
+- Replies from Q8_0 and Q4_K_M models also use the Adreno GPU on some Snapdragon chips. The speed gain is measured only on the Adreno 732 of the Snapdragon SM7675. Nine other A7xx and A8xx chips use it with extra checks and are untested. The rest run on the CPU. See [which chips](ADRENO_RUNTIME.md#which-chips). The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial, with single runs.
 - LFM2-8B-A1B decodes about 2x slower than llama.cpp on a computer, and it has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. Llama 3.2 3B and Gemma 3 4B are checked only with synthetic models.
