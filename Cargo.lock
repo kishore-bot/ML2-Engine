@@ -90,7 +90,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "ml2"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ml2-hardware",
  "ml2-runtime",
@@ -100,11 +100,11 @@ dependencies = [
 
 [[package]]
 name = "ml2-compute"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "ml2-decoder"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ml2-compute",
  "ml2-hardware",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "ml2-ffi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ml2-compute",
  "ml2-hardware",
@@ -126,18 +126,18 @@ dependencies = [
 
 [[package]]
 name = "ml2-hardware"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ml2-policy"
-version = "0.2.1"
+version = "0.3.0"
 
 [[package]]
 name = "ml2-runtime"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ml2-decoder",
  "ml2-hardware",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "ml2-tensor"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ml2-hardware",
 ]

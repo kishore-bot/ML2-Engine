@@ -1,0 +1,47 @@
+# Builds the Android ARM64 release files. Started by hand. It signs and publishes nothing.
+name: Android build
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ML2_BUILD_LTO: fat
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.100, NDK r30 and Kotlin 2.4.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-linux-android
+          rustup default 1.100.0
+          cd "$RUNNER_TEMP"
+          curl -sSfLO https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          echo "5107f898313790e449e87eee2183d9a20602dee9  android-ndk-r30-linux.zip" | sha1sum -c
+          curl -sSfLO https://github.com/JetBrains/kotlin/releases/download/v2.4.0/kotlin-compiler-2.4.0.zip
+          echo "ba1b9e6eb6ddc3275079224f2e9ea4a2b02eef7d59ce2d38404f04b22613c20a  kotlin-compiler-2.4.0.zip" | sha256sum -c
+          unzip -q android-ndk-r30-linux.zip
+          unzip -q kotlin-compiler-2.4.0.zip
+          {
+            echo "ANDROID_NDK=$RUNNER_TEMP/android-ndk-r30"
+            echo "KOTLIN_HOME=$RUNNER_TEMP/kotlinc"
+          } >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+      - name: Build the program and the library
+        run: |
+          bash scripts/android-arm64.sh
+          bash native/android/build.sh
+          mkdir out
+          cp target/aarch64-linux-android/fat/ml2 target/connector-fat/libml2_jni.so target/connector-fat/ml2.jar out/
+          cd out
+          sha256sum *
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ml2-android-arm64
+          path: out/
+          if-no-files-found: error
