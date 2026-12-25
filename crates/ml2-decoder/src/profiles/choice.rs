@@ -206,7 +206,7 @@ mod tests {
         // between them.
         let fast = |s: usize, _| 14. - s as f32 / 15.;
         let slow = |s: usize, _| 50. + s as f32 / 4.;
-        let middle = |s: usize, _| [14., 11., 12.][s / 35];
+        let middle = |s: usize, _| [14f32, 11., 12.][s / 35];
         for (cost, kept) in [
             (&fast as &dyn Fn(usize, usize) -> f32, 70),
             (&slow as &dyn Fn(usize, usize) -> f32, 0),
