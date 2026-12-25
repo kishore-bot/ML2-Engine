@@ -1,51 +1,30 @@
 //! Core clusters from the process affinity mask and the kernel's per-core hardware limits.
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs};
 
-fn allowed(mask: &str, id: u32) -> bool {
-    mask.trim().split(',').any(|span| {
-        let (lo, hi) = span.split_once('-').unwrap_or((span, span));
-        matches!((lo.parse::<u32>(), hi.parse::<u32>()), (Ok(lo), Ok(hi)) if lo <= id && id <= hi)
-    })
+/// Hardware clock limit of each core in `ids`, in kHz. Cores with an unknown
+/// limit are left out. The IDs come from one affinity reading, so that the
+/// clocks and the mask describe the same cores.
+pub fn max_khz(ids: &[u32]) -> BTreeMap<u32, u64> {
+    ids.iter()
+        .filter_map(|&id| {
+            let path = format!("/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_max_freq");
+            let speed = fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()?;
+            (speed > 0).then_some((id, speed))
+        })
+        .collect()
 }
 
-/// Hardware clock limit of each allowed core, in kHz. Empty where unknown.
-pub fn eligible_max_khz() -> BTreeMap<u32, u64> {
-    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let mask = status
-        .lines()
-        .find_map(|s| s.strip_prefix("Cpus_allowed_list:"));
-    let mut max_khz = BTreeMap::new();
-    if let Ok(dirs) = fs::read_dir(Path::new("/sys/devices/system/cpu")) {
-        for dir in dirs.flatten() {
-            let name = dir.file_name();
-            let Some(id) = name
-                .to_str()
-                .and_then(|n| n.strip_prefix("cpu"))
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if !mask.is_some_and(|m| allowed(m, id)) {
-                continue;
-            }
-            let speed = fs::read_to_string(dir.path().join("cpufreq/cpuinfo_max_freq"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|speed| *speed > 0);
-            if let Some(speed) = speed {
-                max_khz.insert(id, speed);
-            }
-        }
-    }
-    max_khz
+/// Lowest clock limit of a fast core: a fifth below the highest one.
+pub(crate) fn fast_floor(highest: u64) -> u64 {
+    highest - highest / 5
 }
 
 /// Cores within a fifth of the highest clock: everything but the efficiency cores.
 pub fn fast_cpus(max_khz: &BTreeMap<u32, u64>) -> Vec<u32> {
-    let highest = max_khz.values().copied().max().unwrap_or(0);
+    let floor = fast_floor(max_khz.values().copied().max().unwrap_or(0));
     max_khz
         .iter()
-        .filter(|&(_, &v)| v >= highest - highest / 5)
+        .filter(|&(_, &v)| v >= floor)
         .map(|(&id, _)| id)
         .collect()
 }
@@ -164,9 +143,6 @@ mod tests {
     }
     #[test]
     fn handles_affinity_holes_and_multiple_clusters() {
-        assert!(allowed("0-2,5,7-9", 5));
-        assert!(!allowed("0-2,5,7-9", 4));
-        assert!(!allowed("oops,7-2", 4));
         let cores = [(0, 1000), (1, 1200), (5, 2400), (7, 2500)].into();
         assert_eq!(fast_cpus(&cores), [5, 7]);
         assert!(fast_cpus(&BTreeMap::new()).is_empty());
@@ -195,5 +171,11 @@ mod tests {
         assert_eq!(each(&[], 2), None);
         // An allowed core with an unknown clock.
         assert_eq!(each(&[4, 5, 9], 2), None);
+        // Both ways to pick fast cores agree just below and at the limit.
+        for (clock, fast) in [(1999, false), (2000, true)] {
+            let clocks = [(0, 1000), (1, clock), (2, 2499)].into();
+            assert_eq!(fast_cpus(&clocks).contains(&1), fast);
+            assert_eq!(distinct_fast_cpus(&[0, 1, 2], &clocks, 2).is_some(), fast);
+        }
     }
 }

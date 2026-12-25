@@ -213,9 +213,8 @@ struct Row {
 
 fn core_sets() -> Vec<(&'static str, Vec<u32>)> {
     let eligible = affinity::eligible_cpus();
-    let khz = topology::eligible_max_khz();
-    let mut fast = topology::fast_cpus(&khz);
-    fast.retain(|c| eligible.contains(c));
+    let khz = topology::max_khz(&eligible);
+    let fast = topology::fast_cpus(&khz);
     let little: Vec<u32> = eligible
         .iter()
         .copied()

@@ -608,7 +608,9 @@ impl Pool {
             _ => "os",
         };
         let (eligible, clocks) = if requested != "os" {
-            (affinity::eligible_cpus(), topology::eligible_max_khz())
+            let eligible = affinity::eligible_cpus();
+            let clocks = topology::max_khz(&eligible);
+            (eligible, clocks)
         } else {
             Default::default()
         };
