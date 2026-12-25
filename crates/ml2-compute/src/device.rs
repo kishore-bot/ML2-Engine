@@ -59,8 +59,27 @@ pub enum ShaderCheck {
     Attention,
 }
 
-/// Rows of an eight-row interleaved Q8_0 matrix: whole groups of 64 from
-/// byte `offset` of the weights on.
+/// How the weights of eight interleaved rows are stored, per 32 columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowFormat {
+    /// Q8_0 blocks, `Ref32` in ml2-tensor.
+    Q8,
+    /// Their top four bits, `HeadScreen` in ml2-tensor.
+    Q8Top,
+}
+
+impl RowFormat {
+    /// Bytes of 32 columns of one row.
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q8 => 34,
+            Self::Q8Top => 18,
+        }
+    }
+}
+
+/// Rows of an eight-row interleaved matrix: whole groups of 64 from byte
+/// `offset` of the weights on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowPart {
     pub offset: u64,
@@ -79,8 +98,8 @@ pub struct RowGpu {
 impl RowGpu {
     /// The GPU reads `weights` where they are. They must not change while this
     /// value exists.
-    pub fn open(weights: &[u8]) -> Result<Self, SubmissionError> {
-        submission::Rows::open(weights).map(|rows| Self { rows })
+    pub fn open(weights: &[u8], format: RowFormat) -> Result<Self, SubmissionError> {
+        submission::Rows::open(weights, format).map(|rows| Self { rows })
     }
 
     /// A generated token begins. Jobs are only accepted until `end`.
@@ -122,7 +141,7 @@ impl RowGpu {
 
 #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
 impl RowGpu {
-    pub fn open(_: &[u8]) -> Result<Self, SubmissionError> {
+    pub fn open(_: &[u8], _: RowFormat) -> Result<Self, SubmissionError> {
         Err(SubmissionError {
             stage: Stage::UnsupportedPlatform,
             errno: 0,
