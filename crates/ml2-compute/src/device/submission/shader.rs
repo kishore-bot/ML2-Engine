@@ -1,4 +1,4 @@
-//! Closed A732 and A810 diagnostic. The IB and shader occupy disjoint subranges of
+//! Closed diagnostic for the chips in `generation`. The IB and shader occupy disjoint subranges of
 //! a GPU-read-only allocation. Only a second private page is GPU-writable.
 use super::*;
 use crate::kernel::Kernel;

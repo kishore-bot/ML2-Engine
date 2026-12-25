@@ -26,7 +26,7 @@ In C, initialize `ml2_gpu_probe probe = { .size = sizeof(probe), .version = ML2_
 
 The [Rust diagnostic](../crates/ml2-compute/src/device/submission.rs) and [Android binding](../crates/ml2-compute/src/device/submission/android.rs) implement a fixed marker and a separate set of closed shader diagnostics. Neither accepts a command stream or GPU address from the caller. The normal model path and read-only probe never invoke it. The legacy OpenCL backend, feature flag, device tests and build commands have been removed.
 
-1. Open the character device for reading and writing. Check both properties on that descriptor. Accept two raw chip IDs: `0x43030B00` (A7xx) and `0x44010000` (A8xx). Every other chip is refused, including related ones. The second comes from the low 32 bits of [Mesa's Adreno 810 entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. Both tested devices reported these exact identities. A display label alone cannot enable the test.
+1. Open the character device for reading and writing. Check both properties on that descriptor. Accept the raw chip IDs of [this list](#which-chips). Every other chip is refused, including related ones. The one of the Adreno 810 comes from the low 32 bits of [Mesa's entry](https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/%2B/f1ec46beaa6739fb15de953e6f4dc679b4e8c07f/src/freedreno/common/freedreno_devices.py) and the pinned KGSL driver compatibility pair 3.14. The two tested devices reported `0x43030B00` and `0x44010000`. A display label alone cannot enable the test.
 2. Allocate a writable result page and a GPU-read-only command page with [GPUMEM_ALLOC_ID](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/kgsl.c). Use the actual CPU page size and each returned mapping footprint. Reject unexpected cache modes, sizes, repeated IDs and aliases before the second mapping. A repeated allocation ID is released once.
 3. Create a context and check the returned preamble, no-GMEM and per-context timestamp flags before submission. Submit a 16-byte [PM4 type 7 packet](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_pm4types.h) using KGSL GPU_COMMAND. The [Gen8 memory write](https://github.com/NothingOSS/android_kernel_msm-6.1_nothing_sm7635/blob/3d3cb5eb8ede79a603b818284451ad9c123e6d4a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_ringbuffer.c) targets the second word of the result page. Wait for the returned timestamp with a 2,000 ms timeout. No command is retried on failure.
 4. Require the expected word and all three guard words. Detach the context before releasing mappings and allocations. Driver cleanup may take longer than the wait. Failed cleanup prevents success. If both completion and context teardown are uncertain, leave allocation teardown to the driver.
@@ -69,6 +69,7 @@ Build with `bash scripts/verify-arm-phone.sh`. Use `./kgsl_shader vector` on the
 | Before each launch | `CACHE_INVALIDATE7`, and zero in `0xAB02` (shared constants), `0xA9BE` (hysteresis) and `0xA9C5`, which another process may have changed | Not written |
 | Instructions loaded ahead | At most 127 units of 128 bytes, because Mesa saw hangs with 128 | Same limit |
 | Register footprint `6 << 7` | `r0` to `r5`, scalar slots 0 to 23. The encoder uses slots up to 21 | One more low bit exists for this field |
+| Wait between an ALU result and its use by the next ALU instruction, and by a load, store or branch | 2 and 5 cycles | 3 and 6 cycles |
 
 ### Handoff between CPU and GPU
 
@@ -84,7 +85,7 @@ The waiting GPU stays awake. What that costs in power has not been measured.
 
 ## Rows of a reply beside the CPU
 
-A reply is limited by how fast the CPU reads the weights, and the GPU has its own path to memory. On the Adreno 732 the GPU therefore computes the last 70% of the rows of each Q8_0, Q4_K or Q6_K matrix of 2 MB or more while the CPU computes the rest. This applies to passes of one token. Prompts and guess-ahead passes stay on the CPU. `ML2_BACKEND=cpu` turns it off.
+A reply is limited by how fast the CPU reads the weights, and the GPU has its own path to memory. The GPU therefore computes the last 70% (Adreno 732) of the rows of each Q8_0, Q4_K or Q6_K matrix of 2 MB or more while the CPU computes the rest. This applies to passes of one token. Prompts and guess-ahead passes stay on the CPU. `ML2_BACKEND=cpu` turns it off.
 
 * **Weights.** KGSL maps the engine's own copy, so there is no second one. The file format is the interleaved layout of the CPU kernels.
 * **Same bits.** The CPU adds each block with one fused multiply-add. This GPU has none, so the kernels ([Q8_0](../crates/ml2-compute/src/kernel/a8xx/rows.rs), [Q4_K and Q6_K](../crates/ml2-compute/src/kernel/a8xx/rows/k.rs)) compute the exact errors of the product and the sum and round once. A [test](../crates/ml2-compute/src/device/submission/rows/tests.rs) runs all of them, with the commands of a token, in a small simulator and compares every bit with the CPU kernels. The first whole token it computes is compared with the CPU row by row. A difference stops the GPU until the model is loaded again.
@@ -94,7 +95,31 @@ A reply is limited by how fast the CPU reads the weights, and the GPU has its ow
 * **Interruptions.** Another app can take the GPU between two launches. Without a wait before every launch, some whole matrices then came out wrong, about 20 of 6,000 jobs with an interruption every millisecond. With the wait none of 7,500 did. Test changes here with a second GPU user running, because an idle tablet hides this.
 * **Errors.** After a timeout or a refused submission the CPU computes the rows, and the next token gets a new context. After more than three failures the CPU keeps all rows.
 
-The NPU of the same chip was tried and not used. An earlier version of this page said that it reads memory at only 10 to 15 GB/s. That came from a test without DMA or a clock request. With the Snapdragon build of llama.cpp (b13708) the Hexagon v73 wrote replies at a rate that needs about 45 GB/s. These are the results on the Xiaomi Pad 7 with Q8_0 models:
+### Which chips
+
+| Adreno | Chip ID | Snapdragon | Rows of a reply |
+|---|---|---|---|
+| 732, 735 | `0x43030B00` | 7+ Gen 3, 8s Gen 3 | On. Measured on the 732 of a Xiaomi Pad 7. The 735 has the same ID in Mesa and was not run |
+| 710 | `0x07010000` | 7s Gen 2 | On with extra checks, untested |
+| 720 | `0x43020000` | 7 Gen 3 | On with extra checks, untested |
+| 722 | `0x43020100` | 7 Gen 4 | On with extra checks, untested |
+| 730 | `0x07030001` | 8 Gen 1, 8+ Gen 1 | On with extra checks, untested |
+| 740 | `0x43050A01`, `0x43050B00` (Quest 3) | 8 Gen 2 | On with extra checks, untested |
+| 750 | `0x43051401` | 8 Gen 3 | On with extra checks, untested |
+| 829 | `0x44030A20` | 8 Gen 5 | On with extra checks, untested |
+| 830 | `0x44050001` | 8 Elite | On with extra checks, untested |
+| 840 | `0x44050A31` | 8 Elite Gen 5 | On with extra checks, untested |
+| 810 | `0x44010000` | 7s Gen 3, 7s Gen 4 | Off. Tested: same text, but slower |
+
+The IDs and the state around a dispatch come from Mesa and the public KGSL driver. The programs differ between A7xx and A8xx only in their waits, and the simulator test checks those for both.
+
+* **Extra checks.** On an untested chip the CPU also computes eight rows of each matrix, others in every job, and compares them. The first difference, timeout or refused submission ends the use of the GPU until the model is loaded again. A wrong value in a row that was not looked at can go unseen.
+* **Share.** An untested chip runs 13 tokens each with 70%, 35% and none of the rows on the GPU, and keeps the fastest. The GPU has to save 5%. The first pass over the output matrix does the same with 85%, 45% and none. This is repeated for every loaded model.
+* **A wrong guess about a chip** could stall its GPU for a moment, and the screen with it. `ML2_BACKEND=cpu` avoids that.
+* **Adreno 810.** On the Nothing Phone (3a) Pro (SM7635, 36 to 38 °C room, 4 threads, LFM2 700M Q4_K_M, 120 tokens, four runs each, taken in turn) the CPU alone took 4.3 s on average, 4.8 s with 20% of the rows on the GPU and 5.3 s with 35%. Q8_0 was 6% slower with 70%, in two runs each. The GPU alone read 7 to 11 GB/s, and two CPU threads were about as fast as four, so memory seems to be the limit. The text was the same in every run, also with two programs on the GPU at once.
+* **Left out.** The 702 and 704 are A6xx designs. The 725 needs a special dispatch at the start that ML2 does not have. No confirmed ID was found for the 825, 845 and 850. A6xx and older chips have other registers and other instructions for memory, and most lack the 8-bit dot product, so they need programs of their own.
+
+The NPU of the Adreno 732's chip was tried and not used. An earlier version of this page said that it reads memory at only 10 to 15 GB/s. That came from a test without DMA or a clock request. With the Snapdragon build of llama.cpp (b13708) the Hexagon v73 wrote replies at a rate that needs about 45 GB/s. These are the results on the Xiaomi Pad 7 with Q8_0 models:
 
 * **Prompts.** The matrix unit of this chip seems to have no FP16, a [known limit](https://github.com/ggml-org/llama.cpp/issues/29473) of v73 parts with less than 8 MB of NPU memory. This one has 4 MB. The default mode read prompts of Qwen3 0.6B at 3,110 tokens/s, but the text was garbage. Without the matrix unit the greedy replies to the test prompts were those of the llama.cpp CPU backend, at 191 tokens/s (256-token prompt) against 367 on the CPU (512 tokens).
 * **Replies.** On a prompt of 748 to 856 tokens the NPU alone, without the matrix unit, reached 61.4 tokens/s with LFM2 700M and 53.9 with Qwen3 0.6B. The CPU and GPU together reach 61.5 and 56.2 here on the same prompt file. The NPU replies were 22 or 23 tokens long, the others 91 and 128.
@@ -184,4 +209,4 @@ The last command deliberately exits with failure while the device target is unsu
 
 Verify application permissions using the connector under its normal identity. Keep the shell diagnostic separate. The [row compiler](../crates/ml2-compute/src/kernel/a8xx/inference.rs) supports up to 128 columns with a single scalar reduction per row. Multirow inputs require power-of-two widths. These are bounded arithmetic checks. The separate SmolLM2 compiler uses wider two-stage reductions, rotary embeddings and a resident KV cache. Native GPU quantized projections still need implementation.
 
-Keep other formats and chips on the CPU until the same checks have passed for them. On the Adreno 732 the GPU rows also run inside an ordinary app, the [sample app](../apps/android/README.md), with the same text as the CPU. The [phase checklist](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.
+Run the checks above on the untested chips. On the Adreno 732 the GPU rows also run inside an ordinary app, the [sample app](../apps/android/README.md), with the same text as the CPU. The [phase checklist](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.
