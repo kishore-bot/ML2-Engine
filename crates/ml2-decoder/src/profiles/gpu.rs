@@ -12,8 +12,9 @@ use ml2_compute::device::{RowFormat, RowGpu, RowPart};
 /// Percent of the rows that the GPU takes. Measured on SM7675: 60 to 80 are
 /// within 2% of the best.
 const SHARE: usize = 70;
-/// The same for the first pass over the output matrix.
-const HEAD_SHARE: usize = 55;
+/// The same for the first pass over the output matrix. There 75 to 97 are
+/// within 1% of each other, and 55 is 2% slower.
+const HEAD_SHARE: usize = 85;
 /// Bytes of a job from which sharing it pays.
 const JOB_BYTES: usize = 2 << 20;
 /// Q8_0 bytes of a model from which the GPU is opened.
