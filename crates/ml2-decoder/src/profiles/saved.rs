@@ -117,7 +117,14 @@ mod tests {
         for peaks in [[Some(peak), None], [Some(peak); 2], [None; 2]] {
             assert_eq!(parse(&text(&peaks)), Some(peaks));
         }
-        for bad in ["", "70 0.01 5", "70 NaN 5\n-", "70 -1 5\n-", "x\n-", "70\n-"] {
+        for bad in [
+            "",
+            "70 0.01 5",
+            "70 NaN 5\n-",
+            "70 -1 5\n-",
+            "x\n-",
+            "70\n-",
+        ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
     }

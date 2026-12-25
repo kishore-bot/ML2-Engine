@@ -34,7 +34,7 @@ ML2 runs GGUF models on an Android phone or tablet. The processor does the work,
 | | |
 |---|---|
 | ⚡ **Fast on ARM** | Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports. |
-| 🎮 **GPU help** | The Adreno GPU does part of each Q8_0 or Q4_K_M reply beside the processor, with the same text. Measured on the Adreno 732, untested on [nine other chips](docs/ADRENO_RUNTIME.md#which-chips). |
+| 🎮 **GPU help** | The Adreno GPU does part of each Q8_0 or Q4_K_M reply beside the processor, with the same text. Measured on the Adreno 732, chosen by a short speed trial on [ten other chips](docs/ADRENO_RUNTIME.md#which-chips). |
 | 🪶 **Small in memory** | Weights are rearranged in place, so there is no second copy. |
 | 🔥 **Aware of the device** | The thread count follows heat and free memory. |
 | 🔮 **Faster repeated text** | The engine guesses ahead from earlier text and checks every guess, so the reply stays the same. |
