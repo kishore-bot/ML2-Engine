@@ -52,11 +52,18 @@ fn generation(chip_id: u32) -> Option<Generation> {
         | ADRENO_732
         | 0x4305_0a01 // 740
         | 0x4305_0b00 // 740 of the Quest 3
+        | 0x4303_0e01 // 735
         | 0x4305_1401 // 750
+        | 0x4305_1701 // 753
         => Some(Generation::A7xx),
         ADRENO_810
+        | 0x4401_0200 // 812
+        | 0x4403_0000 // 825
         | 0x4403_0a20 // 829
+        | 0x4405_0000 // 830
         | 0x4405_0001 // 830
+        | 0x4405_0100 // 831
+        | 0x4405_0a21 // 840 with two slices
         | 0x4405_0a31 // 840
         => Some(Generation::A8xx),
         _ => None,

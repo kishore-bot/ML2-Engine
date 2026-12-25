@@ -7,7 +7,7 @@
 use super::stream::{Placed, PlacedToken};
 use ml_tensor::gguf::{Kind, Span};
 use ml_tensor::quant::{HeadActivation, HeadScreen, PackedK};
-use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart};
+use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart, ShaderCheck, check_shader};
 use std::time::{Duration, Instant};
 
 /// Percent of the rows that the GPU can take, see `Choice`. On SM7675 60 to 80
@@ -78,6 +78,7 @@ pub(super) struct Gpu {
     checked: bool,
     /// Jobs since then on an untested chip.
     turn: usize,
+    wrong: bool,
 }
 
 impl Gpu {
@@ -101,7 +102,26 @@ impl Gpu {
             token: false,
             checked: false,
             turn: 0,
+            wrong: false,
         })
+    }
+
+    /// Whether this token brings programs to an untested chip that have not yet
+    /// given a right result there.
+    pub(super) fn risky(&self) -> bool {
+        self.share > 0 && !self.checked && !self.device.tested()
+    }
+
+    /// Run one tiny job of 64 additions, before the first long one.
+    pub(super) fn probe(&mut self) {
+        if check_shader(ShaderCheck::Vector).is_err() {
+            self.device.stop();
+        }
+    }
+
+    /// Whether the GPU gave a wrong result.
+    pub(super) fn wrong(&self) -> bool {
+        self.wrong
     }
 
     /// Whether the GPU was measured to help on this chip.
@@ -197,6 +217,7 @@ impl Gpu {
                 at += count;
             }
             if !same {
+                self.wrong = true;
                 self.device.stop();
                 return None;
             }
@@ -219,6 +240,7 @@ pub(super) struct HeadGpu {
     checked: bool,
     /// Passes so far.
     turn: usize,
+    wrong: bool,
 }
 
 impl HeadGpu {
@@ -237,7 +259,17 @@ impl HeadGpu {
             },
             checked: false,
             turn: 0,
+            wrong: false,
         })
+    }
+
+    /// As in `Gpu`.
+    pub(super) fn risky(&self) -> bool {
+        self.share > 0 && !self.checked && !self.device.tested()
+    }
+
+    pub(super) fn wrong(&self) -> bool {
+        self.wrong
     }
 
     /// A pass begins, with `share` percent of the rows for the GPU.
@@ -298,6 +330,7 @@ impl HeadGpu {
                     let mut own = [0.; SAMPLE];
                     cpu(first, &mut own)?;
                     if !own.iter().zip(&out[first..]).all(same) {
+                        self.wrong = true;
                         self.device.stop();
                         cpu(0, out)?;
                     }
@@ -307,6 +340,7 @@ impl HeadGpu {
                 cpu(0, out)?;
                 self.checked = out.iter().zip(scores).all(same);
                 if !self.checked {
+                    self.wrong = true;
                     self.device.stop();
                 }
             }

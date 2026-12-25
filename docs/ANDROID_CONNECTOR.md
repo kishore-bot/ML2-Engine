@@ -5,7 +5,7 @@ The [Kotlin connector](../native/android/Ml2Model.kt) uses [C++26 JNI](../native
 ## Install
 
 ~~~kotlin
-implementation("io.github.kishore-bot:ml2:0.3.0")
+implementation("io.github.kishore-bot:ml2:0.4.0")
 ~~~
 
 The package needs Android 11 (API 30) and an ARM64 device. It includes the shrinking rule, so you can skip the build below.

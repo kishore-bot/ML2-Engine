@@ -266,6 +266,12 @@ impl Reader {
     pub(super) fn start_token(&mut self, threads: usize) {
         if let Some(gpu) = self.gpu.get_mut() {
             gpu.start(self.share.next(threads));
+            if gpu.risky()
+                && let Some(saved) = &mut self.saved
+                && saved.guard(0)
+            {
+                gpu.probe();
+            }
         }
     }
 
@@ -279,6 +285,9 @@ impl Reader {
             _ if !running.usable() => self.share.turn_off(),
             Some(time) => self.share.record(time),
             None => self.share.pause(),
+        }
+        if let Some(saved) = &mut self.saved {
+            saved.settle(running.usable(), running.wrong());
         }
         if self.share.is_off() {
             // Gives the pages and the GPU context back.
@@ -785,6 +794,11 @@ impl Reader {
                 0
             };
             gpu.start(share);
+            if gpu.risky()
+                && let Some(saved) = &mut self.saved
+            {
+                saved.guard(1);
+            }
         }
         let started = std::time::Instant::now();
         let found = self.search(pool, s, x, &mut estimates, gpu.as_mut());
@@ -797,6 +811,9 @@ impl Reader {
             }
             if !gpu.usable() {
                 self.head_share.turn_off();
+            }
+            if let Some(saved) = &mut self.saved {
+                saved.settle(gpu.usable(), gpu.wrong());
             }
         }
         self.screen_gpu = gpu.filter(|_| !self.head_share.is_off());
