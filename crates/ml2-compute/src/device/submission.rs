@@ -3,9 +3,10 @@ use super::{Identity, ShaderCheck, Stage, Submission, SubmissionError};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 mod android;
+mod rows;
 mod shader;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-pub(super) use android::check;
+pub(super) use android::{check, rows::Rows};
 #[cfg(all(feature = "smol", target_os = "android", target_arch = "aarch64"))]
 pub(crate) use android::resident::run_smol;
 

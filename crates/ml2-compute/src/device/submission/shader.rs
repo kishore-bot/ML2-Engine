@@ -10,7 +10,7 @@ const R: usize = 192;
 const O: usize = 320;
 const WORDS: usize = 1024;
 // Mesa saw hangs when 128 units of 128 bytes are loaded ahead on an A7xx chip.
-const PRELOAD: u32 = 127;
+pub(super) const PRELOAD: u32 = 127;
 
 pub(super) struct Test {
     pub input: Vec<u32>,
@@ -73,12 +73,12 @@ fn odd(value: u32) -> u32 {
 }
 
 // Private packet constructors. Counts exclude the header.
-fn register(code: &mut Vec<u32>, first: u32, payload: &[u32]) {
+pub(super) fn register(code: &mut Vec<u32>, first: u32, payload: &[u32]) {
     let n = payload.len() as u32;
     code.push(0x4000_0000 | (odd(first) << 27) | (first << 8) | (odd(n) << 7) | n);
     code.extend_from_slice(payload);
 }
-fn packet(code: &mut Vec<u32>, opcode: u32, payload: &[u32]) {
+pub(super) fn packet(code: &mut Vec<u32>, opcode: u32, payload: &[u32]) {
     let n = payload.len() as u32;
     code.push(0x7000_0000 | (odd(opcode) << 23) | (opcode << 16) | (odd(n) << 15) | n);
     code.extend_from_slice(payload);

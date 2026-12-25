@@ -43,7 +43,7 @@ ML2 on the processor against the OpenCL backend of llama.cpp on the Adreno 732, 
 | 3,521 | 110 tok/s | 106 tok/s |
 | 7,041 | 85 tok/s | 81 tok/s |
 
-Without cooling between runs the 3,521-token prompt ran at 107 to 109 tok/s on the processor and 106 tok/s on the GPU. In earlier tests on this tablet, GPU replies crashed the driver, and using both at once was no faster than the GPU alone. ML2 therefore uses the processor in every case here. Battery use was not measured, and other chips may differ.
+Without cooling between runs the 3,521-token prompt ran at 107 to 109 tok/s on the processor and 106 tok/s on the GPU. In earlier tests on this tablet, GPU replies crashed the driver, and using both at once was no faster than the GPU alone. ML2 therefore uses the processor in every case here. Only replies of Q8_0 models use the GPU of this tablet, for part of the work. Battery use was not measured, and other chips may differ.
 
 ## Heat
 

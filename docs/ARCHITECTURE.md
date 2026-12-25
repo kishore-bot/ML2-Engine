@@ -9,9 +9,10 @@ apps/cli, ml2-ffi
        -> ml2-hardware  processor detection and Android heat status
        -> ml2-decoder   checkpoint, tokenizer, layers, weight storage and history
             -> ml2-tensor    GGUF, number formats and CPU kernels
+            -> ml2-compute   part of the rows of Q8_0 replies on a tested Adreno GPU
 
 Experiments, separate from normal runs
-  ml2-compute             direct KGSL access to the Adreno GPU
+  ml2-compute             SmolLM2 graph on the Adreno GPU (feature smol)
   native/hexagon/ml2-htp  precompiled QNN graphs on the Hexagon processor
 ~~~
 

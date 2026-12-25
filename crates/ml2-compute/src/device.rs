@@ -55,6 +55,101 @@ pub enum ShaderCheck {
     Attention,
 }
 
+/// Rows of an eight-row interleaved Q8_0 matrix: whole groups of 64 from
+/// byte `offset` of the weights on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowPart {
+    pub offset: u64,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// A GPU that computes part of the rows of a model beside the CPU, with the
+/// same bits. Only on chips where this was tested.
+pub struct RowGpu {
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    rows: submission::Rows,
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+impl RowGpu {
+    /// The GPU reads `weights` where they are. They must not change while this
+    /// value exists.
+    pub fn open(weights: &[u8]) -> Result<Self, SubmissionError> {
+        submission::Rows::open(weights).map(|rows| Self { rows })
+    }
+
+    /// A generated token begins. Jobs are only accepted until `end`.
+    pub fn start(&mut self) {
+        self.rows.start();
+    }
+
+    /// The token is over, complete or not. True if the GPU computed its part of
+    /// every job.
+    pub fn end(&mut self) -> bool {
+        self.rows.end()
+    }
+
+    /// Start one job: the products of all parts with one activation, given as
+    /// values and scale of each block. False if the caller has to compute it.
+    pub fn begin<'a>(
+        &mut self,
+        parts: &[RowPart],
+        x: impl ExactSizeIterator<Item = (&'a [u8; 32], f32)>,
+    ) -> bool {
+        self.rows.begin(parts, x)
+    }
+
+    /// Scores of the started job, part after part, or None if the GPU failed.
+    pub fn finish(&mut self) -> Option<&[f32]> {
+        self.rows.finish()
+    }
+
+    /// The first `rows` scores of the job that `finish` returned last.
+    pub fn scores(&self, rows: usize) -> &[f32] {
+        self.rows.scores(rows)
+    }
+
+    /// Do not use the GPU any more.
+    pub fn stop(&mut self) {
+        self.rows.stop();
+    }
+}
+
+#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+impl RowGpu {
+    pub fn open(_: &[u8]) -> Result<Self, SubmissionError> {
+        Err(SubmissionError {
+            stage: Stage::UnsupportedPlatform,
+            errno: 0,
+        })
+    }
+
+    pub fn start(&mut self) {}
+
+    pub fn end(&mut self) -> bool {
+        false
+    }
+
+    pub fn begin<'a>(
+        &mut self,
+        _: &[RowPart],
+        _: impl ExactSizeIterator<Item = (&'a [u8; 32], f32)>,
+    ) -> bool {
+        false
+    }
+
+    pub fn finish(&mut self) -> Option<&[f32]> {
+        None
+    }
+
+    pub fn scores(&self, _: usize) -> &[f32] {
+        &[]
+    }
+
+    pub fn stop(&mut self) {}
+}
+
 pub fn check_shader(kernel: ShaderCheck) -> Result<Submission, SubmissionError> {
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     return submission::check(Some(kernel));

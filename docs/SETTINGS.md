@@ -35,7 +35,7 @@ The defaults are the fastest settings measured. The environment variables below 
 
 ## Choosing the processor
 
-`ML2_BACKEND=cpu` is the default. `auto` also uses the CPU and can reuse a saved CPU profile: `ML2_BACKEND=auto ML2_CALIBRATE=1` measures one, saves it in the private folder named by `ML2_ROUTE_CACHE` and exits without a reply. `adreno` returns an error, because the [GPU experiment](ADRENO_RUNTIME.md) runs as a separate program.
+Without `ML2_BACKEND` the CPU runs the model, and on a Snapdragon SM7675 the GPU computes [part of the rows](ADRENO_RUNTIME.md#rows-of-a-reply-beside-the-cpu) of Q8_0 replies. `ML2_BACKEND=cpu` turns that off. The text is the same. `auto` runs the same way as leaving it unset, and can also reuse saved CPU settings: `ML2_BACKEND=auto ML2_CALIBRATE=1` measures them, saves them in the private folder named by `ML2_ROUTE_CACHE` and exits without a reply. `adreno` returns an error, because the [GPU experiment](ADRENO_RUNTIME.md) runs as a separate program.
 
 ## SmolLM2 Hexagon
 

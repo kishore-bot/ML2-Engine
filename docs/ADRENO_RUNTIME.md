@@ -2,7 +2,7 @@
 
 **Device status on 2026-12-17** — An ordinary Android shell on the Nothing Phone (3a) Pro, A059P, returned chip ID `0x44010000` and KGSL versions `[3,14,3,1]`. The guarded marker passed with timestamp 1 and CPU fallback disabled. The Android application process still needs a separate test. The [SmolLM2 GPU experiment](ADRENO_SMOL.md) ran all 30 layers on the phone. Automatic routing remains on CPU.
 
-**Second chip on 2026-12-25** — The Adreno 732 of a Xiaomi Pad 7 runs the same shaders. It reports chip ID `0x43030B00` and KGSL `[3,14,3,1]`, and Mesa lists it as a second generation A7xx part. All ten shader checks passed, also in 20 further rounds while the screen was animating. The SmolLM2 graph gave the same 12 tokens as on the Adreno 810, with a largest relative L2 error of 0.0000033 against the CPU. The instructions used here are encoded the same way on A7xx and A8xx. The engine reads the chip ID and picks the state around a dispatch by generation. The commands for the Adreno 810 are unchanged, and it has not been run again since. Models still run on the CPU: no quantized GPU kernel exists yet.
+**Second chip on 2026-12-25** — The Adreno 732 of a Xiaomi Pad 7 runs the same shaders. It reports chip ID `0x43030B00` and KGSL `[3,14,3,1]`, and Mesa lists it as a second generation A7xx part. All ten shader checks passed, also in 20 further rounds while the screen was animating. The SmolLM2 graph gave the same 12 tokens as on the Adreno 810, with a largest relative L2 error of 0.0000033 against the CPU. The instructions used here are encoded the same way on A7xx and A8xx. The engine reads the chip ID and picks the state around a dispatch by generation. The commands for the Adreno 810 are unchanged, and it has not been run again since. Replies from Q8_0 models now share their work with this GPU, see [below](#rows-of-a-reply-beside-the-cpu).
 
 ## Check device access from the connector
 
@@ -80,7 +80,20 @@ A throwaway probe on the Adreno 732 timed one 64-lane launch from the CPU's rele
 | The same after 1 ms without GPU work | about 380 µs |
 | All launches submitted once, each waiting for a flag in shared memory (`CP_WAIT_REG_MEM`) | 3 to 9 µs |
 
-The waiting GPU stays awake. What that costs in power, and in smoothness of the screen, has not been measured.
+The waiting GPU stays awake. What that costs in power has not been measured.
+
+## Rows of a reply beside the CPU
+
+A reply is limited by how fast the CPU reads the weights, and the GPU has its own path to memory. On the Adreno 732 the GPU therefore computes the last 70% of the rows of each Q8_0 matrix of 2 MB or more while the CPU computes the rest. This applies to passes of one token. Prompts and guess-ahead passes stay on the CPU. `ML2_BACKEND=cpu` turns it off.
+
+* **Weights.** KGSL maps the engine's own copy, so there is no second one. The file format is the interleaved layout of the CPU kernels.
+* **Same bits.** The CPU adds each block with one fused multiply-add. This GPU has none, so the [kernel](../crates/ml2-compute/src/kernel/a8xx/rows.rs) computes the exact errors of the product and the sum and rounds once. The first whole token it computes is compared with the CPU row by row. A difference stops the GPU until the model is loaded again.
+* **Commands.** The first token teaches the order of the jobs. After that each token is [one submission](../crates/ml2-compute/src/device/submission/rows.rs), and every job waits for the CPU to write its activation.
+* **Priority.** The context has the lowest KGSL priority. With the normal one, small jobs of another process waited up to 34 ms behind a token, and once 2 s when the reply process was stopped in the middle of one. With the lowest, the longest wait was 5 ms and the reply was as fast.
+* **Interruptions.** Another app can take the GPU between two launches. Without a wait before every launch, some whole matrices then came out wrong, about 20 of 6,000 jobs with an interruption every millisecond. With the wait none of 7,500 did. Test changes here with a second GPU user running, because an idle tablet hides this.
+* **Errors.** After a timeout or a refused submission the CPU computes the rows, and the next token gets a new context. After more than three failures the CPU keeps all rows.
+
+The NPU of the same chip was tried and not used. A throwaway test on its Hexagon v73 gave correct integer results, but it read memory at 10 to 15 GB/s, where the CPU reaches about 33.
 
 ## Offline Adreno machine code
 
@@ -164,4 +177,4 @@ The last command deliberately exits with failure while the device target is unsu
 
 Verify application permissions using the connector under its normal identity. Keep the shell diagnostic separate. The [row compiler](../crates/ml2-compute/src/kernel/a8xx/inference.rs) supports up to 128 columns with a single scalar reduction per row. Multirow inputs require power-of-two widths. These are bounded arithmetic checks. The separate SmolLM2 compiler uses wider two-stage reductions, rotary embeddings and a resident KV cache. Native GPU quantized projections still need implementation.
 
-Keep the GPU disabled for model routing until layer parity, safe memory budgets and end-to-end speed including transfers are measured. The [phase checklist](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.
+Keep other formats and chips on the CPU until the same checks have passed for them. The GPU rows have run only under the Android shell user, not inside an app. The [phase checklist](https://github.com/kishore-bot/ML2-Engine/blob/585ed7b/PHASES.md#phase-66--custom-adreno-compute-runtime) tracks the remaining work.

@@ -150,17 +150,44 @@ impl Model {
             let token = PlacedToken::new(x, &matrices)?;
             let pack = since(started);
             let threads = self.pool.threads();
-            let chunk = Placed::chunk(g.rows, threads);
             gate[0].resize(g.rows, 0.);
-            self.pool.for_chunks(true, &mut gate[0], chunk, |i, y| {
-                let (first, count) = (i * chunk, y.len());
-                matrices[0].dot_one(&token, first, count, |j, value| y[j] = value)?;
-                if PREPARE_SILU {
-                    silu_row(y);
+            let mut gpu = self.reader.gpu.borrow_mut();
+            let shared = gpu.as_mut().and_then(|gpu| {
+                let (small, x) = super::gpu::small(&matrices, &token)?;
+                Some((gpu.begin([g, u], x)?, gpu, small, x))
+            });
+            let cut = shared.as_ref().map_or(g.rows, |s| s.0[0]);
+            let pool = &mut self.pool;
+            let mut run = |out: &mut [f32], start: usize| {
+                let chunk = Placed::chunk(out.len(), threads);
+                pool.for_chunks(true, out, chunk, |i, y| {
+                    let (first, count) = (start + i * chunk, y.len());
+                    matrices[0].dot_one(&token, first, count, |j, value| y[j] = value)?;
+                    if PREPARE_SILU {
+                        silu_row(y);
+                    }
+                    matrices[1]
+                        .dot_one(&token, first, count, |j, value| y[j] = finish(y[j], value))?;
+                    Ok(())
+                })
+            };
+            let (own, rest) = gate[0].split_at_mut(cut);
+            run(own, 0)?;
+            if let Some((cut, gpu, small, x)) = shared {
+                if let Some(scores) = gpu.finish(small, [g.rows, u.rows], cut, x) {
+                    let (left, right) = scores.split_at(rest.len());
+                    rest.copy_from_slice(left);
+                    if PREPARE_SILU {
+                        silu_row(rest);
+                    }
+                    for (y, &value) in rest.iter_mut().zip(right) {
+                        *y = finish(*y, value);
+                    }
+                } else {
+                    run(rest, cut[0])?;
                 }
-                matrices[1].dot_one(&token, first, count, |j, value| y[j] = finish(y[j], value))?;
-                Ok(())
-            })?;
+            }
+            drop(gpu);
             self.reader.record_job(&[g, u], started, pack, threads);
             if started.is_some() {
                 self.reader.timer.phases.fused_cpu_calls += 1;

@@ -117,6 +117,8 @@ macro_rules! request {
     }};
 }
 
+pub(super) mod rows;
+
 impl Driver for Kgsl {
     type Map = Mapping;
 
