@@ -4,8 +4,10 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 
 ## Unreleased
 
-- `ml2 hardware` prints the processor, GPU and memory that ML2 can see, as JSON and without a model.
+- `ml2 hardware` prints the processor, GPU and memory that ML2 can see, as JSON and without a model. The output has a `schema_version` and fixed names for the core placement and the GPU access state, so other programs can read it.
 - `ML2_PIN_WORKERS=1` is also accepted on more Snapdragon 7 and 8 chips, up to the 8 Elite Gen 6. It stays off by default, and the added chips are not measured. The GPU still helps only on the Adreno 732.
+- Core placement handles three rare cases correctly. Clock speeds are read only for cores that the calling thread may use, a core mask that does not take effect is put back, and the automatic choice and `ML2_PIN_WORKERS=1` use the same limit for a fast core. Speed and text are unchanged on the Xiaomi Pad 7.
+- GitHub checks the format, the lints and all tests for every pull request.
 
 ## 0.3.0 (2026-12-25)
 
