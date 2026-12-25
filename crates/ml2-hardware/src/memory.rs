@@ -1,5 +1,19 @@
 //! Give back the physical pages of a buffer that stays allocated.
 
+/// OS page size in bytes.
+pub fn page_size() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(page).ok().filter(|p| p.is_power_of_two())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
 /// Return the whole pages inside `data` to the system. They read as zero
 /// afterwards. Bytes that share a page with other data keep their value.
 /// Returns the bytes given back, 0 where the platform cannot do it.
@@ -8,9 +22,7 @@
 pub fn return_pages(data: &mut [u8]) -> usize {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let Some(page) = usize::try_from(page).ok().filter(|p| p.is_power_of_two()) else {
+        let Some(page) = page_size() else {
             return 0;
         };
         let start = data.as_ptr() as usize;

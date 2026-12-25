@@ -13,14 +13,8 @@ pub fn generate(path: &Path, text: &str, limit: usize, verify: bool) -> Result<V
     }
     // Upload briefly overlaps two ~515 MiB arenas. Leave additional room
     // for the OS and fail closed when the phone cannot report availability.
-    let mem = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
-    let free = mem
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or("missing available memory")?;
-    if free < 1536 * 1024 {
+    let free = ml2_policy::available_memory().ok_or("missing available memory")?;
+    if free < 1536 * (1 << 20) {
         return Err("insufficient available memory for FP32 GPU experiment".into());
     }
     let start = Instant::now();

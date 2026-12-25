@@ -1,4 +1,4 @@
-# Builds the Android ARM64 release files. Started by hand. It signs and publishes nothing.
+# Builds the Android ARM64 release files and runs the unit tests. Started by hand. It signs and publishes nothing.
 name: Android build
 
 on: workflow_dispatch
@@ -7,6 +7,17 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the unit tests with Rust 1.100
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 test --workspace --locked
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

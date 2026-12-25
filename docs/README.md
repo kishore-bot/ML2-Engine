@@ -32,6 +32,7 @@ Start with the [user guide](GUIDE.md) if you are new to ML2.
 | Document | Read it for |
 |---|---|
 | [Adreno runtime](ADRENO_RUNTIME.md) | The direct GPU access experiment on Adreno chips and its device results |
+| [Snapdragon 7 and 8](SNAPDRAGON_7_AND_8.md) | CPU, Adreno, and DRAM inventory, ML2 execution support, and the hardware probe |
 | [SmolLM2 on Adreno](ADRENO_SMOL.md) | Running the full SmolLM2 135M graph on the Adreno 810 and 732 GPUs |
 | [Hexagon evidence bundle](HTP_BUNDLE.md) | The offline auditor for Hexagon runs, which needs no device |
 | [Hexagon runner](../native/hexagon/README.md) | The Android runner for precompiled QNN graphs on the Hexagon processor |

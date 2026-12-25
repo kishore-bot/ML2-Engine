@@ -1,5 +1,6 @@
 mod bandwidth;
 mod frames;
+mod hardware;
 mod profile;
 mod routing;
 use ml2_runtime::{Config, Input, Session};
@@ -14,8 +15,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|a| a == "bandwidth") {
         return bandwidth::run(&args[1..]);
     }
+    if args.first().is_some_and(|a| a == "hardware") {
+        if args.len() != 1 {
+            return Err("usage: ml2 hardware".into());
+        }
+        return hardware::run();
+    }
     if !(3..=6).contains(&args.len()) {
-        return Err("usage: ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]".into());
+        return Err(
+            "usage: ml2 hardware | ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]"
+                .into(),
+        );
     }
     if args[2] == "@stdin" {
         use std::io::Read;

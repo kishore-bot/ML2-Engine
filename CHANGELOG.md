@@ -2,6 +2,11 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- `ml2 hardware` prints the processor, GPU and memory that ML2 can see, as JSON and without a model.
+- `ML2_PIN_WORKERS=1` is also accepted on more Snapdragon 7 and 8 chips, up to the 8 Elite Gen 6. It stays off by default, and the added chips are not measured. The GPU still helps only on the Adreno 732.
+
 ## 0.3.0 (2026-12-25)
 
 - Q4_K and Q6_K prompts split the weights of eight rows once for all tokens of a batch, instead of once per four tokens. Scores have the same bits. On the Xiaomi Pad 7 (4 threads, 1,011-token prompt, medians of three alternating runs) the first token of an LFM2 700M Q4_K_M file comes after 2.54 s instead of 2.99 s in 0.2.1.

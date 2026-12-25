@@ -10,6 +10,8 @@ serde_json = "1"
 sha2 = "0.11"
 ml2-runtime = { path = "../../crates/ml2-runtime" }
 ml2-hardware = { path = "../../crates/ml2-hardware" }
+ml2-compute = { path = "../../crates/ml2-compute" }
+ml2-policy = { path = "../../crates/ml2-policy" }
 
 [features]
 ablation = ["ml2-runtime/ablation"]

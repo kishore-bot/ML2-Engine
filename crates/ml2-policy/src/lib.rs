@@ -121,23 +121,41 @@ impl Governor {
     }
 }
 
-/// Linux MemAvailable is an estimate, not an allocation guarantee.
-pub fn available_memory() -> Option<u64> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemMemory {
+    /// Usable RAM reported by the kernel.
+    pub total_bytes: Option<u64>,
+    /// The kernel's estimate of RAM available for new work.
+    pub available_bytes: Option<u64>,
+}
+
+/// A snapshot of Linux or Android RAM from /proc/meminfo.
+pub fn system_memory() -> SystemMemory {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        parse_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .map_or_else(SystemMemory::default, |text| SystemMemory {
+                total_bytes: parse_memory_field(&text, "MemTotal:"),
+                available_bytes: parse_memory_field(&text, "MemAvailable:"),
+            })
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        None
+        SystemMemory::default()
     }
 }
 
+/// Linux MemAvailable is an estimate, not an allocation guarantee.
+pub fn available_memory() -> Option<u64> {
+    system_memory().available_bytes
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn parse_available(text: &str) -> Option<u64> {
+fn parse_memory_field(text: &str, field: &str) -> Option<u64> {
     let mut parts = text
         .lines()
-        .find_map(|s| s.strip_prefix("MemAvailable:"))?
+        .find_map(|s| s.strip_prefix(field))?
         .split_whitespace();
     let kib = parts.next()?.parse::<u64>().ok()?;
     if parts.next()? != "kB" || parts.next().is_some() {
@@ -200,14 +218,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_available_rejects_invalid_units_and_overflow() {
+    fn parse_memory_field_rejects_invalid_units_and_overflow() {
         assert_eq!(
-            parse_available("MemFree: 50 kB\nMemAvailable: 4 kB"),
+            parse_memory_field("MemFree: 50 kB\nMemAvailable: 4 kB", "MemAvailable:"),
             Some(4096)
         );
-        assert_eq!(parse_available("MemAvailable: 8 MB"), None);
         assert_eq!(
-            parse_available("MemAvailable: 18446744073709551615 kB"),
+            parse_memory_field("MemTotal: 8 kB\nMemAvailable: 4 kB", "MemTotal:"),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_memory_field("MemAvailable: 8 MB", "MemAvailable:"),
+            None
+        );
+        assert_eq!(
+            parse_memory_field("MemAvailable: 18446744073709551615 kB", "MemAvailable:"),
             None
         );
     }

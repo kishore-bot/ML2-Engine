@@ -1,20 +1,19 @@
 //! Fixed KGSL diagnostics for known chips. No caller-supplied command buffers.
-use super::{Identity, ShaderCheck, Stage, Submission, SubmissionError};
+use super::{
+    ADRENO_732, Identity, KGSL_COMPATIBILITY, ShaderCheck, Stage, Submission, SubmissionError,
+};
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 #[allow(unsafe_code)]
 mod android;
 mod rows;
 mod shader;
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-pub(super) use android::{check, rows::Rows};
 #[cfg(all(feature = "smol", target_os = "android", target_arch = "aarch64"))]
 pub(crate) use android::resident::run_smol;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(super) use android::{check, rows::Rows};
 
 type Result<T> = std::result::Result<T, SubmissionError>;
 const ADRENO_810: u32 = 0x4401_0000;
-// Mesa lists this ID as a second generation A7xx part, FD735. The driver
-// calls it Adreno 732.
-const ADRENO_732: u32 = 0x4303_0b00;
 const READ_ONLY: u32 = 1 << 24;
 const GUARD: u32 = 0xa55a_9669;
 const MARKER: u32 = 0x324c_4d21;
@@ -46,7 +45,7 @@ fn admit(identity: Identity) -> Result<(u32, Generation)> {
         .compatibility
         .map_err(|e| error(Stage::Identity, e))?;
     match generation(info.chip_id) {
-        Some(generation) if version[..2] == [3, 14] => Ok((info.chip_id, generation)),
+        Some(generation) if version[..2] == KGSL_COMPATIBILITY => Ok((info.chip_id, generation)),
         _ => Err(error(Stage::Identity, 0)),
     }
 }
