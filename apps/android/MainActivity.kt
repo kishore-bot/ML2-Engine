@@ -192,14 +192,12 @@ class MainActivity : Activity() {
 
     /** Waits for the next event. Closing the screen cancels the work in progress. */
     private fun next(session: Ml2Model): Event {
-        while (true) {
+        while (!closing) {
             session.awaitEvent(waitMs)?.let { return it }
-            if (closing) {
-                session.close()
-                model = null
-                return Event.Cancelled(0, 0)
-            }
         }
+        session.close()
+        model = null
+        return Event.Cancelled(0, 0)
     }
 
     private fun guarded(work: () -> Unit) = try {

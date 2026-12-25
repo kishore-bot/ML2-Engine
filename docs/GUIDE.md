@@ -4,7 +4,7 @@ This guide takes you from a first run to an app. It links to the detailed pages 
 
 ## What ML2 is
 
-ML2 runs GGUF language models on the CPU of an ARM64 Android device. It is written in Rust and needs no llama.cpp, GPU driver or vendor SDK. You can use it three ways:
+ML2 runs GGUF language models on an ARM64 Android device. The CPU does the work, and on the Snapdragon SM7675 the GPU helps with replies of Q8_0 models. It is written in Rust and needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it three ways:
 
 - **Command line program** (`ml2`), to try a model on a device.
 - **C interface** (`include/ml2.h`), for C and C++ apps.
@@ -39,7 +39,7 @@ Status of each model family. "Phone or tablet" means run on an Android device. "
 
 Gemma 3 vision models and the 27B model are refused with a message.
 
-Formats: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K and Q2_K. Q4_K_M files are the fastest case. The context limit is 8,192 tokens, and the engine uses the smaller of that and the model's own limit. A file that asks for something the engine does not implement is rejected with a message.
+Formats: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K and Q2_K. Q4_K_M, Q4_0 and Q8_0 files use the fastest code. The context limit is 8,192 tokens, and the engine uses the smaller of that and the model's own limit. A file that asks for something the engine does not implement is rejected with a message.
 
 ## Get a build
 

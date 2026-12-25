@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <a href="https://central.sonatype.com/artifact/io.github.kishore-bot/ml2"><img src="https://img.shields.io/badge/Maven%20Central-0.2.1-0369a1?style=for-the-badge&logo=apachemaven&logoColor=white" alt="Maven Central 0.2.1"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.1-2563eb?style=for-the-badge" alt="Version 0.2.1"></a>
+  <a href="https://central.sonatype.com/artifact/io.github.kishore-bot/ml2"><img src="https://img.shields.io/badge/Maven%20Central-0.3.0-0369a1?style=for-the-badge&logo=apachemaven&logoColor=white" alt="Maven Central 0.3.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-2563eb?style=for-the-badge" alt="Version 0.3.0"></a>
   <img src="https://img.shields.io/badge/Android-ARM64-15803d?style=for-the-badge&logo=android&logoColor=white" alt="Platform: Android ARM64">
   <img src="https://img.shields.io/badge/Rust-1.100%2B-c2410c?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.100 or later">
   <a href="docs/ANDROID_CONNECTOR.md"><img src="https://img.shields.io/badge/Kotlin-connector-7c3aed?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin connector"></a>
@@ -22,7 +22,7 @@
   <a href="CONTRIBUTING.md">🤝 Contributing</a>
 </p>
 
-ML2 runs GGUF models on the CPU of an Android phone or tablet. It needs no llama.cpp, GPU driver or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
+ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 the GPU helps with replies of Q8_0 models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
 <p align="center">
   <img src="docs/assets/stats.svg" alt="29.0 tokens per second and 1.09 seconds to the first token with a 177-token prompt, 1.8 times the reply speed of llama.cpp with a 7,151-token prompt, 8K tokens of context" width="100%">
@@ -34,6 +34,7 @@ ML2 runs GGUF models on the CPU of an Android phone or tablet. It needs no llama
 | | |
 |---|---|
 | ⚡ **Fast on ARM** | Own kernels for I8MM, dot product and FP16, chosen at run time from what the processor supports. |
+| 🎮 **GPU help** | On the Adreno 732 the GPU does part of each Q8_0 reply beside the processor, with the same text. |
 | 🪶 **Small in memory** | Weights are rearranged in place, so there is no second copy. |
 | 🔥 **Aware of the device** | The thread count follows heat and free memory. |
 | 🔮 **Faster repeated text** | The engine guesses ahead from earlier text and checks every guess, so the reply stays the same. |
@@ -60,14 +61,26 @@ The first token of the reply also arrives sooner:
 
 This is one tablet. A partial comparison on a Nothing Phone (3a) Pro (SM7635) is also in the benchmarks: there ML2 led on the 881- and 3,521-token prompts and was about equal on the 177-token prompt. See [all results, caveats and the method](docs/BENCHMARKS.md).
 
+### Q8_0 replies with the GPU
+
+New in 0.3.0. On the same tablet the GPU works out part of each token while the processor does the rest. The text is the same.
+
+| Q8_0 model | Processor only | Processor and GPU |
+|---|---:|---:|
+| LFM2 700M | 43.5 tok/s | **61.5 tok/s** |
+| Qwen3 0.6B | 45.4 tok/s | **56.2 tok/s** |
+| Qwen3 1.7B | 18.2 tok/s | **23.1 tok/s** |
+
+Prompts of 781 to 889 tokens, replies of up to 128 tokens, 4 threads, medians of three runs. It also works inside an app: there LFM2 700M ran at 60.6 instead of 41.9 tok/s. The gain shrinks in longer replies, and reading the prompt is not faster. Battery use was not measured. `ML2_BACKEND=cpu` turns the GPU off.
+
 ## 🚀 Quick start
 
 You need an ARM64 device with Android 11 or later and a [supported](#-supported-models) GGUF file.
 
-**1. Get the program.** Download `ml2-0.2.1-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
+**1. Get the program.** Download `ml2-0.3.0-android-arm64-cli.tar.gz` from the [releases](../../releases/latest) and unpack it:
 
 ~~~sh
-tar xzf ml2-0.2.1-android-arm64-cli.tar.gz
+tar xzf ml2-0.3.0-android-arm64-cli.tar.gz
 ~~~
 
 <details>
@@ -98,16 +111,16 @@ The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]
 ## 📱 Use it in an app
 
 <p align="center">
-  <img src="docs/assets/install.svg" alt="One line to install, a 1.7 MB package, Android 11 or later on ARM64, with a Kotlin interface" width="100%">
+  <img src="docs/assets/install.svg" alt="One line to install, a 1.8 MB package, Android 11 or later on ARM64, with a Kotlin interface" width="100%">
 </p>
 
 **📦 Add ML2 from Maven Central** in `build.gradle.kts`:
 
 ~~~kotlin
-implementation("io.github.kishore-bot:ml2:0.2.1")
+implementation("io.github.kishore-bot:ml2:0.3.0")
 ~~~
 
-🧠 **Bring a model.** Your app supplies the GGUF file. Q4_K_M files are the fastest.<br>
+🧠 **Bring a model.** Your app supplies the GGUF file. Q4_K_M, Q4_0 and Q8_0 files use the fastest code.<br>
 💬 **Stream a reply.** Copy the [Kotlin example](docs/ANDROID_CONNECTOR.md#stream-one-generation).
 
 | Interface | Start here |
@@ -125,7 +138,7 @@ implementation("io.github.kishore-bot:ml2:0.2.1")
 | Run on a computer against llama.cpp | Llama 3.2 1B, Qwen 2.5 1.5B, Gemma 3 1B, LFM2-8B-A1B. Llama 3.2 1B matches llama.cpp byte for byte with repacking off; the others are within llama.cpp's own spread. Not yet run on a phone. |
 | Synthetic tests only | Llama 3.2 3B and Gemma 3 4B. Gemma 3 vision tensors and the 27B model are refused. |
 | Formats | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, Q3_K, Q2_K |
-| Fastest formats | Q4_K and Q6_K, as in Q4_K_M files |
+| Fastest formats | Q4_K and Q6_K (as in Q4_K_M files), Q4_0 and Q8_0 |
 | Context | Up to 8,192 tokens |
 
 The [guide](docs/GUIDE.md#supported-devices-and-models) has the status of each family.
