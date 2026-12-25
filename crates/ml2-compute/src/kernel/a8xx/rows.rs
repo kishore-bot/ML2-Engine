@@ -56,6 +56,8 @@ pub(crate) struct Shape {
     pub resume: bool,
     /// Writes scores, not sums for the next slice.
     pub last: bool,
+    /// Cycles after which an ALU instruction can read the result of another.
+    pub lag: usize,
 }
 
 /// Blocks of one program. A wider matrix runs in slices that continue from the
@@ -239,15 +241,15 @@ impl Batch {
         self.alu(ADD_F, acc, vh, z);
     }
 
-    /// Longest path first. An ALU result can be read three cycles later.
-    fn schedule(self, code: &mut Vec<u64>) {
+    /// Longest path first. An ALU result can be read `lag` cycles later.
+    fn schedule(self, lag: usize, code: &mut Vec<u64>) {
         let ops = self.0;
         let mut after: Vec<Vec<(usize, usize)>> = vec![vec![]; ops.len()];
         let mut height = vec![1usize; ops.len()];
         for (i, q) in ops.iter().enumerate() {
             for (j, p) in ops[..i].iter().enumerate() {
                 if q.reads.contains(&p.writes) {
-                    after[i].push((j, 3));
+                    after[i].push((j, lag));
                 } else if p.writes == q.writes || p.reads.contains(&q.writes) {
                     after[i].push((j, 1));
                 }
@@ -392,7 +394,7 @@ fn small(shape: Shape) -> Image {
             batch.float(f, v[0], false);
             batch.fused(ACC, f, d, c(fixed + SPLIT), w, v);
         }
-        batch.schedule(&mut code);
+        batch.schedule(shape.lag, &mut code);
     }
     code.extend([
         NON_ALU_DELAY,
@@ -477,7 +479,7 @@ mod tests {
             let most = max_blocks(format);
             assert!((most * block_len(format)).is_multiple_of(16));
             assert!(registers(format) <= 13);
-            for blocks in [1, 2, 3, most / 2, most] {
+            for (blocks, lag) in [(1, 3), (2, 4), (3, 3), (most / 2, 4), (most, 3), (most, 4)] {
                 let words = head_words(blocks) + block_len(format) * blocks;
                 assert!(words <= 1024 && head_words(blocks).is_multiple_of(16));
                 // Loads and stores name one of the first 256 constants.
@@ -488,6 +490,7 @@ mod tests {
                         blocks,
                         resume,
                         last,
+                        lag,
                     };
                     let head = Head {
                         weights: 1 << 40,

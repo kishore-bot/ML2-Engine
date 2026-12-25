@@ -110,7 +110,7 @@ pub(super) fn q4(shape: Shape) -> Image {
             batch.alu(ADD, r, ZERO, ZERO);
         }
     }
-    batch.schedule(&mut code);
+    batch.schedule(shape.lag, &mut code);
     code.push(NON_ALU_DELAY);
     if shape.resume {
         for i in 0..2 {
@@ -157,7 +157,7 @@ pub(super) fn q4(shape: Shape) -> Image {
                     batch.mad24(total, sum, scale, before);
                 }
             }
-            batch.schedule(&mut code);
+            batch.schedule(shape.lag, &mut code);
         }
         // The top bits of the scales of both rows are the low ones of their
         // minimums, and one byte holds the rest of both.
@@ -209,14 +209,14 @@ pub(super) fn q4(shape: Shape) -> Image {
             batch.fused(SCORE[i], va[3], va[4], split, wa, va);
             batch.fused(OFFSETS[i], vb[3], vb[4], split, wb, vb);
         }
-        batch.schedule(&mut code);
+        batch.schedule(shape.lag, &mut code);
     }
     if shape.last {
         let mut batch = Batch::default();
         for i in 0..2 {
             batch.alu(ADD_F, SCORE[i], SCORE[i], OFFSETS[i] | NEG);
         }
-        batch.schedule(&mut code);
+        batch.schedule(shape.lag, &mut code);
     }
     code.push(NON_ALU_DELAY);
     for i in 0..2 {
@@ -270,7 +270,7 @@ pub(super) fn q6(shape: Shape) -> Image {
     if !shape.resume {
         batch.alu(ADD, SCORE, ZERO, ZERO);
     }
-    batch.schedule(&mut code);
+    batch.schedule(shape.lag, &mut code);
     code.push(NON_ALU_DELAY);
     if shape.resume {
         code.push(load(WORD, 1, SCORE, (fixed + OUT) as u64, OFFSET, 0));
@@ -353,7 +353,7 @@ pub(super) fn q6(shape: Shape) -> Image {
                 batch.float(v[3], TOTAL, false);
                 batch.fused(SCORE, v[3], v[4], c(fixed + SPLIT), eight(BANK), v);
             }
-            batch.schedule(&mut code);
+            batch.schedule(shape.lag, &mut code);
         }
     }
     code.extend([
@@ -405,7 +405,7 @@ pub(super) fn q6_top(shape: Shape) -> Image {
     if !shape.resume {
         batch.alu(ADD, SCORE, ZERO, ZERO);
     }
-    batch.schedule(&mut code);
+    batch.schedule(shape.lag, &mut code);
     code.push(NON_ALU_DELAY);
     if shape.resume {
         code.push(load(WORD, 1, SCORE, (fixed + OUT) as u64, OFFSET, 0));
@@ -466,7 +466,7 @@ pub(super) fn q6_top(shape: Shape) -> Image {
                 batch.float(v[3], TOTAL[0], false);
                 batch.fused(SCORE, v[3], v[4], c(fixed + SPLIT), eight(BANK), v);
             }
-            batch.schedule(&mut code);
+            batch.schedule(shape.lag, &mut code);
         }
     }
     code.extend([

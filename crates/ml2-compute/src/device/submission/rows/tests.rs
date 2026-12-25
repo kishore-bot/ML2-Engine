@@ -29,7 +29,7 @@ fn a_token_waits_once_per_job_and_resumes_wide_matrices() {
         done: (5 << 32) + 256,
     };
     assert_eq!(launches(&jobs), 5);
-    let programs = Programs::new(&jobs);
+    let programs = Programs::new(&jobs, Generation::A7xx);
     let t = token(&jobs, &programs, at);
     assert!(t.commands.len() * 4 <= command_space(5));
     // The wide matrix may keep a second sum per row between its slices.
@@ -77,6 +77,7 @@ fn a_token_waits_once_per_job_and_resumes_wide_matrices() {
             blocks,
             resume,
             last,
+            lag: 3,
         });
         image.bytes().len()
     })
@@ -88,6 +89,7 @@ fn a_token_waits_once_per_job_and_resumes_wide_matrices() {
 /// Runs the commands of a token as the GPU would, on the instructions that the
 /// row programs use.
 struct Machine {
+    generation: Generation,
     memory: Vec<(u64, Vec<u8>)>,
     constants: Vec<u32>,
 }
@@ -119,6 +121,9 @@ impl Machine {
             match (registers, h >> 8 & 0x3ffff, h >> 16 & 127) {
                 (true, 0xa9b0, _) => program = wide(data[4], data[5]),
                 (true, 0xa9d4, _) => lanes = data[1],
+                (true, 0xab02 | 0xa9be | 0xa9c5, _) => {
+                    assert_eq!(self.generation, Generation::A7xx);
+                }
                 (false, _, 0x34) if data[0] & (1 << 14) != 0 => {
                     let slot = (data[0] & 0x3fff) as usize * 4;
                     for i in 0..(data[0] >> 22) as usize * 4 {
@@ -141,7 +146,11 @@ impl Machine {
         (r[0], r[192]) = (lane % 64, lane / 64);
         // Registers whose load no instruction has waited for.
         let mut loading = [false; 256];
-        let mut at = 0u64;
+        // First cycle in which an ALU instruction may read a register. Loads,
+        // stores and branches read it three cycles later.
+        let lag = self.generation.alu_lag();
+        let mut ready = [0usize; 256];
+        let (mut at, mut cycle) = (0u64, 0);
         loop {
             let code = self.bytes(program + 8 * at, 8);
             let w = u64::from_le_bytes(code.try_into().unwrap());
@@ -149,6 +158,8 @@ impl Machine {
             if bits(60, 1) == 1 {
                 loading = [false; 256];
             }
+            let kind = bits(61, 3);
+            let extra = if matches!(kind, 0 | 6) { 3 } else { 0 };
             let constants = &self.constants;
             let read = |v: usize| -> u32 {
                 match v {
@@ -156,6 +167,7 @@ impl Machine {
                     _ if v & 0x1000 != 0 => constants[v & 0x7ff],
                     _ => {
                         assert!(!loading[v & 255], "register read before its load");
+                        assert!(cycle >= ready[v & 255] + extra, "register read too early");
                         r[v & 255]
                     }
                 }
@@ -164,10 +176,10 @@ impl Machine {
                 |slot: usize| u64::from(constants[slot + 1]) << 32 | u64::from(constants[slot]);
             let float = f32::from_bits;
             at += 1;
-            match bits(61, 3) {
+            match kind {
                 0 => match bits(55, 4) {
-                    0 => {}
-                    1 if r[248] != 0 => at += bits(0, 32) as u64 - 1,
+                    0 => cycle += bits(40, 3),
+                    1 if read(248) != 0 => at += bits(0, 32) as u64 - 1,
                     1 => {}
                     6 => return,
                     _ => panic!("unknown control instruction"),
@@ -249,6 +261,10 @@ impl Machine {
                 }
                 _ => panic!("unknown instruction"),
             }
+            if matches!(kind, 1..=3) {
+                ready[bits(32, 8)] = cycle + lag;
+            }
+            cycle += 1;
         }
     }
 }
@@ -401,15 +417,19 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         .map(|(values, scale)| Activation::Small { values, scale });
     let of_k: Vec<_> = of_k.collect();
     let of_small: Vec<_> = of_small.collect();
-    for ((job, want), x) in [
+    let cases = [
         ((parts, want.concat()), &of_k),
         (q6_top, &of_k),
         ((vec![q8], q8_scores), &of_small),
         (q8_top, &of_small),
-    ] {
+    ];
+    for (((job, want), x), generation) in cases
+        .iter()
+        .flat_map(|case| [Generation::A7xx, Generation::A8xx].map(|g| (case, g)))
+    {
         let format = job[0].format;
-        let jobs = [job];
-        let programs = Programs::new(&jobs);
+        let jobs = [job.clone()];
+        let programs = Programs::new(&jobs, generation);
         let at = Place {
             weights: 1 << 32,
             code: 2 << 32,
@@ -420,7 +440,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         };
         let t = token(&jobs, &programs, at);
         let mut table = Vec::new();
-        for &block in x {
+        for &block in *x {
             block_words(format, block, &mut table);
         }
         let own = table.len();
@@ -428,6 +448,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         let mut code: Vec<u8> = vec![0; command_space(launches(&jobs))];
         code.extend(&programs.code);
         let mut machine = Machine {
+            generation,
             memory: vec![
                 (at.weights, weights.clone()),
                 (at.code, code),
@@ -445,7 +466,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
             assert_eq!(
                 got.to_bits(),
                 want.to_bits(),
-                "{format:?} {row}: {got} {want}"
+                "{generation:?} {format:?} {row}: {got} {want}"
             );
         }
     }

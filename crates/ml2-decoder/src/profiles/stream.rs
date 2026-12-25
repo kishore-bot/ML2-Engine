@@ -728,7 +728,11 @@ impl Reader {
         let mut estimates = std::mem::take(&mut self.head_scratch);
         estimates.resize(s.rows, 0.);
         let mut gpu = self.screen_gpu.take();
+        let started = std::time::Instant::now();
         let found = self.search(pool, s, x, &mut estimates, gpu.as_mut());
+        if let Some(gpu) = &mut gpu {
+            gpu.record(started.elapsed());
+        }
         self.screen_gpu = gpu;
         self.head_scratch = estimates;
         found
@@ -770,7 +774,7 @@ impl Reader {
         let (own, rest) = estimates.split_at_mut(cut);
         estimate(0, own)?;
         if let Some(gpu) = gpu.filter(|_| !rest.is_empty()) {
-            gpu.finish(rest, |out| estimate(cut, out))?;
+            gpu.finish(rest, |first, out| estimate(cut + first, out))?;
         }
         let exact = |row: usize| -> Result<f32, String> {
             packed
