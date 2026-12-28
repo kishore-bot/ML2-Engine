@@ -4,6 +4,14 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
+const val MAX_PREFIX_SLOTS = 4
+internal const val MAX_STOPS = 32
+internal const val MAX_STOP_BYTES = 256
+internal const val REQ_RAW_NO_SPECIAL = 1 shl 0
+internal const val REQ_NO_BOS = 1 shl 1
+internal const val REQ_LOGPROBS = 1 shl 2
+internal const val REQ_NO_SPEC = 1 shl 3
+
 /** Zero threads, context or batch selects the corresponding Rust runtime default. */
 data class ModelSettings(
     val threads: Int = 0,
@@ -22,6 +30,59 @@ data class DeviceCondition(val thermalStatus: Int? = null, val powerSaver: Boole
     init { require(thermalStatus == null || thermalStatus in 0..6) }
     internal val thermal get() = thermalStatus ?: -1
     internal val saver get() = if (powerSaver) 1 else 0
+}
+
+/** Sampling parameters for [Ml2Model.submit] with [RequestOptions] and [Ml2Model.submitTokens]. */
+data class SamplingParams(
+    val temperature: Float = 0f,
+    val topK: Int = 0,
+    val topP: Float = 1f,
+    val minP: Float = 0f,
+    val repeatPenalty: Float = 1f,
+    val repeatLastN: Int = 64,
+    val seed: Long = 0L
+) {
+    init {
+        require(temperature.isFinite() && temperature >= 0f)
+        require(topK >= 0)
+        require(topP.isFinite() && topP > 0f && topP <= 1f)
+        require(minP.isFinite() && minP >= 0f && minP <= 1f)
+        require(repeatPenalty.isFinite() && repeatPenalty > 0f)
+        require(repeatLastN >= 0)
+    }
+
+    internal fun floats() = floatArrayOf(temperature, topP, minP, repeatPenalty)
+    internal fun ints() = intArrayOf(topK, repeatLastN)
+}
+
+/** Per-request generation controls matching `ml2_request_v2`. */
+data class RequestOptions(
+    val parseSpecial: Boolean = true,
+    val addBos: Boolean = true,
+    val stopStrings: List<String> = emptyList(),
+    val grammar: String? = null,
+    val sampling: SamplingParams? = null,
+    val logprobs: Boolean = false,
+    val prefixSlot: Int = 0,
+    val noSpec: Boolean = false
+) {
+    init {
+        require(prefixSlot in 0 until MAX_PREFIX_SLOTS)
+        require(stopStrings.size <= MAX_STOPS)
+        for (stop in stopStrings) {
+            val len = stop.encodeToByteArray().size
+            require(len in 1..MAX_STOP_BYTES)
+        }
+    }
+}
+
+internal fun requestFlags(options: RequestOptions): Int {
+    var flags = 0
+    if (!options.parseSpecial) flags = flags or REQ_RAW_NO_SPECIAL
+    if (!options.addBos) flags = flags or REQ_NO_BOS
+    if (options.logprobs) flags = flags or REQ_LOGPROBS
+    if (options.noSpec) flags = flags or REQ_NO_SPEC
+    return flags
 }
 
 enum class Mode(internal val code: Int) { COMPLETE(0), CHAT(1) }
@@ -83,13 +144,57 @@ internal fun decodeProbe(info: IntArray, bytes: ByteArray): AdrenoProbe {
 
 sealed class Event(val id: Long) {
     class Ready(val sha256: String, val elapsedUs: Long) : Event(0)
-    class Text(id: Long, val text: String) : Event(id)
+    class Text @JvmOverloads constructor(
+        id: Long,
+        val text: String,
+        val tokenId: Int? = null,
+        val logprob: Float? = null
+    ) : Event(id)
     class Finished(id: Long, val generated: Int, val promptTokens: Int, val ended: Boolean,
                    val elapsedUs: Long, val firstTokenUs: Long?) : Event(id)
     class Cancelled(id: Long, val elapsedUs: Long) : Event(id)
     class Calibrated(id: Long, val splitDecode: Boolean, val multiToken: Boolean,
                      val compared: Int, val promptTokens: Int, val elapsedUs: Long) : Event(id)
     class Failed(id: Long, val message: String, val elapsedUs: Long) : Event(id)
+}
+
+internal fun decodeV2(
+    info: LongArray,
+    bytes: ByteArray,
+    decoder: Utf8Stream
+): Pair<Event?, Event.Finished?> {
+    val id = info[0]
+    val length = info[2].toInt()
+    val elapsed = info[6]
+    return when (info[1].toInt()) {
+        1 -> Event.Ready(bytes.decodeToString(0, length), elapsed) to null
+        2 -> {
+            val hasLogprob = info[9] != 0L
+            val tokenId = if (hasLogprob) info[8].toInt() else null
+            val logprob = if (hasLogprob) Float.fromBits(info[10].toInt()) else null
+            val chunk = decoder.push(bytes, length)
+            val event = if (chunk.isNotEmpty() || hasLogprob) {
+                Event.Text(id, chunk, tokenId, logprob)
+            } else null
+            event to null
+        }
+        3 -> {
+            val terminal = Event.Finished(
+                id, info[3].toInt(), info[4].toInt(), info[5] == 1L,
+                elapsed, info[7].takeIf { it > 0 }
+            )
+            val tail = decoder.push(bytes, 0, true)
+            if (tail.isEmpty()) terminal to null
+            else Event.Text(id, tail) to terminal
+        }
+        4 -> Event.Cancelled(id, elapsed) to null
+        5 -> Event.Failed(id, bytes.decodeToString(0, length), elapsed) to null
+        6 -> Event.Calibrated(
+            id, bytes[0] != 0.toByte(), bytes[1] != 0.toByte(),
+            info[3].toInt(), info[4].toInt(), elapsed
+        ) to null
+        else -> error("Unknown ML2 event")
+    }
 }
 
 private object Native {
@@ -102,13 +207,47 @@ private object Native {
     external fun setCondition(handle: Long, thermal: Int, saver: Int): Int
     external fun preparePrefix(handle: Long, id: Long, mode: Int, text: ByteArray,
                                path: ByteArray): Int
+    external fun preparePrefixV2(handle: Long, id: Long, mode: Int, slot: Int, text: ByteArray,
+                                 path: ByteArray): Int
     external fun setPrefixReuse(handle: Long, enabled: Boolean): Int
+    external fun setPrefixSlot(handle: Long, slot: Int): Int
+    external fun clearPrefixSlot(handle: Long, slot: Int): Int
     external fun conversation(handle: Long, id: Long, action: Int, limit: Int, text: ByteArray): Int
     external fun submit(handle: Long, id: Long, mode: Int, limit: Int, text: ByteArray): Int
+    external fun submitV2(
+        handle: Long,
+        id: Long,
+        mode: Int,
+        limit: Int,
+        prefixSlot: Int,
+        flags: Int,
+        text: ByteArray,
+        stops: Array<ByteArray>?,
+        grammar: ByteArray?,
+        samplingFloats: FloatArray?,
+        samplingInts: IntArray?,
+        seed: Long
+    ): Int
+    external fun submitTokens(
+        handle: Long,
+        id: Long,
+        limit: Int,
+        prefixSlot: Int,
+        flags: Int,
+        ids: IntArray,
+        stops: Array<ByteArray>?,
+        grammar: ByteArray?,
+        samplingFloats: FloatArray?,
+        samplingInts: IntArray?,
+        seed: Long
+    ): Int
     external fun poll(handle: Long, info: LongArray, payload: ByteArray): Int
+    external fun pollV2(handle: Long, info: LongArray, payload: ByteArray): Int
     external fun awaitEvent(handle: Long, timeoutMs: Int, info: LongArray, payload: ByteArray): Int
+    external fun awaitEventV2(handle: Long, timeoutMs: Int, info: LongArray, payload: ByteArray): Int
     external fun cancel(handle: Long, id: Long): Int
     external fun trim(handle: Long): Int
+    external fun trimLight(handle: Long): Int
     external fun close(handle: Long): Int
 }
 
@@ -140,7 +279,7 @@ private fun checkStatus(code: Int) {
 
 /** A single streaming session. Poll from one consumer and close off the UI thread. */
 class Ml2Model private constructor(private var handle: Long, val settings: ModelSettings) : AutoCloseable {
-    private val info = LongArray(8)
+    private val infoV2 = LongArray(11)
     private val bytes = ByteArray(4096)
     private var decoder = Utf8Stream()
     private var lastId = 0L
@@ -191,6 +330,57 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         return id
     }
 
+    /** Submit a completion or chat turn with full v2 request controls. */
+    @Synchronized fun submit(
+        prompt: String,
+        mode: Mode,
+        limit: Int,
+        options: RequestOptions
+    ): Long {
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        decoder = Utf8Stream()
+        val stops = if (options.stopStrings.isEmpty()) null
+        else Array(options.stopStrings.size) { options.stopStrings[it].encodeToByteArray() }
+        val sampling = options.sampling
+        checkStatus(
+            Native.submitV2(
+                handle, id, mode.code, limit, options.prefixSlot, requestFlags(options),
+                prompt.encodeToByteArray(), stops, options.grammar?.encodeToByteArray(),
+                sampling?.floats(), sampling?.ints(), sampling?.seed ?: 0L
+            )
+        )
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /** Submit pre-tokenized prompt IDs with full v2 request controls. */
+    @Synchronized fun submitTokens(
+        ids: IntArray,
+        limit: Int = settings.outputLimit,
+        options: RequestOptions = RequestOptions()
+    ): Long {
+        require(ids.isNotEmpty())
+        require(limit > 0)
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        decoder = Utf8Stream()
+        val stops = if (options.stopStrings.isEmpty()) null
+        else Array(options.stopStrings.size) { options.stopStrings[it].encodeToByteArray() }
+        val sampling = options.sampling
+        checkStatus(
+            Native.submitTokens(
+                handle, id, limit, options.prefixSlot, requestFlags(options),
+                ids, stops, options.grammar?.encodeToByteArray(),
+                sampling?.floats(), sampling?.ints(), sampling?.seed ?: 0L
+            )
+        )
+        lastId = id
+        ready = false
+        return id
+    }
+
     /** Opt-in and slow: reruns the prompt many times. Ends with Event.Calibrated. */
     @Synchronized fun calibrate(prompt: String, mode: Mode = Mode.COMPLETE, limit: Int = 8): Long {
         check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
@@ -212,6 +402,27 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         val id = lastId + 1
         checkStatus(Native.preparePrefix(handle, id, mode.code, shared.encodeToByteArray(),
                                          path.encodeToByteArray()))
+        lastId = id
+        ready = false
+        return id
+    }
+
+    /** Like [preparePrefix], storing the resulting state into in-memory [slot]. */
+    @Synchronized fun preparePrefix(
+        shared: String,
+        path: String,
+        slot: Int,
+        mode: Mode = Mode.CHAT
+    ): Long {
+        require(slot in 0 until MAX_PREFIX_SLOTS)
+        check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
+        val id = lastId + 1
+        checkStatus(
+            Native.preparePrefixV2(
+                handle, id, mode.code, slot,
+                shared.encodeToByteArray(), path.encodeToByteArray()
+            )
+        )
         lastId = id
         ready = false
         return id
@@ -253,11 +464,23 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
     @Synchronized fun setPrefixReuse(enabled: Boolean) =
         checkStatus(Native.setPrefixReuse(handle, enabled))
 
+    /** Select the default in-memory prefix slot (`0 until MAX_PREFIX_SLOTS`). */
+    @Synchronized fun setPrefixSlot(slot: Int) {
+        require(slot in 0 until MAX_PREFIX_SLOTS)
+        checkStatus(Native.setPrefixSlot(handle, slot))
+    }
+
+    /** Discard saved state in one in-memory prefix slot (`0 until MAX_PREFIX_SLOTS`). */
+    @Synchronized fun clearPrefixSlot(slot: Int) {
+        require(slot in 0 until MAX_PREFIX_SLOTS)
+        checkStatus(Native.clearPrefixSlot(handle, slot))
+    }
+
     /** Nonblocking. Null means no complete text or lifecycle event is available yet. */
     @Synchronized fun poll(): Event? {
         check(handle != 0L) { "ML2 session closed" }
         takeTrailing()?.let { return it }
-        return decode(Native.poll(handle, info, bytes))
+        return decode(Native.pollV2(handle, infoV2, bytes))
     }
 
     /**
@@ -271,7 +494,7 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
             takeTrailing()?.let { return it }
             handle
         }
-        val code = Native.awaitEvent(h, timeoutMs.coerceAtLeast(0), info, bytes)
+        val code = Native.awaitEventV2(h, timeoutMs.coerceAtLeast(0), infoV2, bytes)
         return synchronized(this) { decode(code) }
     }
 
@@ -283,37 +506,25 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
     private fun decode(code: Int): Event? {
         if (code == 1) return null
         checkStatus(code)
-        val id = info[0]
+        val id = infoV2[0]
         check(id == lastId) { "Mismatched ML2 request ID" }
-        val length = info[2].toInt()
-        val elapsed = info[6]
-        return when (info[1].toInt()) {
-            1 -> Event.Ready(bytes.decodeToString(0, length), elapsed).also { ready = true }
-            2 -> decoder.push(bytes, length).takeIf { it.isNotEmpty() }?.let { Event.Text(id, it) }
-            3 -> {
-                val terminal = Event.Finished(id, info[3].toInt(), info[4].toInt(), info[5] == 1L,
-                                              elapsed, info[7].takeIf { it > 0 })
-                val tail = decoder.push(bytes, 0, true)
-                if (tail.isEmpty()) {
-                    ready = true
-                    terminal
-                } else {
-                    trailing = terminal
-                    Event.Text(id, tail)
-                }
-            }
-            4 -> Event.Cancelled(id, elapsed).also { ready = id != 0L }
-            5 -> Event.Failed(id, bytes.decodeToString(0, length), elapsed).also { ready = id != 0L }
-            6 -> Event.Calibrated(id, bytes[0] != 0.toByte(), bytes[1] != 0.toByte(),
-                                  info[3].toInt(), info[4].toInt(), elapsed).also { ready = true }
-            else -> error("Unknown ML2 event")
+        val (event, nextTrailing) = decodeV2(infoV2, bytes, decoder)
+        trailing = nextTrailing
+        when (event) {
+            is Event.Ready, is Event.Finished, is Event.Calibrated -> ready = true
+            is Event.Cancelled, is Event.Failed -> ready = id != 0L
+            else -> Unit
         }
+        return event
     }
 
     /** Cancel load ID 0 or an active generation. Drain to its terminal event before retry. */
     @Synchronized fun cancel(id: Long) = checkStatus(Native.cancel(handle, id))
 
     @Synchronized fun trim() = checkStatus(Native.trim(handle))
+
+    /** Release auxiliary caches and saved prefixes while keeping resident layer weights in RAM. */
+    @Synchronized fun trimLight() = checkStatus(Native.trimLight(handle))
 
     @Synchronized override fun close() {
         if (handle != 0L) {

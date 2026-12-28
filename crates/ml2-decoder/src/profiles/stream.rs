@@ -252,6 +252,26 @@ pub(super) struct Reader {
     pub prefetched: usize,
 }
 impl Reader {
+    pub(super) fn is_placed(&self) -> bool {
+        self.placed
+    }
+    pub(super) fn placed_bytes(&self) -> usize {
+        if self.placed {
+            self.holes.iter().map(|&(a, b)| b - a).sum()
+        } else {
+            0
+        }
+    }
+    /// Drop secondary caches while keeping resident layer weights in RAM.
+    /// If non-placed panels are the sole copy of released matrices, they
+    /// must stay so `resident` remains usable.
+    pub(super) fn trim_light(&mut self) {
+        self.drop_screen();
+        self.partial.clear();
+        if self.placed || self.holes.is_empty() {
+            self.panels.clear();
+        }
+    }
     pub(super) fn discard_resident(&mut self) {
         *self.gpu.get_mut() = None;
         self.panels.clear();
@@ -986,20 +1006,57 @@ impl Reader {
         s: Span,
         xs: &[Vec<f32>],
     ) -> Result<Vec<(f32, usize)>, String> {
+        let best_row = |row: &[f32]| {
+            let mut best = (f32::NEG_INFINITY, 0);
+            for (i, &score) in row.iter().enumerate() {
+                if score.is_nan() || score > best.0 {
+                    best = (score, i);
+                }
+            }
+            best
+        };
+        let can_screen = self.capture.is_none()
+            && quant::head_screen_enabled()
+            && !self.ggml_repack
+            && matches!(s.kind, Kind::Q6K | Kind::Q8_0)
+            && s.rows >= SCREEN_ROWS
+            && !xs.is_empty()
+            && xs.iter().all(|row| row.len() == s.cols)
+            && self.screen.as_ref().is_some_and(|&(at, _)| at == s.start);
+        if can_screen {
+            let mut results = vec![None; xs.len()];
+            let mut missed = Vec::new();
+            for (i, row) in xs.iter().enumerate() {
+                let started = self.timer.start();
+                let waited = self.timer.phases.read_wait;
+                if let Some(best) = self.through_screen(pool, s, row)? {
+                    if started.is_some() {
+                        self.record(
+                            s,
+                            since(started),
+                            Default::default(),
+                            waited,
+                            pool.threads(),
+                        );
+                    }
+                    results[i] = Some(best);
+                } else {
+                    missed.push(i);
+                }
+            }
+            if !missed.is_empty() {
+                let fallback_xs: Vec<Vec<f32>> = missed.iter().map(|&i| xs[i].clone()).collect();
+                let mut scores = vec![vec![0.; s.rows]; fallback_xs.len()];
+                self.project_batch(pool, s, &fallback_xs, &mut scores, |_, v| v)?;
+                for (idx, row) in missed.into_iter().zip(&scores) {
+                    results[idx] = Some(best_row(row));
+                }
+            }
+            return Ok(results.into_iter().map(Option::unwrap).collect());
+        }
         let mut scores = vec![vec![0.; s.rows]; xs.len()];
         self.project_batch(pool, s, xs, &mut scores, |_, v| v)?;
-        Ok(scores
-            .iter()
-            .map(|row| {
-                let mut best = (f32::NEG_INFINITY, 0);
-                for (i, &score) in row.iter().enumerate() {
-                    if score.is_nan() || score > best.0 {
-                        best = (score, i);
-                    }
-                }
-                best
-            })
-            .collect())
+        Ok(scores.iter().map(|row| best_row(row)).collect())
     }
     fn record(
         &mut self,

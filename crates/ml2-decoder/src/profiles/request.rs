@@ -23,6 +23,7 @@ pub struct RequestVocabulary {
     stops: Vec<usize>,
     template: Template,
     frame: Frame,
+    completion_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +41,9 @@ impl RequestVocabulary {
         self.tokenizer.bos()
     }
     pub fn chat_tokens(&self, user: &str) -> Result<Vec<usize>> {
+        if self.completion_only {
+            return Err("checkpoint has no verified instruction template".into());
+        }
         if user.contains('\0') {
             return Err("NUL in document".into());
         }
@@ -51,6 +55,9 @@ impl RequestVocabulary {
     /// Tokens for one user turn of a multi-turn transcript, ending at the
     /// generation prompt. `first` adds the beginning-of-sequence marker.
     pub fn turn_tokens(&self, user: &str, first: bool) -> Result<Vec<usize>> {
+        if self.completion_only {
+            return Err("checkpoint has no verified instruction template".into());
+        }
         if user.contains('\0') {
             return Err("NUL in document".into());
         }
@@ -61,6 +68,9 @@ impl RequestVocabulary {
 
     /// Tokens that close an assistant reply already held as token IDs.
     pub fn close_turn_tokens(&self) -> Result<Vec<usize>> {
+        if self.completion_only {
+            return Err("checkpoint has no verified instruction template".into());
+        }
         document::close_turn_ids(&self.tokenizer, self.frame)
     }
 
@@ -81,14 +91,41 @@ impl RequestVocabulary {
     }
 
     pub fn tokenize(&self, text: &str, limit: usize) -> Result<Vec<usize>> {
+        self.tokenize_with(text, limit, false, true)
+    }
+
+    pub fn tokenize_with(
+        &self,
+        text: &str,
+        limit: usize,
+        parse_special: bool,
+        add_bos: bool,
+    ) -> Result<Vec<usize>> {
         if text.is_empty() || text.len() > 1 << 20 {
             return Err("prompt must contain 1..1048576 bytes".into());
         }
-        let ids = self.tokenizer.encode_part_with_fallback(text, true, true)?;
+        let ids = if parse_special {
+            let parsed = self.tokenizer.encode_special_with_fallback(text, true)?;
+            if add_bos && let Some(bos) = self.tokenizer.bos() {
+                let mut ids = Vec::with_capacity(parsed.len() + 1);
+                ids.push(bos);
+                ids.extend(parsed);
+                ids
+            } else {
+                parsed
+            }
+        } else {
+            self.tokenizer
+                .encode_part_with_fallback(text, add_bos, true)?
+        };
         if ids.is_empty() || ids.len() > limit {
             return Err("tokenized prompt is empty or exceeds the context budget".into());
         }
         Ok(ids)
+    }
+
+    pub fn raw_piece(&self, id: usize) -> Option<&[u8]> {
+        self.tokenizer.piece(id)
     }
 
     pub fn piece(&self, id: usize) -> Option<&[u8]> {
@@ -216,6 +253,27 @@ impl Model {
         Ok(())
     }
 
+    /// Whether this checkpoint has a verified instruction chat template.
+    pub fn has_chat_template(&self) -> bool {
+        self.instruct
+    }
+
+    /// Return the chat vocabulary when verified, or a completion-only
+    /// vocabulary whose `chat_tokens`, `turn_tokens`, and `close_turn_tokens`
+    /// return `"checkpoint has no verified instruction template"`.
+    pub fn request_vocabulary_or_completion(&self) -> Result<RequestVocabulary> {
+        if self.instruct {
+            return self.request_vocabulary();
+        }
+        Ok(RequestVocabulary {
+            tokenizer: Arc::clone(&self.tokenizer),
+            stops: vec![self.eos],
+            template: Template::Smol,
+            frame: Frame::ChatMl { system: false },
+            completion_only: true,
+        })
+    }
+
     /// Select the instruction template for each digest-pinned checkpoint.
     pub fn request_vocabulary(&self) -> Result<RequestVocabulary> {
         if !self.instruct {
@@ -236,6 +294,7 @@ impl Model {
                 stops: chat.stops.clone(),
                 template,
                 frame: chat.frame,
+                completion_only: false,
             });
         }
         let template = match self.arch.as_str() {
@@ -272,6 +331,7 @@ impl Model {
             stops,
             template,
             frame: Frame::ChatMl { system: false },
+            completion_only: false,
         })
     }
 
@@ -318,8 +378,24 @@ impl Model {
         self.reader.sync_release();
     }
 
+    /// Drop secondary caches (`screen`, `screen_gpu`, `panels`, and `partial`)
+    /// while keeping resident layer weights in RAM.
+    pub fn trim_light(&mut self) {
+        self.reader.trim_light();
+    }
+
     pub fn repacked_bytes(&self) -> usize {
         self.reader.panels.bytes()
+    }
+
+    /// Whether retained weights were repacked in place.
+    pub fn in_place_repacked(&self) -> bool {
+        self.reader.is_placed()
+    }
+
+    /// Total bytes of matrices repacked in place, or `0` when none are.
+    pub fn in_place_repacked_bytes(&self) -> usize {
+        self.reader.placed_bytes()
     }
 
     pub fn request_workspace(&self, context: usize, batch: usize) -> Result<u64> {

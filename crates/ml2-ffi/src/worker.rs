@@ -1,5 +1,5 @@
 use super::{
-    AGAIN, BUSY, BYTES, CALIBRATED, CANCELLED, CLOSED, ERROR, Event, FINISHED, INVALID, PIECE,
+    AGAIN, BUSY, BYTES, CALIBRATED, CANCELLED, CLOSED, ERROR, EventV2, FINISHED, INVALID, PIECE,
     READY,
 };
 use ml2_hardware::{
@@ -7,7 +7,9 @@ use ml2_hardware::{
     plan::{Device, Explicit, Hardware, Plan, choose_plan, read_battery},
     thermal::Monitor,
 };
-use ml2_runtime::{Config, Error, Input, Kernels, Metrics, Session};
+use ml2_runtime::{
+    Config, Error, Input, Kernels, MAX_PREFIX_SLOTS, Metrics, RequestOptions, Session, TokenEvent,
+};
 use std::{
     collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -118,9 +120,17 @@ mod tests {
 /// What a job does with its text.
 pub(super) enum Task {
     Generate,
+    GenerateV2(Box<RequestOptions>),
+    GenerateTokensV2 {
+        ids: Vec<i32>,
+        options: Box<RequestOptions>,
+    },
     Calibrate,
-    /// Keep the state of the text in the file of this name.
-    Prefix(String),
+    /// Keep the state of the text in the file of this name, optionally in `slot`.
+    Prefix {
+        slot: Option<usize>,
+        path: String,
+    },
     /// Multi-turn chat: start, end, or send one user turn.
     Chat(Chat),
 }
@@ -167,8 +177,8 @@ fn input(mode: u32, text: &str) -> Result<Input<'_>, Error> {
 }
 
 impl Calibrated {
-    fn event(&self, id: u64) -> Event {
-        let mut event = Event::new(id, CALIBRATED, &self.settings);
+    fn event(&self, id: u64) -> EventV2 {
+        let mut event = EventV2::new(id, CALIBRATED, &self.settings);
         event.generated = self.trials;
         event.prompt_tokens = self.prompt_tokens;
         event
@@ -257,9 +267,12 @@ struct State {
     id: u64,
     busy: bool,
     job: Option<Job>,
-    pieces: VecDeque<Event>,
-    terminal: Option<Event>,
+    pieces: VecDeque<EventV2>,
+    terminal: Option<EventV2>,
     trim: bool,
+    trim_light: bool,
+    clear_slots: u8,
+    active_slot: usize,
     condition: Option<HostCondition>,
     prefix_reuse: bool,
     failed: bool,
@@ -314,14 +327,14 @@ impl Shared {
         Ok(())
     }
 
-    pub fn poll(&self) -> Result<Event, i32> {
+    pub fn poll(&self) -> Result<EventV2, i32> {
         let mut s = self.lock();
         self.next_event(&mut s)
     }
 
     /// Like `poll`, but blocks up to `timeout` for an event. Returns AGAIN on
     /// timeout, and also when a cancel wakes the wait before any event.
-    pub fn wait(&self, timeout: Duration) -> Result<Event, i32> {
+    pub fn wait(&self, timeout: Duration) -> Result<EventV2, i32> {
         let mut s = self.lock();
         let wake = s.wakes;
         let deadline = Instant::now() + timeout;
@@ -345,7 +358,7 @@ impl Shared {
         }
     }
 
-    fn next_event(&self, s: &mut State) -> Result<Event, i32> {
+    fn next_event(&self, s: &mut State) -> Result<EventV2, i32> {
         if s.closed {
             return Err(CLOSED);
         }
@@ -371,7 +384,7 @@ impl Shared {
         self.cancel.store(true, Ordering::Relaxed);
         s.pieces.clear();
         if s.terminal.is_some() {
-            s.terminal = Some(Event::new(id, CANCELLED, &[]));
+            s.terminal = Some(EventV2::new(id, CANCELLED, &[]));
             s.failed |= id == 0;
         }
         s.wakes = s.wakes.wrapping_add(1);
@@ -386,6 +399,16 @@ impl Shared {
             return Err(CLOSED);
         }
         s.trim = true;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    pub fn trim_light(&self) -> Result<(), i32> {
+        let mut s = self.lock();
+        if s.closed || s.failed {
+            return Err(CLOSED);
+        }
+        s.trim_light = true;
         self.changed.notify_one();
         Ok(())
     }
@@ -408,6 +431,25 @@ impl Shared {
         Ok(())
     }
 
+    pub fn set_prefix_slot(&self, slot: usize) -> Result<(), i32> {
+        let mut s = self.lock();
+        if s.closed || s.failed {
+            return Err(CLOSED);
+        }
+        s.active_slot = slot;
+        Ok(())
+    }
+
+    pub fn clear_prefix_slot(&self, slot: usize) -> Result<(), i32> {
+        let mut s = self.lock();
+        if s.closed || s.failed {
+            return Err(CLOSED);
+        }
+        s.clear_slots |= 1u8 << slot;
+        self.changed.notify_one();
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         let mut s = self.lock();
         s.closed = true;
@@ -427,26 +469,59 @@ impl Shared {
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            s.pieces.push_back(Event::new(id, PIECE, chunk));
+            s.pieces.push_back(EventV2::new(id, PIECE, chunk));
             self.ready.notify_all();
         }
         true
     }
 
-    fn finish(&self, result: Result<Event, Error>, started: Instant, fatal: bool) {
+    pub(super) fn emit_v2(&self, id: u64, ev: TokenEvent<'_>) -> bool {
+        let mut first = true;
+        let mut chunks = ev.piece.chunks(BYTES);
+        loop {
+            let chunk = match chunks.next() {
+                Some(c) => c,
+                None if first && ev.logprob.is_some() => &[],
+                None => break,
+            };
+            let mut s = self
+                .changed
+                .wait_while(self.lock(), |s| {
+                    s.pieces.len() >= PIECES && !self.cancel.load(Ordering::Relaxed)
+                })
+                .unwrap_or_else(|p| p.into_inner());
+            if self.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mut event = EventV2::new(id, PIECE, chunk);
+            event.token_id = ev.id as u32;
+            if first {
+                if let Some(lp) = ev.logprob {
+                    event.logprob = lp;
+                    event.has_logprob = 1;
+                }
+                first = false;
+            }
+            s.pieces.push_back(event);
+            self.ready.notify_all();
+        }
+        true
+    }
+
+    fn finish(&self, result: Result<EventV2, Error>, started: Instant, fatal: bool) {
         let mut s = self.lock();
         if s.closed {
             return;
         }
         let mut event =
             if self.cancel.load(Ordering::Relaxed) || matches!(result, Err(Error::Cancelled)) {
-                Event::new(s.id, CANCELLED, &[])
+                EventV2::new(s.id, CANCELLED, &[])
             } else {
                 match result {
                     Ok(event) => event,
                     Err(e) => {
                         let msg = e.to_string();
-                        Event::new(
+                        EventV2::new(
                             s.id,
                             ERROR,
                             &msg.as_bytes()[..msg.floor_char_boundary(BYTES)],
@@ -492,7 +567,7 @@ impl Shared {
             Err(e) => return self.finish(Err(e), start, true),
         };
         self.finish(
-            Ok(Event::new(0, READY, session.model_hash().as_bytes())),
+            Ok(EventV2::new(0, READY, session.model_hash().as_bytes())),
             start,
             false,
         );
@@ -500,26 +575,52 @@ impl Shared {
             let mut s = self
                 .changed
                 .wait_while(self.lock(), |s| {
-                    !s.closed && !s.failed && !s.trim && s.job.is_none()
+                    !s.closed
+                        && !s.failed
+                        && !s.trim
+                        && !s.trim_light
+                        && s.clear_slots == 0
+                        && s.job.is_none()
                 })
                 .unwrap_or_else(|p| p.into_inner());
             if s.closed || s.failed {
                 return;
             }
             if std::mem::take(&mut s.trim) {
+                s.trim_light = false;
+                s.clear_slots = 0;
                 drop(s);
                 session.trim();
                 calibrated = None;
                 continue;
             }
+            if std::mem::take(&mut s.trim_light) {
+                s.clear_slots = 0;
+                drop(s);
+                session.trim_light();
+                calibrated = None;
+                continue;
+            }
+            if s.clear_slots != 0 {
+                let mask = std::mem::take(&mut s.clear_slots);
+                drop(s);
+                for slot in 0..MAX_PREFIX_SLOTS {
+                    if (mask & (1u8 << slot)) != 0 {
+                        let _ = session.clear_prefix_slot(slot);
+                    }
+                }
+                continue;
+            }
             let job = s.job.take().expect("ready job");
             let condition = s.condition;
-            s.prefix_reuse |= matches!(job.task, Task::Prefix(_));
+            s.prefix_reuse |= matches!(job.task, Task::Prefix { .. });
             let prefix_reuse = s.prefix_reuse;
+            let active_slot = s.active_slot;
             drop(s);
-            // An open conversation owns prefix reuse until it ends.
+            // An open conversation owns prefix reuse and slot until it ends.
             if !session.in_conversation() {
                 session.set_prefix_reuse(prefix_reuse);
+                let _ = session.select_prefix_slot(active_slot);
             }
             let begin = Instant::now();
             // Without a host condition the session keeps its own limits.
@@ -544,23 +645,41 @@ impl Shared {
                 }
                 Ok(n)
             });
-            let result = threads.and_then(|threads| match &job.task {
-                Task::Generate => self.generate(&mut session, job),
+            let result = threads.and_then(|threads| match job.task {
+                Task::Generate => {
+                    self.generate(&mut session, job.id, job.mode, job.limit, &job.text)
+                }
+                Task::GenerateV2(options) => self.generate_v2(
+                    &mut session,
+                    job.id,
+                    job.mode,
+                    job.limit,
+                    &job.text,
+                    &options,
+                ),
+                Task::GenerateTokensV2 { ids, options } => {
+                    self.generate_tokens_v2(&mut session, job.id, job.limit, &ids, &options)
+                }
                 Task::Chat(Chat::Begin) => {
                     session.begin_conversation();
-                    Ok(Event::new(job.id, FINISHED, &[]))
+                    Ok(EventV2::new(job.id, FINISHED, &[]))
                 }
                 Task::Chat(Chat::End) => {
                     session.end_conversation();
-                    Ok(Event::new(job.id, FINISHED, &[]))
+                    Ok(EventV2::new(job.id, FINISHED, &[]))
                 }
-                Task::Chat(Chat::Turn) => self.turn(&mut session, job),
-                Task::Prefix(path) => {
+                Task::Chat(Chat::Turn) => self.turn(&mut session, job.id, job.limit, &job.text),
+                Task::Prefix { slot, path } => {
                     let start = Instant::now();
-                    let path = std::path::Path::new(path);
+                    let path = std::path::Path::new(&path);
                     let input = input(job.mode, &job.text)?;
-                    let done = session.prepare_prefix(input, path, &self.cancel)?;
-                    let mut end = Event::new(job.id, FINISHED, &[]);
+                    let done = match slot {
+                        Some(slot) => {
+                            session.prepare_prefix_in_slot(slot, input, path, &self.cancel)?
+                        }
+                        None => session.prepare_prefix(input, path, &self.cancel)?,
+                    };
+                    let mut end = EventV2::new(job.id, FINISHED, &[]);
                     end.prompt_tokens = done.tokens as u32;
                     end.ended = u32::from(done.loaded);
                     end.elapsed_us = start.elapsed().as_micros() as u64;
@@ -580,7 +699,7 @@ impl Shared {
         session: &mut Session,
         job: Job,
         cache: &mut Option<Calibrated>,
-    ) -> Result<Event, Error> {
+    ) -> Result<EventV2, Error> {
         if let Some(c) = cache
             && (c.mode, c.limit) == (job.mode, job.limit)
             && c.text == job.text
@@ -608,24 +727,62 @@ impl Shared {
         Ok(event)
     }
 
-    fn generate(&self, session: &mut Session, job: Job) -> Result<Event, Error> {
-        let input = input(job.mode, &job.text)?;
-        let metrics = session.generate(input, job.limit, &self.cancel, |bytes| {
-            self.emit(job.id, bytes)
-        })?;
-        Ok(finished(job.id, &metrics))
+    fn generate(
+        &self,
+        session: &mut Session,
+        id: u64,
+        mode: u32,
+        limit: usize,
+        text: &str,
+    ) -> Result<EventV2, Error> {
+        let input = input(mode, text)?;
+        let metrics = session.generate(input, limit, &self.cancel, |bytes| self.emit(id, bytes))?;
+        Ok(finished(id, &metrics))
     }
 
-    fn turn(&self, session: &mut Session, job: Job) -> Result<Event, Error> {
-        let metrics = session.chat_turn(&job.text, job.limit, &self.cancel, |bytes| {
-            self.emit(job.id, bytes)
+    fn generate_v2(
+        &self,
+        session: &mut Session,
+        id: u64,
+        mode: u32,
+        limit: usize,
+        text: &str,
+        options: &RequestOptions,
+    ) -> Result<EventV2, Error> {
+        let input = input(mode, text)?;
+        let metrics = session.generate_with(input, limit, options, &self.cancel, |ev| {
+            self.emit_v2(id, ev)
         })?;
-        Ok(finished(job.id, &metrics))
+        Ok(finished(id, &metrics))
+    }
+
+    fn generate_tokens_v2(
+        &self,
+        session: &mut Session,
+        id: u64,
+        limit: usize,
+        ids: &[i32],
+        options: &RequestOptions,
+    ) -> Result<EventV2, Error> {
+        let metrics = session
+            .generate_tokens_with(ids, limit, options, &self.cancel, |ev| self.emit_v2(id, ev))?;
+        Ok(finished(id, &metrics))
+    }
+
+    fn turn(
+        &self,
+        session: &mut Session,
+        id: u64,
+        limit: usize,
+        text: &str,
+    ) -> Result<EventV2, Error> {
+        let metrics = session.chat_turn(text, limit, &self.cancel, |bytes| self.emit(id, bytes))?;
+        Ok(finished(id, &metrics))
     }
 }
 
-fn finished(id: u64, metrics: &Metrics) -> Event {
-    let mut end = Event::new(id, FINISHED, &[]);
+fn finished(id: u64, metrics: &Metrics) -> EventV2 {
+    let mut end = EventV2::new(id, FINISHED, &[]);
     end.generated = metrics.generated as u32;
     end.prompt_tokens = metrics.prompt_tokens as u32;
     end.ended = u32::from(metrics.ended);

@@ -9,9 +9,10 @@
 //! as in every other path of the two formats, so scores match `Packed32::dot`
 //! to the bit.
 //!
-//! Q4_0 rows stay packed in memory. A prompt expands eight of them once for all
-//! its token groups and runs the Q8_0 kernel on that copy. A single token splits
-//! the nibbles as it reads them, because it uses them only once.
+//! Q4_0 rows stay packed in memory and are unpacked in registers with exact
+//! `×16` integer scaling (matching `Packed32::dot` after `vcvtq_n_f32_s32::<4>`).
+//! Prompts score pairs of token groups simultaneously as `4×8` tiles so each
+//! weight load (and Q4_0 nibble unpack) is reused across four token pairs.
 use super::fill::Fill;
 use super::{Packed32, arm_reference};
 use crate::cpu::decode_half;
@@ -82,6 +83,7 @@ impl Wide4 {
     }
 
     /// The same rows as Q8_0 blocks.
+    #[cfg(test)]
     fn expand(&self) -> Wide8 {
         let mut w = [[[0; 8]; WIDE]; 4];
         for (h, half) in self.w.iter().enumerate() {
@@ -98,6 +100,7 @@ impl Wide4 {
 }
 
 impl Wide8 {
+    #[cfg(test)]
     const ZERO: Self = Self {
         d: [[0; 2]; WIDE],
         w: [[[0; 8]; WIDE]; 4],
@@ -230,6 +233,91 @@ fn reference_batch(groups: &[Wide8], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] 
     acc
 }
 
+/// Portable form of the 8x4 kernel for Q4_0.
+fn reference_batch4(groups: &[Wide4], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
+    let mut acc = [[0f32; TOKENS]; WIDE];
+    for (group, a) in groups.iter().zip(x) {
+        for (r, acc) in acc.iter_mut().enumerate() {
+            let d = decode_half(group.d[r]);
+            for (t, acc) in acc.iter_mut().enumerate() {
+                let mut total = 0i32;
+                for (h, half) in group.w.iter().enumerate() {
+                    let xl = &a.values[h][t / 2][8 * (t % 2)..][..8];
+                    let xh = &a.values[h + 2][t / 2][8 * (t % 2)..][..8];
+                    for (i, &b) in half[r].iter().enumerate() {
+                        let [low, high] = nibbles(b).map(i32::from);
+                        total += low * i32::from(xl[i] as i8) + high * i32::from(xh[i] as i8);
+                    }
+                }
+                *acc = (a.scale[t] * d).mul_add(total as f32, *acc);
+            }
+        }
+    }
+    acc
+}
+
+/// Portable form of the 4x8 kernel for Q8_0.
+fn reference_batch_4x8<const UPPER: bool>(
+    groups: &[Wide8],
+    x0: &[TokenBlock],
+    x1: &[TokenBlock],
+) -> [[f32; TOKENS * 2]; WIDE / 2] {
+    let row_base = if UPPER { WIDE / 2 } else { 0 };
+    let mut acc = [[0f32; TOKENS * 2]; WIDE / 2];
+    for ((group, a0), a1) in groups.iter().zip(x0).zip(x1) {
+        for (r, acc) in acc.iter_mut().enumerate() {
+            let row = row_base + r;
+            let d = decode_half(group.d[row]);
+            for (pair, a) in [a0, a1].into_iter().enumerate() {
+                for t in 0..TOKENS {
+                    let mut total = 0i32;
+                    for (w, x) in group.w.iter().zip(&a.values) {
+                        let x = &x[t / 2][8 * (t % 2)..][..8];
+                        for (&w, &x) in w[row].iter().zip(x) {
+                            total += i32::from(w as i8) * i32::from(x as i8);
+                        }
+                    }
+                    let dst = &mut acc[pair * TOKENS + t];
+                    *dst = (a.scale[t] * d).mul_add(total as f32, *dst);
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Portable form of the 4x8 kernel for Q4_0.
+fn reference_batch4_4x8<const UPPER: bool>(
+    groups: &[Wide4],
+    x0: &[TokenBlock],
+    x1: &[TokenBlock],
+) -> [[f32; TOKENS * 2]; WIDE / 2] {
+    let row_base = if UPPER { WIDE / 2 } else { 0 };
+    let mut acc = [[0f32; TOKENS * 2]; WIDE / 2];
+    for ((group, a0), a1) in groups.iter().zip(x0).zip(x1) {
+        for (r, acc) in acc.iter_mut().enumerate() {
+            let row = row_base + r;
+            let d = decode_half(group.d[row]);
+            for (pair, a) in [a0, a1].into_iter().enumerate() {
+                for t in 0..TOKENS {
+                    let mut total = 0i32;
+                    for (h, half) in group.w.iter().enumerate() {
+                        let xl = &a.values[h][t / 2][8 * (t % 2)..][..8];
+                        let xh = &a.values[h + 2][t / 2][8 * (t % 2)..][..8];
+                        for (i, &b) in half[row].iter().enumerate() {
+                            let [low, high] = nibbles(b).map(i32::from);
+                            total += low * i32::from(xl[i] as i8) + high * i32::from(xh[i] as i8);
+                        }
+                    }
+                    let dst = &mut acc[pair * TOKENS + t];
+                    *dst = (a.scale[t] * d).mul_add(total as f32, *dst);
+                }
+            }
+        }
+    }
+    acc
+}
+
 /// Portable form of the 8x1 kernel.
 fn reference_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
     let mut acc = [0f32; WIDE];
@@ -283,6 +371,41 @@ fn kernel_batch(groups: &[Wide8], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
     reference_batch(groups, x)
 }
 
+fn kernel_batch4(groups: &[Wide4], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if i8mm() {
+        // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
+        return unsafe { super::arm::q8::wide_batch4(groups, x) };
+    }
+    reference_batch4(groups, x)
+}
+
+fn kernel_batch_4x8<const UPPER: bool>(
+    groups: &[Wide8],
+    x0: &[TokenBlock],
+    x1: &[TokenBlock],
+) -> [[f32; TOKENS * 2]; WIDE / 2] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if i8mm() {
+        // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
+        return unsafe { super::arm::q8::wide_batch_4x8::<UPPER>(groups, x0, x1) };
+    }
+    reference_batch_4x8::<UPPER>(groups, x0, x1)
+}
+
+fn kernel_batch4_4x8<const UPPER: bool>(
+    groups: &[Wide4],
+    x0: &[TokenBlock],
+    x1: &[TokenBlock],
+) -> [[f32; TOKENS * 2]; WIDE / 2] {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if i8mm() {
+        // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
+        return unsafe { super::arm::q8::wide_batch4_4x8::<UPPER>(groups, x0, x1) };
+    }
+    reference_batch4_4x8::<UPPER>(groups, x0, x1)
+}
+
 fn kernel_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if i8mm() {
@@ -301,6 +424,7 @@ fn kernel_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; WIDE] {
     reference_one4(groups, x)
 }
 
+#[cfg(test)]
 fn expand(groups: &[Wide4], out: &mut [Wide8]) {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if i8mm() {
@@ -316,6 +440,15 @@ fn expand(groups: &[Wide4], out: &mut [Wide8]) {
 enum Groups<'a> {
     Eight(&'a [Wide8]),
     Four(&'a [Wide4]),
+}
+
+impl<'a> Groups<'a> {
+    fn slice(self, range: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::Eight(g) => Self::Eight(&g[range]),
+            Self::Four(g) => Self::Four(&g[range]),
+        }
+    }
 }
 
 /// Eight-row groups of a Q8_0 or Q4_0 matrix, repacked where it lies.
@@ -451,24 +584,68 @@ impl<'a> Ref32<'a> {
             "scalar_repack"
         };
         let end = first + count;
-        let mut expanded = match self.groups {
-            Groups::Eight(_) => Vec::new(),
-            Groups::Four(_) => vec![Wide8::ZERO; self.blocks],
+        let half = WIDE / 2;
+        let emit_pair = |consume: &mut dyn FnMut(usize, usize, &[f32]),
+                         g0: usize,
+                         x0: &Q8Tokens,
+                         g1: usize,
+                         x1: &Q8Tokens,
+                         row_base: usize,
+                         scores: &[[f32; TOKENS * 2]; WIDE / 2]|
+         -> Result<(), &'static str> {
+            for (r, row) in scores.iter().enumerate() {
+                let abs_row = row_base + r;
+                if abs_row < first || abs_row >= end {
+                    continue;
+                }
+                let s0 = &row[..x0.count];
+                if !s0.iter().all(|v| v.is_finite()) {
+                    return Err("nonfinite projection");
+                }
+                consume(abs_row - first, g0, s0);
+                let s1 = &row[TOKENS..TOKENS + x1.count];
+                if !s1.iter().all(|v| v.is_finite()) {
+                    return Err("nonfinite projection");
+                }
+                consume(abs_row - first, g1, s1);
+            }
+            Ok(())
         };
         // Row groups outside so one stays cached for every token group.
         for index in first / WIDE..end.div_ceil(WIDE) {
             let base = index * WIDE;
             let blocks = index * self.blocks..(index + 1) * self.blocks;
-            let groups = match self.groups {
-                Groups::Eight(groups) => &groups[blocks],
-                Groups::Four(groups) => {
-                    expand(&groups[blocks], &mut expanded);
-                    &expanded
+            let groups = self.groups.slice(blocks);
+            let need_lo = first < base + half;
+            let need_hi = end > base + half;
+            let (pairs, rem) = tokens.as_chunks::<2>();
+            for (p, [x0, x1]) in pairs.iter().enumerate() {
+                let (g0, g1) = (2 * p, 2 * p + 1);
+                crate::dispatch::record(self.kind(), path, WIDE, x0.count, self.stride);
+                crate::dispatch::record(self.kind(), path, WIDE, x1.count, self.stride);
+                if need_lo {
+                    let scores = match groups {
+                        Groups::Eight(g) => kernel_batch_4x8::<false>(g, x0.batch(), x1.batch()),
+                        Groups::Four(g) => kernel_batch4_4x8::<false>(g, x0.batch(), x1.batch()),
+                    };
+                    emit_pair(&mut consume, g0, x0, g1, x1, base, &scores)?;
                 }
-            };
-            for (g, x) in tokens.iter().enumerate() {
+                if need_hi {
+                    let scores = match groups {
+                        Groups::Eight(g) => kernel_batch_4x8::<true>(g, x0.batch(), x1.batch()),
+                        Groups::Four(g) => kernel_batch4_4x8::<true>(g, x0.batch(), x1.batch()),
+                    };
+                    emit_pair(&mut consume, g0, x0, g1, x1, base + half, &scores)?;
+                }
+            }
+            if let Some(x) = rem.first() {
+                let g = tokens.len() - 1;
                 crate::dispatch::record(self.kind(), path, WIDE, x.count, self.stride);
-                for (r, row) in kernel_batch(groups, x.batch()).iter().enumerate() {
+                let scores = match groups {
+                    Groups::Eight(g) => kernel_batch(g, x.batch()),
+                    Groups::Four(g) => kernel_batch4(g, x.batch()),
+                };
+                for (r, row) in scores.iter().enumerate() {
                     if base + r < first || base + r >= end {
                         continue;
                     }
@@ -544,7 +721,7 @@ mod tests {
             let mut placed = data.clone();
             Ref32::place(kind, &mut placed, stride, &mut Serial).unwrap();
             let matrix = Ref32::placed(kind, &placed, stride).unwrap();
-            let xs = tokens(7, blocks);
+            let xs = tokens(12, blocks);
             let want: Vec<Vec<u32>> = data
                 .chunks_exact(stride)
                 .map(|w| {
@@ -552,7 +729,7 @@ mod tests {
                     xs.iter().map(dot).collect()
                 })
                 .collect();
-            for (first, count) in [(0, rows), (0, 0), (3, rows - 3), (5, 2), (rows, 0)] {
+            for (first, count) in [(0, rows), (0, 0), (0, 3), (3, rows - 3), (5, 2), (rows, 0)] {
                 for n in 1..=xs.len() {
                     let groups: Vec<_> = xs[..n]
                         .chunks(TOKENS)
@@ -582,6 +759,7 @@ mod tests {
             }
             // The portable kernels, whatever this CPU runs above.
             let four = Q8Tokens::new(&xs[..4]).unwrap();
+            let next_four = Q8Tokens::new(&xs[4..8]).unwrap();
             let groups: Vec<Wide8> = match matrix.groups {
                 Groups::Eight(groups) => groups[..blocks].to_vec(),
                 Groups::Four(groups) => groups[..blocks].iter().map(Wide4::expand).collect(),
@@ -589,6 +767,23 @@ mod tests {
             let got = reference_batch(&groups, four.batch());
             for (row, want) in got.iter().zip(&want) {
                 assert_eq!(row.map(f32::to_bits), want[..4]);
+            }
+            let lo8 = reference_batch_4x8::<false>(&groups, four.batch(), next_four.batch());
+            let hi8 = reference_batch_4x8::<true>(&groups, four.batch(), next_four.batch());
+            for (row, want) in lo8.iter().chain(&hi8).zip(&want) {
+                assert_eq!(row.map(f32::to_bits), want[..8]);
+            }
+            if let Groups::Four(groups4) = matrix.groups {
+                let g4 = &groups4[..blocks];
+                let got4 = reference_batch4(g4, four.batch());
+                for (row, want) in got4.iter().zip(&want) {
+                    assert_eq!(row.map(f32::to_bits), want[..4]);
+                }
+                let lo4 = reference_batch4_4x8::<false>(g4, four.batch(), next_four.batch());
+                let hi4 = reference_batch4_4x8::<true>(g4, four.batch(), next_four.batch());
+                for (row, want) in lo4.iter().chain(&hi4).zip(&want) {
+                    assert_eq!(row.map(f32::to_bits), want[..8]);
+                }
             }
             let Form::One(one) = Q8Tokens::single(&xs[1]).unwrap().form else {
                 panic!()

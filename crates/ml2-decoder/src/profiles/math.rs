@@ -15,7 +15,7 @@ pub struct MathProfile {
     pub convolution: Duration,
     pub feed_forward: Duration,
     pub projection_macs: u64,
-    pub format_macs: [u64; 11],
+    pub format_macs: [u64; 15],
     pub attention_scores: u64,
     pub attention_macs: u64,
     pub skipped_scores: u64,
@@ -80,5 +80,40 @@ mod tests {
         }
         assert_eq!(p.attention_scores, 6_937_297_920);
         assert_eq!(p.attention_macs, 887_974_133_760);
+    }
+    #[test]
+    fn projection_records_every_gguf_kind() {
+        use ml_tensor::gguf::Kind;
+        let all = [
+            Kind::F32,
+            Kind::F16,
+            Kind::Q4_0,
+            Kind::Q5_0,
+            Kind::Q8_0,
+            Kind::Q4K,
+            Kind::Q5K,
+            Kind::Q6K,
+            Kind::IQ4XS,
+            Kind::IQ4NL,
+            Kind::Q4_1,
+            Kind::Q5_1,
+            Kind::Q2K,
+            Kind::Q3K,
+            Kind::BF16,
+        ];
+        let mut p = MathProfile::default();
+        for (i, kind) in all.into_iter().enumerate() {
+            assert_eq!(kind_index(kind), i);
+            let span = Span {
+                start: 0,
+                rows: 4,
+                cols: 8,
+                stride: 8,
+                kind,
+            };
+            p.projection(span, i + 1);
+            assert_eq!(p.format_macs[i], 32 * (i + 1) as u64);
+        }
+        assert_eq!(p.projection_macs, 32 * (15 * 16 / 2));
     }
 }

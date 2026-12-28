@@ -24,7 +24,7 @@ impl Policy {
         let backend = match env::var("ML2_BACKEND") {
             Ok(b) if matches!(b.as_str(), "cpu" | "adreno" | "htp" | "hexagon" | "auto") => b,
             Err(env::VarError::NotPresent) => "cpu".into(),
-            _ => return Err("ML2_BACKEND must be cpu, auto, htp or hexagon".into()),
+            _ => return Err("ML2_BACKEND must be cpu, auto, adreno, htp or hexagon".into()),
         };
         let gpu = flag("ML2_DISABLE_ADRENO")?;
         let htp = flag("ML2_DISABLE_HTP")?;

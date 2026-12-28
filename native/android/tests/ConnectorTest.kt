@@ -54,6 +54,85 @@ fun main(args: Array<String>) {
         AdrenoSubmission.Failed(SubmissionStage.READBACK, null))
     check(runCatching { decodeSubmission(intArrayOf(99, 0, 0, 0)) }.isFailure)
     check(runCatching { decodeSubmission(IntArray(4)) }.isFailure)
+    // SamplingParams defaults and range validation
+    val defaultSampling = SamplingParams()
+    check(defaultSampling.temperature == 0f && defaultSampling.topK == 0 && defaultSampling.topP == 1f)
+    check(defaultSampling.minP == 0f && defaultSampling.repeatPenalty == 1f && defaultSampling.repeatLastN == 64 && defaultSampling.seed == 0L)
+    check(defaultSampling.floats().contentEquals(floatArrayOf(0f, 1f, 0f, 1f)))
+    check(defaultSampling.ints().contentEquals(intArrayOf(0, 64)))
+    check(runCatching { SamplingParams(temperature = -0.1f) }.isFailure)
+    check(runCatching { SamplingParams(temperature = Float.NaN) }.isFailure)
+    check(runCatching { SamplingParams(temperature = Float.POSITIVE_INFINITY) }.isFailure)
+    check(runCatching { SamplingParams(topK = -1) }.isFailure)
+    check(runCatching { SamplingParams(topP = 0f) }.isFailure)
+    check(runCatching { SamplingParams(topP = 1.01f) }.isFailure)
+    check(runCatching { SamplingParams(topP = Float.NaN) }.isFailure)
+    check(runCatching { SamplingParams(minP = -0.01f) }.isFailure)
+    check(runCatching { SamplingParams(minP = 1.01f) }.isFailure)
+    check(runCatching { SamplingParams(repeatPenalty = 0f) }.isFailure)
+    check(runCatching { SamplingParams(repeatPenalty = Float.POSITIVE_INFINITY) }.isFailure)
+    check(runCatching { SamplingParams(repeatLastN = -1) }.isFailure)
+    // RequestOptions defaults and validation
+    val defaultOpts = RequestOptions()
+    check(defaultOpts.parseSpecial && defaultOpts.addBos && defaultOpts.stopStrings.isEmpty())
+    check(defaultOpts.grammar == null && defaultOpts.sampling == null && !defaultOpts.logprobs)
+    check(defaultOpts.prefixSlot == 0 && !defaultOpts.noSpec)
+    check(MAX_PREFIX_SLOTS == 4)
+    check(runCatching { RequestOptions(prefixSlot = -1) }.isFailure)
+    check(runCatching { RequestOptions(prefixSlot = MAX_PREFIX_SLOTS) }.isFailure)
+    check(runCatching { RequestOptions(stopStrings = listOf("")) }.isFailure)
+    check(runCatching { RequestOptions(stopStrings = List(33) { "x" }) }.isFailure)
+    check(runCatching { RequestOptions(stopStrings = listOf("a".repeat(257))) }.isFailure)
+    check(RequestOptions(stopStrings = List(32) { "x" }, prefixSlot = MAX_PREFIX_SLOTS - 1).stopStrings.size == 32)
+    // Request flag packing matching ML2_REQ_* in include/ml2.h
+    check(requestFlags(defaultOpts) == 0)
+    check(requestFlags(RequestOptions(parseSpecial = false)) == (1 shl 0))
+    check(requestFlags(RequestOptions(addBos = false)) == (1 shl 1))
+    check(requestFlags(RequestOptions(logprobs = true)) == (1 shl 2))
+    check(requestFlags(RequestOptions(noSpec = true)) == (1 shl 3))
+    check(requestFlags(RequestOptions(parseSpecial = false, addBos = false, logprobs = true, noSpec = true)) == 0b1111)
+    // Event.Text default and logprob fields
+    val plainText = Event.Text(1L, "hi")
+    check(plainText.id == 1L && plainText.text == "hi" && plainText.tokenId == null && plainText.logprob == null)
+    val lpText = Event.Text(2L, "hi", 42, -0.5f)
+    check(lpText.id == 2L && lpText.text == "hi" && lpText.tokenId == 42 && lpText.logprob == -0.5f)
+    // decodeV2 coverage
+    val payload = ByteArray(4096)
+    val hiBytes = "hi".encodeToByteArray()
+    hiBytes.copyInto(payload)
+    val (evNoLp, trNoLp) = decodeV2(
+        longArrayOf(7L, 2L, hiBytes.size.toLong(), 0L, 0L, 0L, 100L, 0L, 42L, 0L, 0L),
+        payload, Utf8Stream()
+    )
+    check(trNoLp == null && evNoLp is Event.Text && evNoLp.text == "hi" && evNoLp.tokenId == null && evNoLp.logprob == null)
+    val expectedLp = -1.25f
+    val (evLp, trLp) = decodeV2(
+        longArrayOf(7L, 2L, hiBytes.size.toLong(), 0L, 0L, 0L, 100L, 0L, 99L, 1L, expectedLp.toRawBits().toUInt().toLong()),
+        payload, Utf8Stream()
+    )
+    check(trLp == null && evLp is Event.Text && evLp.text == "hi" && evLp.tokenId == 99 && evLp.logprob == expectedLp)
+    payload[0] = 0xc3.toByte()
+    val (evPartialNoLp, _) = decodeV2(
+        longArrayOf(7L, 2L, 1L, 0L, 0L, 0L, 100L, 0L, 0L, 0L, 0L),
+        payload, Utf8Stream()
+    )
+    check(evPartialNoLp == null)
+    val partialStream = Utf8Stream()
+    val (evEmptyChunkLp, _) = decodeV2(
+        longArrayOf(7L, 2L, 1L, 0L, 0L, 0L, 100L, 0L, 77L, 1L, (-0.25f).toRawBits().toUInt().toLong()),
+        payload, partialStream
+    )
+    check(evEmptyChunkLp is Event.Text && evEmptyChunkLp.text == "" && evEmptyChunkLp.tokenId == 77 && evEmptyChunkLp.logprob == -0.25f)
+    val (evTail, trTail) = decodeV2(
+        longArrayOf(7L, 3L, 0L, 5L, 3L, 1L, 250L, 50L, 0L, 0L, 0L),
+        payload, partialStream
+    )
+    check(evTail is Event.Text && evTail.text == "" && trTail is Event.Finished && trTail.generated == 5 && trTail.promptTokens == 3 && trTail.ended && trTail.firstTokenUs == 50L)
+    val (evCleanFin, trCleanFin) = decodeV2(
+        longArrayOf(7L, 3L, 0L, 5L, 3L, 0L, 250L, 0L, 0L, 0L, 0L),
+        payload, Utf8Stream()
+    )
+    check(trCleanFin == null && evCleanFin is Event.Finished && !evCleanFin.ended && evCleanFin.firstTokenUs == null)
     if (args.isEmpty()) return
     check(Ml2Model.probeAdreno() == AdrenoProbe(AdrenoAccess.UNSUPPORTED_PLATFORM, null, null))
     check(Ml2Model.checkAdrenoSubmission() ==

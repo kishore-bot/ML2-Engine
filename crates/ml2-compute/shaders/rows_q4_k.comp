@@ -1,0 +1,103 @@
+#version 450
+
+// Portable Vulkan 1.1 compute shader for 8-row interleaved Q4_K (`Wide`).
+// Exact layout from crates/ml2-tensor/src/quant/q4_repack.rs:
+//   - Group size: 8 rows x 144 bytes/row = 1152 bytes = 288 uint words per 256-col block.
+//   - d[lane]:                  bytes   0..16   (words  0..4,   FP16 LE)
+//   - dmin[lane]:               bytes  16..32   (words  4..8,   FP16 LE)
+//   - scales[g][lane]:          bytes  32..96   (words  8..24,  low 6 bits = scale for group g, lane)
+//                                               top 2 bits of byte (32 + 8*lane + g) = min bits 0..2
+//   - mins[4][8]:               bytes  96..128  (words 24..32,  4-bit high part of min:
+//                                               at = 8*lane + g, byte 96 + (at & 31), shift 4*(at >> 5))
+//   - w[g][chunk][r_pair][0..8]: bytes 128..1152 (words 32..288, r_pair = lane & 3;
+//                                               low nibble -> lanes 0..4, high nibble -> lanes 4..8)
+// No vendor extensions required (Mali/Immortalis, PowerVR, Xclipse, Adreno).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights {
+    uint data[];
+} weights;
+
+layout(std430, set = 0, binding = 1) readonly buffer Activations {
+    float x[];
+} act;
+
+layout(std430, set = 0, binding = 2) writeonly buffer Output {
+    float out_data[];
+} result;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks;
+    uint weight_offset_words;
+    uint output_offset;
+} params;
+
+uint read_u8(uint base_word, uint byte_offset) {
+    uint word = weights.data[base_word + (byte_offset >> 2u)];
+    uint shift = (byte_offset & 3u) << 3u;
+    return (word >> shift) & 0xffu;
+}
+
+float read_f16_aligned(uint base_word, uint byte_offset) {
+    uint word = weights.data[base_word + (byte_offset >> 2u)];
+    uint shift = (byte_offset & 2u) << 3u;
+    return unpackHalf2x16(word >> shift).x;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint group = row >> 3u;
+    uint lane = row & 7u;
+    uint r_pair = lane & 3u;
+    uint nibble_shift = (lane >> 2u) << 2u;
+    uint group_word_base = params.weight_offset_words + group * params.blocks * 288u;
+
+    float acc = 0.0;
+    float offset_acc = 0.0;
+    for (uint b = 0u; b < params.blocks; ++b) {
+        uint base_word = group_word_base + b * 288u;
+        float d = read_f16_aligned(base_word, lane << 1u);
+        float dmin = read_f16_aligned(base_word, 16u + (lane << 1u));
+
+        float block_total = 0.0;
+        float block_min = 0.0;
+        for (uint g = 0u; g < 8u; ++g) {
+            uint sc = read_u8(base_word, 32u + g * 8u + lane) & 63u;
+            uint at = lane * 8u + g;
+            uint min_lo = read_u8(base_word, 32u + at) >> 6u;
+            uint min_hi = (read_u8(base_word, 96u + (at & 31u)) >> ((at >> 5u) << 2u)) & 15u;
+            uint mn = min_lo | (min_hi << 2u);
+
+            float g_sum = 0.0;
+            float x_sum = 0.0;
+            uint g_col_base = b * 256u + g * 32u;
+            for (uint chunk = 0u; chunk < 4u; ++chunk) {
+                for (uint w_idx = 0u; w_idx < 2u; ++w_idx) {
+                    uint packed = weights.data[base_word + 32u + (g * 4u + chunk) * 8u + r_pair * 2u + w_idx];
+                    uint col_base = g_col_base + chunk * 8u + w_idx * 4u;
+                    for (uint k = 0u; k < 4u; ++k) {
+                        uint byte_val = (packed >> (k << 3u)) & 0xffu;
+                        uint q = (byte_val >> nibble_shift) & 15u;
+                        float xv = act.x[col_base + k];
+                        g_sum = fma(float(q), xv, g_sum);
+                        x_sum += xv;
+                    }
+                }
+            }
+
+            block_total = fma(float(sc), g_sum, block_total);
+            block_min = fma(float(mn), x_sum, block_min);
+        }
+
+        acc = fma(d, block_total, acc);
+        offset_acc = fma(dmin, block_min, offset_acc);
+    }
+
+    result.out_data[params.output_offset + row] = acc - offset_acc;
+}
