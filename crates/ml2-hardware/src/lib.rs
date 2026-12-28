@@ -5,6 +5,7 @@ pub mod cpu_settings;
 pub mod hints;
 pub mod memory;
 pub mod plan;
+pub mod platforms;
 pub mod thermal;
 pub mod topology;
 

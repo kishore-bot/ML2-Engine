@@ -5,17 +5,70 @@ mod control;
 pub mod planning;
 pub mod profile;
 use profile::RequestProfile;
-pub mod trace;
-pub use planning::MemoryPolicy;
+pub mod grammar;
 pub mod sampling;
 pub mod speculate;
+pub mod stop;
+pub mod trace;
 pub mod tuning;
 pub use config::Config;
 use control::Control;
+pub use grammar::{Grammar, GrammarState};
 #[cfg(feature = "ablation")]
 pub use ml2_decoder::selected_ablation;
 use ml2_decoder::{CpuSelection, Model, PREFIX_PAGE, RequestVocabulary, SavedPrefix};
 pub use ml2_decoder::{LoadProfile, Phases, arm_isa, dispatch::KernelProfile};
+pub use planning::MemoryPolicy;
+pub use sampling::{Rng, SamplingParams};
+pub use stop::{StopMatcher, StopOutput};
+
+/// Number of independent in-memory prompt-prefix slots held by a `Session`.
+pub const MAX_PREFIX_SLOTS: usize = 4;
+
+/// Per-request controls for sampling, grammar, log-probabilities, stop strings,
+/// special-token parsing, and prefix slot selection.
+#[derive(Clone, Debug)]
+pub struct RequestOptions {
+    /// Parse control-token spellings (e.g. `<|im_start|>`, `<|im_end|>`) in raw completion prompts.
+    pub parse_special: bool,
+    /// Prepend the model's BOS token (when present) to raw completion prompts.
+    pub add_bos: bool,
+    /// Stop generation when any of these byte strings appears in visible output.
+    pub stop_strings: Vec<String>,
+    /// Optional GBNF grammar constraining generated tokens.
+    pub grammar: Option<Grammar>,
+    /// Sampling parameters (`temperature == 0.0` is exact greedy).
+    pub sampling: SamplingParams,
+    /// Compute per-token log-probability from raw unmasked logits.
+    pub logprobs: bool,
+    /// In-memory prefix cache slot (`0..MAX_PREFIX_SLOTS`).
+    pub prefix_slot: usize,
+    /// Disable prompt-lookup speculative decoding for this request.
+    pub no_spec: bool,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            parse_special: true,
+            add_bos: true,
+            stop_strings: Vec::new(),
+            grammar: None,
+            sampling: SamplingParams::default(),
+            logprobs: false,
+            prefix_slot: 0,
+            no_spec: false,
+        }
+    }
+}
+
+/// Token event emitted by `generate_with` and `generate_tokens_with`.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenEvent<'a> {
+    pub id: usize,
+    pub piece: &'a [u8],
+    pub logprob: Option<f32>,
+}
 use std::{
     fmt,
     path::Path,
@@ -133,10 +186,12 @@ pub struct Session {
     tuning: tuning::Cache,
     last_profile: Option<RequestProfile>,
     phase_threads: [usize; 2],
-    /// Opt-in: keep the last successful request's prompt state.
+    /// Opt-in: keep the last successful request's prompt state per slot.
     prefix_reuse: bool,
-    prefix: Option<SavedPrefix>,
+    prefixes: [Option<SavedPrefix>; MAX_PREFIX_SLOTS],
+    active_slot: usize,
     reused_tokens: usize,
+    last_stop_string: Option<usize>,
     conversation: Option<Conversation>,
     /// Prefix reuse setting before the conversation began.
     reuse_before_conversation: bool,
@@ -199,7 +254,7 @@ impl Session {
             cancel,
         )
         .map_err(load_error)?;
-        let vocab = model.request_vocabulary()?;
+        let vocab = model.request_vocabulary_or_completion()?;
         if config.context > model.request_context_limit() {
             return Err(Error::Invalid("context exceeds model limit"));
         }
@@ -218,8 +273,10 @@ impl Session {
                 ),
             ],
             prefix_reuse: false,
-            prefix: None,
+            prefixes: Default::default(),
+            active_slot: 0,
             reused_tokens: 0,
+            last_stop_string: None,
             conversation: None,
             reuse_before_conversation: false,
         })
@@ -274,8 +331,56 @@ impl Session {
     pub fn set_prefix_reuse(&mut self, enabled: bool) {
         self.prefix_reuse = enabled;
         if !enabled {
-            self.prefix = None;
+            self.clear_all_prefixes();
         }
+    }
+    /// Select the default in-memory prefix slot (`0..MAX_PREFIX_SLOTS`).
+    pub fn select_prefix_slot(&mut self, slot: usize) -> Result<(), Error> {
+        if slot >= MAX_PREFIX_SLOTS {
+            return Err(Error::Invalid("prefix slot out of range"));
+        }
+        self.active_slot = slot;
+        Ok(())
+    }
+    /// Active default in-memory prefix slot.
+    pub fn prefix_slot(&self) -> usize {
+        self.active_slot
+    }
+    /// Discard saved state in one prefix slot.
+    pub fn clear_prefix_slot(&mut self, slot: usize) -> Result<(), Error> {
+        if slot >= MAX_PREFIX_SLOTS {
+            return Err(Error::Invalid("prefix slot out of range"));
+        }
+        self.prefixes[slot] = None;
+        Ok(())
+    }
+    fn clear_all_prefixes(&mut self) {
+        for slot in &mut self.prefixes {
+            *slot = None;
+        }
+    }
+    /// Whether this checkpoint has a verified chat instruction template.
+    pub fn has_chat_template(&self) -> bool {
+        self.model.has_chat_template()
+    }
+    /// Whether layer weights were repacked in place (zero extra RAM).
+    pub fn in_place_repacked(&self) -> bool {
+        self.model.in_place_repacked()
+    }
+    /// Bytes of layer weights repacked in place.
+    pub fn in_place_repacked_bytes(&self) -> usize {
+        self.model.in_place_repacked_bytes()
+    }
+    /// Index of the stop string matched by the last request, if any.
+    pub fn last_stop_string(&self) -> Option<usize> {
+        self.last_stop_string
+    }
+    /// Light trim: release head screen, auxiliary caches, and saved prefixes
+    /// while keeping resident layer weights in RAM to avoid slow reloads.
+    pub fn trim_light(&mut self) {
+        self.reset_tuning();
+        self.clear_all_prefixes();
+        self.model.trim_light();
     }
     /// Make the shared start of later prompts ready, such as a system prompt.
     /// `input` is that text in the form later prompts have. Its leading
@@ -291,8 +396,21 @@ impl Session {
         path: &Path,
         cancel: &AtomicBool,
     ) -> Result<PreparedPrefix, Error> {
+        self.prepare_prefix_in_slot(self.active_slot, input, path, cancel)
+    }
+    /// Like `prepare_prefix`, storing the resulting state into `slot`.
+    pub fn prepare_prefix_in_slot(
+        &mut self,
+        slot: usize,
+        input: Input<'_>,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedPrefix, Error> {
         if !self.prefix_reuse {
             return Err(Error::Invalid("prompt reuse is off"));
+        }
+        if slot >= MAX_PREFIX_SLOTS {
+            return Err(Error::Invalid("prefix slot out of range"));
         }
         let ids = self.prompt_ids(input, 1)?;
         let (context, batch) = (self.config.context, self.config.batch);
@@ -305,16 +423,20 @@ impl Session {
         if tokens == 0 {
             return Ok(out);
         }
-        self.prefix = None;
+        self.prefixes[slot] = None;
         if let Some(saved) = self.model.load_prefix(path, &ids[..tokens], context, batch) {
-            self.prefix = Some(saved);
+            self.prefixes[slot] = Some(saved);
             out.loaded = true;
             return Ok(out);
         }
-        self.generate(input, 1, cancel, |_| true)?;
+        let opts = RequestOptions {
+            prefix_slot: slot,
+            ..RequestOptions::default()
+        };
+        self.generate_with(input, 1, &opts, cancel, |_| true)?;
         // Heat or short memory can shorten the batches. That state serves this
         // session at most, so it is not kept for the next one.
-        let saved = self.prefix.as_ref();
+        let saved = self.prefixes[slot].as_ref();
         match saved.filter(|s| s.reusable(&ids, context) >= tokens) {
             Some(saved) => match saved.store(&self.model, path, tokens) {
                 Ok(()) => out.stored = true,
@@ -329,11 +451,17 @@ impl Session {
         self.reused_tokens
     }
     pub fn retained_bytes(&self) -> u64 {
-        self.model.retained_bytes() + self.prefix.as_ref().map_or(0, |p| p.bytes() as u64)
+        let prefix_bytes: u64 = self
+            .prefixes
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|p| p.bytes() as u64)
+            .sum();
+        self.model.retained_bytes() + prefix_bytes
     }
     pub fn set_repack_budget(&mut self, bytes: usize) {
         self.reset_tuning();
-        self.prefix = None;
+        self.clear_all_prefixes();
         self.model.set_repack_budget(bytes);
     }
     pub fn repacked_bytes(&self) -> usize {
@@ -341,7 +469,7 @@ impl Session {
     }
     pub fn set_ggml_repack(&mut self, enabled: bool) -> Result<(), Error> {
         self.reset_tuning();
-        self.prefix = None;
+        self.clear_all_prefixes();
         self.model.set_ggml_repack(enabled).map_err(Error::Model)
     }
     pub fn enable_profiling(&mut self) {
@@ -349,7 +477,7 @@ impl Session {
     }
     pub fn trim(&mut self) {
         self.reset_tuning();
-        self.prefix = None;
+        self.clear_all_prefixes();
         self.model.set_cache_budget(0);
         // Re-enable the ceiling for the next request, without allocating now.
         self.model
@@ -357,13 +485,25 @@ impl Session {
     }
     /// Format the exact CPU prompt for a graph using this model's vocabulary.
     pub fn prompt_ids(&self, input: Input<'_>, limit: usize) -> Result<Vec<i32>, Error> {
+        self.prompt_ids_with(input, limit, true, true)
+    }
+    fn prompt_ids_with(
+        &self,
+        input: Input<'_>,
+        limit: usize,
+        parse_special: bool,
+        add_bos: bool,
+    ) -> Result<Vec<i32>, Error> {
         let cfg = self.config;
         if limit == 0 || limit >= cfg.context {
             return Err(Error::Invalid("invalid output budget"));
         }
         let capacity = cfg.context - limit;
         let ids = match input {
-            Input::Completion(text) => self.vocab.tokenize(text, capacity)?,
+            Input::Completion(text) => {
+                self.vocab
+                    .tokenize_with(text, capacity, parse_special, add_bos)?
+            }
             Input::Chat(text) if !text.trim().is_empty() && text.len() <= 1 << 20 => {
                 self.vocab.chat_tokens(text)?
             }
@@ -397,7 +537,7 @@ impl Session {
             self.reuse_before_conversation = self.prefix_reuse;
         }
         self.prefix_reuse = true;
-        self.prefix = None;
+        self.prefixes[self.active_slot] = None;
         self.conversation = Some(Conversation::default());
     }
 
@@ -460,16 +600,15 @@ impl Session {
             return Err(Error::Invalid("conversation is full; start a new one"));
         }
         let mut reply = Vec::new();
-        let metrics = self.decode::<false>(
-            Prompt::Ids(ids.clone()),
-            limit,
-            cancel,
-            true,
-            |id, piece| {
-                reply.push(id);
-                sink(piece)
-            },
-        )?;
+        let opts = RequestOptions {
+            prefix_slot: self.active_slot,
+            ..RequestOptions::default()
+        };
+        let metrics =
+            self.decode::<false>(Prompt::Ids(ids.clone()), limit, &opts, cancel, true, |ev| {
+                reply.push(ev.id);
+                sink(ev.piece)
+            })?;
         let mut next = ids;
         for id in reply {
             next.push(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
@@ -493,13 +632,51 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
+        let opts = RequestOptions {
+            prefix_slot: self.active_slot,
+            ..RequestOptions::default()
+        };
         self.decode::<false>(
             Prompt::Ids(ids.to_vec()),
             limit,
+            &opts,
             cancel,
             false,
-            |_, piece| sink(piece),
+            |ev| sink(ev.piece),
         )
+    }
+
+    /// Evaluate prepared prompt IDs with full request options while keeping
+    /// prefix reuse active in `options.prefix_slot`.
+    pub fn generate_tokens_with(
+        &mut self,
+        ids: &[i32],
+        limit: usize,
+        options: &RequestOptions,
+        cancel: &AtomicBool,
+        sink: impl FnMut(TokenEvent<'_>) -> bool,
+    ) -> Result<Metrics, Error> {
+        self.decode::<false>(
+            Prompt::Ids(ids.to_vec()),
+            limit,
+            options,
+            cancel,
+            true,
+            sink,
+        )
+    }
+
+    /// Generate with full request options (sampling, grammar, stop strings,
+    /// raw log-probabilities, special-token parsing, and prefix slot).
+    pub fn generate_with(
+        &mut self,
+        input: Input<'_>,
+        limit: usize,
+        options: &RequestOptions,
+        cancel: &AtomicBool,
+        sink: impl FnMut(TokenEvent<'_>) -> bool,
+    ) -> Result<Metrics, Error> {
+        self.decode::<false>(Prompt::Input(input), limit, options, cancel, true, sink)
     }
 
     pub fn stop_ids(&self) -> Vec<usize> {
@@ -537,8 +714,12 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<false>(Prompt::Input(input), limit, cancel, true, |_, piece| {
-            sink(piece)
+        let opts = RequestOptions {
+            prefix_slot: self.active_slot,
+            ..RequestOptions::default()
+        };
+        self.decode::<false>(Prompt::Input(input), limit, &opts, cancel, true, |ev| {
+            sink(ev.piece)
         })
     }
 
@@ -547,9 +728,15 @@ impl Session {
         input: Input<'_>,
         limit: usize,
         cancel: &AtomicBool,
-        sink: impl FnMut(usize, &[u8]) -> bool,
+        mut sink: impl FnMut(usize, &[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<false>(Prompt::Input(input), limit, cancel, false, sink)
+        let opts = RequestOptions {
+            prefix_slot: self.active_slot,
+            ..RequestOptions::default()
+        };
+        self.decode::<false>(Prompt::Input(input), limit, &opts, cancel, false, |ev| {
+            sink(ev.id, ev.piece)
+        })
     }
 
     /// Benchmark only. Keep doing actual greedy inference, excluding stop IDs.
@@ -562,8 +749,12 @@ impl Session {
         cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<Metrics, Error> {
-        self.decode::<true>(Prompt::Input(input), limit, cancel, false, |_, piece| {
-            sink(piece)
+        let opts = RequestOptions {
+            prefix_slot: self.active_slot,
+            ..RequestOptions::default()
+        };
+        self.decode::<true>(Prompt::Input(input), limit, &opts, cancel, false, |ev| {
+            sink(ev.piece)
         })
     }
 
@@ -571,11 +762,25 @@ impl Session {
         &mut self,
         prompt: Prompt<'_>,
         limit: usize,
+        options: &RequestOptions,
         cancel: &AtomicBool,
         reuse: bool,
-        mut sink: impl FnMut(usize, &[u8]) -> bool,
+        mut sink: impl FnMut(TokenEvent<'_>) -> bool,
     ) -> Result<Metrics, Error> {
         self.last_profile = None;
+        self.last_stop_string = None;
+        if options.prefix_slot >= MAX_PREFIX_SLOTS {
+            return Err(Error::Invalid("prefix slot out of range"));
+        }
+        options.sampling.validate()?;
+        let mut stops = StopMatcher::new(options.stop_strings.clone())?;
+        let mut grammar_state = options.grammar.as_ref().map(GrammarState::new);
+        let mut rng = Rng::new(options.sampling.seed);
+        let custom_pick = !FIXED
+            && (options.grammar.is_some()
+                || options.logprobs
+                || !options.sampling.is_greedy()
+                || options.sampling.repeat_penalty != 1.0);
         let mut profile = self
             .model
             .phase_timing_enabled()
@@ -591,11 +796,14 @@ impl Session {
         check()?;
         let cfg = self.config;
         let ids = match prompt {
-            Prompt::Input(input) => self.prompt_ids(input, limit)?,
+            Prompt::Input(input) => {
+                self.prompt_ids_with(input, limit, options.parse_special, options.add_bos)?
+            }
             Prompt::Ids(ids) => self.checked_ids(ids, limit)?,
         };
-        // From here every early return releases the saved state.
-        let saved = self.prefix.take();
+        let slot = options.prefix_slot;
+        // From here every early return releases the saved state in this slot.
+        let saved = self.prefixes[slot].take();
         let reuse = reuse && self.prefix_reuse;
         self.reused_tokens = 0;
         let admission_start = profile.as_mut().map(|p| {
@@ -666,13 +874,14 @@ impl Session {
             .map(|ms| ms * 1_000_000);
         let mut hint = None;
         let mut tried_hint = false;
-        // Prompt-lookup drafting needs exact rollback and greedy decoding.
-        let spec = if FIXED || !ctx.can_rewind() {
+        // Prompt-lookup drafting needs exact rollback and unmasked greedy decoding.
+        let spec = if FIXED || options.no_spec || custom_pick || !ctx.can_rewind() {
             0
         } else {
             speculate::parse(std::env::var("ML2_SPEC_NGRAM").ok().as_deref())
         };
-        let mut hist: Vec<i32> = if spec > 0 { ids.clone() } else { Vec::new() };
+        let track_hist = spec > 0 || (!FIXED && options.sampling.repeat_penalty != 1.0);
+        let mut hist: Vec<i32> = if track_hist { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
         // Calibrated costs when this device was measured, else the defaults.
         let mut drafter = speculate::Drafter::with_costs(
@@ -750,7 +959,7 @@ impl Session {
             let base = ctx.position();
             let step_start = (stats && token.is_some()).then(Instant::now);
             let mut verified: Vec<usize> = Vec::new();
-            let mut step = || -> Result<Option<usize>, Error> {
+            let mut step = || -> Result<Option<(usize, Option<f32>)>, Error> {
                 if let Some(id) = token {
                     if drafts.is_empty() {
                         ctx.evaluate(&[id])?;
@@ -761,7 +970,7 @@ impl Session {
                             "invalid logits" => Error::InvalidLogits,
                             _ => Error::Model(message),
                         })?;
-                        return Ok(verified.first().copied());
+                        return Ok(verified.first().copied().map(|v| (v, None)));
                     }
                 } else if end < ids.len() {
                     ctx.append_prefix(&ids[offset..end])?;
@@ -769,16 +978,56 @@ impl Session {
                 } else {
                     ctx.evaluate(&ids[offset..end])?;
                 }
-                let id = if FIXED {
-                    sampling::greedy_unmasked(ctx.logits()?, |id| !self.vocab.is_end(id))?
+                let picked = if FIXED {
+                    (
+                        sampling::greedy_unmasked(ctx.logits()?, |id| !self.vocab.is_end(id))?,
+                        None,
+                    )
+                } else if custom_pick {
+                    let scores = ctx.logits()?;
+                    if let Some(gs) = grammar_state.as_ref()
+                        && options.sampling.is_greedy()
+                        && options.sampling.repeat_penalty == 1.0
+                    {
+                        let id = gs.pick_greedy(
+                            scores,
+                            |id| self.vocab.raw_piece(id),
+                            |id| self.vocab.is_end(id),
+                        )?;
+                        let lp = if options.logprobs {
+                            Some(sampling::log_softmax_of(scores, id)?)
+                        } else {
+                            None
+                        };
+                        (id, lp)
+                    } else {
+                        sampling::sample_with_logprob(
+                            scores,
+                            &hist,
+                            &options.sampling,
+                            options.logprobs,
+                            |id| match grammar_state.as_ref() {
+                                None => true,
+                                Some(gs) if self.vocab.is_end(id) => gs.is_complete(),
+                                Some(gs) => self
+                                    .vocab
+                                    .raw_piece(id)
+                                    .is_some_and(|p| !p.is_empty() && gs.can_accept_bytes(p)),
+                            },
+                            &mut rng,
+                        )?
+                    }
                 } else {
-                    ctx.greedy_token()
-                        .map_err(|message| match message.as_str() {
-                            "invalid logits" => Error::InvalidLogits,
-                            _ => Error::Model(message),
-                        })?
+                    (
+                        ctx.greedy_token()
+                            .map_err(|message| match message.as_str() {
+                                "invalid logits" => Error::InvalidLogits,
+                                _ => Error::Model(message),
+                            })?,
+                        None,
+                    )
                 };
-                Ok(Some(id))
+                Ok(Some(picked))
             };
             let prediction = if let Some(p) = &mut profile {
                 if token.is_none() {
@@ -798,7 +1047,9 @@ impl Session {
                 spent[tiles].1 += 1;
             }
             offset = end;
-            let Some(id) = prediction else { continue };
+            let Some((id, picked_logprob)) = prediction else {
+                continue;
+            };
             if let (Some(start), Some(active)) = (decode_start, hint.as_mut())
                 && !active.report(start.elapsed())
             {
@@ -834,21 +1085,51 @@ impl Session {
                     ended = true;
                     break;
                 }
+                if let Some(gs) = grammar_state.as_mut()
+                    && let Some(raw) = self.vocab.raw_piece(id)
+                {
+                    gs.advance_bytes(raw)?;
+                }
                 let piece = self
                     .vocab
                     .piece(id)
                     .ok_or(Error::Invalid("missing token piece"))?;
                 first_token.get_or_insert_with(|| start.elapsed());
                 let delivery = profile.as_ref().map(|_| Instant::now());
-                if !sink(id, piece) {
+                let mut stop_hit = None;
+                let keep_going = if stops.is_empty() {
+                    sink(TokenEvent {
+                        id,
+                        piece,
+                        logprob: picked_logprob,
+                    })
+                } else {
+                    let out = stops.push(piece);
+                    stop_hit = out.hit;
+                    if !out.emit.is_empty() || picked_logprob.is_some() {
+                        sink(TokenEvent {
+                            id,
+                            piece: &out.emit,
+                            logprob: picked_logprob,
+                        })
+                    } else {
+                        true
+                    }
+                };
+                if !keep_going {
                     return Err(Error::Cancelled);
                 }
                 if let (Some(p), Some(begin)) = (&mut profile, delivery) {
                     p.sink += begin.elapsed();
                 }
                 generated += 1;
+                if let Some(which) = stop_hit {
+                    self.last_stop_string = Some(which);
+                    ended = true;
+                    break;
+                }
                 let id = i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?;
-                if spec > 0 {
+                if track_hist {
                     hist.push(id);
                 }
                 pending = (generated < limit).then_some(id);
@@ -858,6 +1139,18 @@ impl Session {
             }
             if ended {
                 break;
+            }
+        }
+        if !stops.is_empty() && self.last_stop_string.is_none() {
+            let tail = stops.flush();
+            if !tail.is_empty()
+                && !sink(TokenEvent {
+                    id: 0,
+                    piece: &tail,
+                    logprob: None,
+                })
+            {
+                return Err(Error::Cancelled);
             }
         }
         if stats {
@@ -875,7 +1168,7 @@ impl Session {
         if let Some(p) = &mut profile {
             p.decode_kernels.merge(&ctx.take_dispatch());
         }
-        self.prefix = ctx.into_prefix();
+        self.prefixes[slot] = ctx.into_prefix();
         if let Some(p) = &mut profile {
             p.resident_at_end = self.model.weights_resident();
         }
@@ -1018,7 +1311,7 @@ mod prefix_reuse_tests {
                     stop_with_flag
                 });
                 assert!(matches!(result, Err(Error::Cancelled)), "{name}");
-                assert!(session.prefix.is_none() && session.reused_tokens() > 0);
+                assert!(session.prefixes[0].is_none() && session.reused_tokens() > 0);
                 let after = run(&mut session, &extended, 4);
                 assert_eq!(after.reused, 0);
                 assert_eq!(

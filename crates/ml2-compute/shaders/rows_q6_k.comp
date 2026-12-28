@@ -1,0 +1,103 @@
+#version 450
+
+// Portable Vulkan 1.1 compute shader for 8-row interleaved Q6_K (`Wide6`).
+// Exact layout from crates/ml2-tensor/src/quant/q6_repack.rs:
+//   - Group size: 8 rows x 210 bytes/row = 1680 bytes = 420 uint words per 256-col block.
+//   - d[lane]:                           bytes    0..16   (words   0..4,   FP16 LE)
+//   - scales[s][lane]:                   bytes   16..144  (words   4..36,  signed i8, s in 0..16)
+//   - ql[tile][chunk][which][lane][0..8]: bytes  144..1168 (words  36..292, low 4 bits)
+//   - qh[tile][chunk][lane][0..8]:       bytes 1168..1680 (words 292..420, high 2 bits)
+// For sub-block s in 0..16 (16 columns each):
+//   grp = s / 2, tile = grp / 4, g = grp % 4, which = g % 2,
+//   ql_shift = 4 * (g / 2), qh_shift = 2 * g, chunk = (s % 2) * 2 + c (c in 0..2).
+//   Signed centered quant = ((ql >> ql_shift) & 15) | (((qh >> qh_shift) & 3) << 4) - 32.
+// No vendor extensions required (Mali/Immortalis, PowerVR, Xclipse, Adreno).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Weights {
+    uint data[];
+} weights;
+
+layout(std430, set = 0, binding = 1) readonly buffer Activations {
+    float x[];
+} act;
+
+layout(std430, set = 0, binding = 2) writeonly buffer Output {
+    float out_data[];
+} result;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint blocks;
+    uint weight_offset_words;
+    uint output_offset;
+} params;
+
+int read_i8(uint base_word, uint byte_offset) {
+    uint word = weights.data[base_word + (byte_offset >> 2u)];
+    uint shift = (byte_offset & 3u) << 3u;
+    uint byte_val = (word >> shift) & 0xffu;
+    return int(byte_val << 24u) >> 24;
+}
+
+float read_f16_aligned(uint base_word, uint byte_offset) {
+    uint word = weights.data[base_word + (byte_offset >> 2u)];
+    uint shift = (byte_offset & 2u) << 3u;
+    return unpackHalf2x16(word >> shift).x;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows) {
+        return;
+    }
+
+    uint group = row >> 3u;
+    uint lane = row & 7u;
+    uint group_word_base = params.weight_offset_words + group * params.blocks * 420u;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < params.blocks; ++b) {
+        uint base_word = group_word_base + b * 420u;
+        float d = read_f16_aligned(base_word, lane << 1u);
+
+        float block_sum = 0.0;
+        for (uint s = 0u; s < 16u; ++s) {
+            int sc = read_i8(base_word, 16u + s * 8u + lane);
+            uint grp = s >> 1u;
+            uint tile = grp >> 2u;
+            uint g = grp & 3u;
+            uint which = g & 1u;
+            uint ql_shift = (g >> 1u) << 2u;
+            uint qh_shift = g << 1u;
+            uint chunk_base = (s & 1u) << 1u;
+
+            float s_sum = 0.0;
+            uint s_col_base = b * 256u + s * 16u;
+            for (uint c = 0u; c < 2u; ++c) {
+                uint chunk = chunk_base + c;
+                for (uint w_idx = 0u; w_idx < 2u; ++w_idx) {
+                    uint ql_word = weights.data[base_word + 36u + tile * 128u + chunk * 32u + which * 16u + lane * 2u + w_idx];
+                    uint qh_word = weights.data[base_word + 292u + tile * 64u + chunk * 16u + lane * 2u + w_idx];
+                    uint col_base = s_col_base + c * 8u + w_idx * 4u;
+                    for (uint k = 0u; k < 4u; ++k) {
+                        uint shift_b = k << 3u;
+                        uint ql_b = (ql_word >> shift_b) & 0xffu;
+                        uint qh_b = (qh_word >> shift_b) & 0xffu;
+                        uint q_lo = (ql_b >> ql_shift) & 15u;
+                        uint q_hi = (qh_b >> qh_shift) & 3u;
+                        int q = int(q_lo | (q_hi << 4u)) - 32;
+                        s_sum = fma(float(q), act.x[col_base + k], s_sum);
+                    }
+                }
+            }
+
+            block_sum = fma(float(sc), s_sum, block_sum);
+        }
+
+        acc = fma(d, block_sum, acc);
+    }
+
+    result.out_data[params.output_offset + row] = acc;
+}

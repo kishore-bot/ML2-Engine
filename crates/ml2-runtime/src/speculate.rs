@@ -21,9 +21,12 @@ const TILE: usize = 4;
 /// Matches are not told apart beyond this length.
 const LONGEST: usize = 16;
 /// Expected speedup a pass must promise.
-const MARGIN: f32 = 1.1;
-/// Weight of the newest outcome in an acceptance estimate.
-const STEP: f32 = 0.15;
+const MARGIN: f32 = 1.15;
+/// Weight of a matching outcome in an acceptance estimate.
+const STEP_HIT: f32 = 0.15;
+/// Weight of a missed outcome in an acceptance estimate. Penalizing misses
+/// harder stops short structured prompts from wasting verify passes.
+const STEP_MISS: f32 = 0.30;
 
 /// Draft length from `ML2_SPEC_NGRAM`. Zero or unparsable is off.
 pub fn parse(value: Option<&str>) -> usize {
@@ -177,8 +180,9 @@ impl Default for Drafter {
     fn default() -> Self {
         Self {
             costs: Costs::default(),
-            // About what matches that agree reached in recorded replies.
-            rates: [0.3, 0.45, 0.6, 0.75, 0.95],
+            // Conservative priors for short/medium matches so coincidental
+            // template prefixes are watched before spending a verify pass.
+            rates: [0.25, 0.35, 0.52, 0.70, 0.95],
             len: 0,
             guess: None,
             watched: 0,
@@ -198,7 +202,8 @@ impl Drafter {
 
     fn learn(&mut self, len: usize, right: bool) {
         let rate = &mut self.rates[class(len)];
-        *rate += STEP * (f32::from(u8::from(right)) - *rate);
+        let step = if right { STEP_HIT } else { STEP_MISS };
+        *rate += step * (f32::from(u8::from(right)) - *rate);
     }
 
     /// Drafts for the step that feeds the last token of `history`, at most
@@ -504,5 +509,45 @@ mod tests {
         // And text that repeats gains.
         let (_, spent) = run(&[1, 2, 3], 600, MAX_DRAFT, |h| h.len() % 40);
         assert!(spent < 420., "{spent}");
+    }
+
+    #[test]
+    fn short_structured_answers_avoid_wasting_verify_passes() {
+        // Model a short JSON-like reply where a repeated prefix ("key": )
+        // appears twice with different values, then new fields follow.
+        let prompt = [1, 2, 3, 4, 5, 10, 1, 2, 3, 4, 11];
+        let mut h = prompt.to_vec();
+        let mut d = Drafter::with_costs(Costs::built_in(true));
+        let mut drafted = 0usize;
+        let mut kept = 0usize;
+        let mut passes = 0usize;
+        // Repeated 4-token template prefix followed by distinct payload tokens.
+        let reply = [1, 2, 3, 4, 20, 21, 1, 2, 3, 4, 30, 31, 1, 2, 3, 4, 40, 41];
+        let mut pos = 0;
+        while pos < reply.len() {
+            let room = reply.len() - pos - 1;
+            let drafts = d.draft(&h, MAX_DRAFT.min(room));
+            if drafts.is_empty() {
+                let t = reply[pos];
+                d.observe(t);
+                h.push(t);
+                pos += 1;
+                continue;
+            }
+            passes += 1;
+            drafted += drafts.len();
+            let predictions: Vec<usize> = (0..=drafts.len())
+                .map(|i| reply.get(pos + i).copied().unwrap_or(99) as usize)
+                .collect();
+            let m = accepted(&drafts, &predictions);
+            kept += m;
+            d.record(drafts.len(), m);
+            h.extend(predictions[..=m].iter().map(|&t| t as i32));
+            pos += m + 1;
+        }
+        assert!(
+            passes <= 2 && drafted <= 6,
+            "too many wasted guesses: passes={passes} drafted={drafted} kept={kept}"
+        );
     }
 }

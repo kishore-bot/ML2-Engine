@@ -349,3 +349,312 @@ fn a_prepared_prefix_is_kept_across_sessions() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+fn request_v2(id: u64, limit: u32) -> RequestV2 {
+    RequestV2 {
+        size: size_of::<RequestV2>() as u32,
+        version: VERSION,
+        mode: 0,
+        limit,
+        request_id: id,
+        prefix_slot: 0,
+        flags: 0,
+        stops: std::ptr::null(),
+        stop_count: 0,
+        reserved: 0,
+        grammar: std::ptr::null(),
+        grammar_length: 0,
+        reserved2: 0,
+        sampling: std::ptr::null(),
+    }
+}
+
+fn sampling(temperature: f32) -> Sampling {
+    Sampling {
+        size: size_of::<Sampling>() as u32,
+        version: VERSION,
+        temperature,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        top_k: 0,
+        repeat_last_n: 64,
+        seed: 0,
+    }
+}
+
+#[test]
+fn v2_layout_and_validation() {
+    use std::mem::offset_of;
+    assert_eq!(size_of::<StopString>(), 16);
+    assert_eq!(offset_of!(StopString, length), 8);
+    assert_eq!(offset_of!(StopString, reserved), 12);
+    assert_eq!(size_of::<Sampling>(), 40);
+    assert_eq!(offset_of!(Sampling, temperature), 8);
+    assert_eq!(offset_of!(Sampling, top_p), 12);
+    assert_eq!(offset_of!(Sampling, min_p), 16);
+    assert_eq!(offset_of!(Sampling, repeat_penalty), 20);
+    assert_eq!(offset_of!(Sampling, top_k), 24);
+    assert_eq!(offset_of!(Sampling, repeat_last_n), 28);
+    assert_eq!(offset_of!(Sampling, seed), 32);
+    assert_eq!(size_of::<RequestV2>(), 72);
+    assert_eq!(offset_of!(RequestV2, request_id), 16);
+    assert_eq!(offset_of!(RequestV2, prefix_slot), 24);
+    assert_eq!(offset_of!(RequestV2, flags), 28);
+    assert_eq!(offset_of!(RequestV2, stops), 32);
+    assert_eq!(offset_of!(RequestV2, stop_count), 40);
+    assert_eq!(offset_of!(RequestV2, reserved), 44);
+    assert_eq!(offset_of!(RequestV2, grammar), 48);
+    assert_eq!(offset_of!(RequestV2, grammar_length), 56);
+    assert_eq!(offset_of!(RequestV2, reserved2), 60);
+    assert_eq!(offset_of!(RequestV2, sampling), 64);
+    assert_eq!(size_of::<EventV2>(), 4160);
+    assert_eq!(offset_of!(EventV2, request_id), 8);
+    assert_eq!(offset_of!(EventV2, kind), 16);
+    assert_eq!(offset_of!(EventV2, length), 20);
+    assert_eq!(offset_of!(EventV2, generated), 24);
+    assert_eq!(offset_of!(EventV2, prompt_tokens), 28);
+    assert_eq!(offset_of!(EventV2, ended), 32);
+    assert_eq!(offset_of!(EventV2, token_id), 36);
+    assert_eq!(offset_of!(EventV2, logprob), 40);
+    assert_eq!(offset_of!(EventV2, has_logprob), 44);
+    assert_eq!(offset_of!(EventV2, elapsed_us), 48);
+    assert_eq!(offset_of!(EventV2, first_token_us), 56);
+    assert_eq!(offset_of!(EventV2, bytes), 64);
+
+    let h = open("missing-ml2-ffi-fixture.gguf");
+    let mut ev2 = EventV2::new(0, 0, &[]);
+
+    // Slot validation
+    assert_eq!(ml2_set_prefix_slot_v1(h, 4), INVALID);
+    assert_eq!(ml2_set_prefix_slot_v1(h, u32::MAX), INVALID);
+    assert_eq!(ml2_clear_prefix_slot_v1(h, 4), INVALID);
+    assert_eq!(ml2_clear_prefix_slot_v1(h, u32::MAX), INVALID);
+
+    // Header / request validation
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, std::ptr::null(), b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.size -= 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.version = 2;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.prefix_slot = 4;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.flags = 1 << 31;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.reserved = 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.reserved2 = 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+
+    // Bad stop string (empty, null ptr, nonzero reserved)
+    let empty_stop = StopString {
+        bytes: b"".as_ptr(),
+        length: 0,
+        reserved: 0,
+    };
+    let mut bad = request_v2(1, 8);
+    bad.stops = &empty_stop;
+    bad.stop_count = 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad = request_v2(1, 8);
+    bad.stops = std::ptr::null();
+    bad.stop_count = 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let res_stop = StopString {
+        bytes: b"x".as_ptr(),
+        length: 1,
+        reserved: 1,
+    };
+    let mut bad = request_v2(1, 8);
+    bad.stops = &res_stop;
+    bad.stop_count = 1;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+
+    // Bad grammar
+    let bad_grammar = b"not a valid grammar";
+    let mut bad = request_v2(1, 8);
+    bad.grammar = bad_grammar.as_ptr();
+    bad.grammar_length = bad_grammar.len() as u32;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+
+    // Bad sampling
+    let bad_samp = sampling(-1.0);
+    let mut bad = request_v2(1, 8);
+    bad.sampling = &bad_samp;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad_hdr = sampling(0.0);
+    bad_hdr.size -= 1;
+    let mut bad = request_v2(1, 8);
+    bad.sampling = &bad_hdr;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+    let mut bad_top_p = sampling(0.5);
+    bad_top_p.top_p = 1.5;
+    let mut bad = request_v2(1, 8);
+    bad.sampling = &bad_top_p;
+    assert_eq!(
+        unsafe { ml2_submit_v2(h, &bad, b"hi".as_ptr(), 2) },
+        INVALID
+    );
+
+    // Token submission validation
+    let ids = [1_i32, 2, 3];
+    let req = request_v2(1, 8);
+    assert_eq!(
+        unsafe { ml2_submit_tokens_v1(h, &req, std::ptr::null(), 3) },
+        INVALID
+    );
+    assert_eq!(
+        unsafe { ml2_submit_tokens_v1(h, &req, ids.as_ptr(), 0) },
+        INVALID
+    );
+    assert_eq!(
+        unsafe { ml2_submit_tokens_v1(h, &req, ids.as_ptr(), 505) },
+        INVALID
+    );
+
+    // prepare_prefix_v2 validation
+    let preq = Request {
+        size: size_of::<Request>() as u32,
+        version: VERSION,
+        mode: 0,
+        limit: 1,
+        request_id: 1,
+    };
+    assert_eq!(
+        unsafe { ml2_prepare_prefix_v2(h, &preq, 4, b"hi".as_ptr(), 2, b"/tmp/p".as_ptr(), 6) },
+        INVALID
+    );
+    assert_eq!(
+        unsafe { ml2_prepare_prefix_v2(h, &preq, 0, b"hi".as_ptr(), 2, b"".as_ptr(), 0) },
+        INVALID
+    );
+    assert_eq!(
+        unsafe { ml2_prepare_prefix_v2(h, &preq, 0, b"hi".as_ptr(), 2, b"a\0b".as_ptr(), 3) },
+        INVALID
+    );
+
+    // poll_v2 / wait_event_v2 validation
+    assert_eq!(unsafe { ml2_poll_v2(h, std::ptr::null_mut()) }, INVALID);
+    assert_eq!(
+        unsafe { ml2_wait_event_v2(h, 0, std::ptr::null_mut()) },
+        INVALID
+    );
+    let mut bad_ev = EventV2::new(0, 0, &[]);
+    bad_ev.size -= 1;
+    assert_eq!(unsafe { ml2_poll_v2(h, &mut bad_ev) }, INVALID);
+    assert_eq!(unsafe { ml2_wait_event_v2(h, 0, &mut bad_ev) }, INVALID);
+    let mut bad_ev = EventV2::new(0, 0, &[]);
+    bad_ev.version = 2;
+    assert_eq!(unsafe { ml2_poll_v2(h, &mut bad_ev) }, INVALID);
+    assert_eq!(unsafe { ml2_wait_event_v2(h, 0, &mut bad_ev) }, INVALID);
+
+    // Consume queued ERROR via wait_event_v2
+    assert_eq!(unsafe { ml2_wait_event_v2(h, 60_000, &mut ev2) }, OK);
+    assert_eq!((ev2.kind, ev2.request_id, ev2.has_logprob), (ERROR, 0, 0));
+    assert!(ev2.length > 0);
+
+    // Failed / stale handle checks
+    assert_eq!(ml2_set_prefix_slot_v1(h, 0), CLOSED);
+    assert_eq!(ml2_clear_prefix_slot_v1(h, 0), CLOSED);
+    assert_eq!(ml2_trim_light_v1(h), CLOSED);
+    assert_eq!(unsafe { ml2_submit_v2(h, &req, b"hi".as_ptr(), 2) }, CLOSED);
+    assert_eq!(
+        unsafe { ml2_submit_tokens_v1(h, &req, ids.as_ptr(), 3) },
+        CLOSED
+    );
+    assert_eq!(
+        unsafe { ml2_prepare_prefix_v2(h, &preq, 0, b"hi".as_ptr(), 2, b"/tmp/p".as_ptr(), 6) },
+        CLOSED
+    );
+    assert_eq!(unsafe { ml2_poll_v2(h, &mut ev2) }, CLOSED);
+    assert_eq!(unsafe { ml2_wait_event_v2(h, 0, &mut ev2) }, CLOSED);
+
+    assert_eq!(ml2_close_v1(h), OK);
+    assert_eq!(ml2_set_prefix_slot_v1(h, 0), CLOSED);
+    assert_eq!(ml2_clear_prefix_slot_v1(h, 0), CLOSED);
+    assert_eq!(ml2_trim_light_v1(h), CLOSED);
+}
+
+#[test]
+fn emit_v2_attaches_logprob_to_first_chunk_and_handles_oversized_piece() {
+    let shared = worker::Shared::new(512);
+    let big = vec![b'a'; BYTES + 10];
+    let ev = ml2_runtime::TokenEvent {
+        id: 42,
+        piece: &big,
+        logprob: Some(-0.25),
+    };
+    assert!(shared.emit_v2(7, ev));
+    let first = shared.poll().unwrap();
+    let second = shared.poll().unwrap();
+    assert_eq!(
+        (first.kind, first.token_id, first.has_logprob),
+        (PIECE, 42, 1)
+    );
+    assert_eq!(first.logprob, -0.25);
+    assert_eq!(first.length as usize, BYTES);
+    assert_eq!(
+        (second.kind, second.token_id, second.has_logprob),
+        (PIECE, 42, 0)
+    );
+    assert_eq!(second.length as usize, 10);
+
+    // Empty piece with logprob still emits one event carrying token_id/logprob.
+    let empty_ev = ml2_runtime::TokenEvent {
+        id: 99,
+        piece: &[],
+        logprob: Some(-1.5),
+    };
+    assert!(shared.emit_v2(7, empty_ev));
+    let e = shared.poll().unwrap();
+    assert_eq!(
+        (e.kind, e.token_id, e.has_logprob, e.length),
+        (PIECE, 99, 1, 0)
+    );
+    assert_eq!(e.logprob, -1.5);
+}

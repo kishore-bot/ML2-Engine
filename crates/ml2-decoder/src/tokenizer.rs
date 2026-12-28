@@ -766,4 +766,25 @@ mod tests {
         assert_eq!(header_tokenizer("llama-bpe", &[], Some(false)).bos(), None);
         assert_eq!(header_tokenizer("qwen2", &[], Some(true)).bos(), Some(0));
     }
+
+    #[test]
+    fn control_vs_user_token_parsing_with_fallback() {
+        let t = header_tokenizer("qwen2", &[("<ctrl>", 3), ("<usr>", 4)], Some(true));
+        let input = "a<ctrl><usr>b";
+        let join = |parts: &[&[usize]]| parts.concat();
+        // Part encoding parses user-defined tokens only and respects add_bos.
+        assert_eq!(
+            t.encode_part_with_fallback(input, false, true).unwrap(),
+            join(&[&bytes("a<ctrl>"), &[257], &bytes("b")])
+        );
+        assert_eq!(
+            t.encode_part_with_fallback(input, true, true).unwrap(),
+            join(&[&[0], &bytes("a<ctrl>"), &[257], &bytes("b")])
+        );
+        // Special encoding parses both control and user-defined tokens without BOS.
+        assert_eq!(
+            t.encode_special_with_fallback(input, true).unwrap(),
+            join(&[&bytes("a"), &[256, 257], &bytes("b")])
+        );
+    }
 }

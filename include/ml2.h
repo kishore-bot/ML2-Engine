@@ -9,6 +9,7 @@ extern "C" {
 
 #define ML2_ABI_VERSION 1u
 #define ML2_EVENT_BYTES 4096u
+#define ML2_MAX_PREFIX_SLOTS 4u
 
 typedef uint64_t ml2_handle;
 /* request.mode values for ml2_conversation_v1. */
@@ -56,6 +57,13 @@ enum {
     ML2_CANCELLED = 4, ML2_ERROR = 5,
     ML2_CALIBRATED = 6 /* only after ml2_calibrate_v1 */
 };
+/* Bit flags for ml2_request_v2.flags. */
+enum {
+    ML2_REQ_RAW_NO_SPECIAL = 1u << 0, /* disable default control-token parsing in COMPLETE mode */
+    ML2_REQ_NO_BOS = 1u << 1,         /* do not prepend BOS in COMPLETE mode */
+    ML2_REQ_LOGPROBS = 1u << 2,       /* compute per-token raw logprob before masking */
+    ML2_REQ_NO_SPEC = 1u << 3         /* disable prompt-lookup speculative decoding */
+};
 
 typedef struct {
     uint32_t size, version;
@@ -83,6 +91,42 @@ typedef struct {
     uint64_t elapsed_us, first_token_us; /* zero first_token_us if absent */
     uint8_t bytes[ML2_EVENT_BYTES];
 } ml2_event;
+
+typedef struct {
+    const uint8_t *bytes;
+    uint32_t length;
+    uint32_t reserved; /* must be 0 */
+} ml2_stop_string; /* 16 bytes LP64 */
+
+typedef struct {
+    uint32_t size, version;
+    float temperature, top_p, min_p, repeat_penalty;
+    uint32_t top_k, repeat_last_n;
+    uint64_t seed;
+} ml2_sampling; /* 40 bytes */
+
+typedef struct {
+    uint32_t size, version;
+    uint32_t mode, limit;
+    uint64_t request_id; /* strictly increasing, nonzero */
+    uint32_t prefix_slot, flags;
+    const ml2_stop_string *stops;
+    uint32_t stop_count, reserved; /* reserved must be 0 */
+    const uint8_t *grammar;
+    uint32_t grammar_length, reserved2; /* reserved2 must be 0 */
+    const ml2_sampling *sampling;
+} ml2_request_v2; /* 72 bytes LP64 */
+
+typedef struct {
+    uint32_t size, version; /* initialize both before poll */
+    uint64_t request_id;
+    uint32_t kind, length;
+    uint32_t generated, prompt_tokens, ended, token_id;
+    float logprob;
+    uint32_t has_logprob;
+    uint64_t elapsed_us, first_token_us; /* zero first_token_us if absent */
+    uint8_t bytes[ML2_EVENT_BYTES];
+} ml2_event_v2; /* 4160 bytes */
 
 /* Initialize every size/version pair to sizeof(struct) and ML2_ABI_VERSION.
  * Provide valid, aligned, non-overlapping storage for the duration of each call.
@@ -116,11 +160,18 @@ int32_t ml2_open_v2(const ml2_options *options, const ml2_condition *condition,
 int32_t ml2_set_condition_v1(ml2_handle handle, const ml2_condition *condition);
 /* Prompt-prefix reuse, off by default. enabled is 0 or 1, else ML2_INVALID.
  * It takes effect from the next request. While on, a request may skip the
- * leading whole prompt batches it shares with the last successful one. This
- * holds memory between requests, admitted for the full context when possible.
- * ml2_trim_v1 releases it and leaves the setting on. Turning it off releases
- * it when the next request starts. */
+ * leading tokens it shares with the saved state in the active slot: reuse
+ * granularity is 1 token for attention-only models (e.g. Qwen3, Llama) and
+ * 16 tokens for models with convolution layers (e.g. LFM2), with up to
+ * ML2_MAX_PREFIX_SLOTS (4) in-memory slots. This holds memory between
+ * requests, admitted for the full context when possible. ml2_trim_v1 and
+ * ml2_trim_light_v1 release saved prefixes and leave the setting on. Turning
+ * it off releases all slots when the next request starts. */
 int32_t ml2_set_prefix_reuse_v1(ml2_handle handle, uint32_t enabled);
+/* Select the default in-memory prefix slot (0..ML2_MAX_PREFIX_SLOTS-1). */
+int32_t ml2_set_prefix_slot_v1(ml2_handle handle, uint32_t slot);
+/* Discard saved state in one in-memory prefix slot (0..ML2_MAX_PREFIX_SLOTS-1). */
+int32_t ml2_clear_prefix_slot_v1(ml2_handle handle, uint32_t slot);
 /* Make the shared start of later prompts ready, such as a system prompt. text
  * is that start in the form of the later prompts, with the same mode. Its
  * state comes from the file at path, or is computed and written there. The
@@ -133,6 +184,23 @@ int32_t ml2_set_prefix_reuse_v1(ml2_handle handle, uint32_t enabled);
 int32_t ml2_prepare_prefix_v1(ml2_handle handle, const ml2_request *request,
                               const uint8_t *text, uint32_t length,
                               const uint8_t *path, uint32_t path_length);
+/* Like ml2_prepare_prefix_v1, storing the resulting state into slot
+ * (0..ML2_MAX_PREFIX_SLOTS-1). */
+int32_t ml2_prepare_prefix_v2(ml2_handle handle, const ml2_request *request,
+                              uint32_t slot, const uint8_t *text, uint32_t length,
+                              const uint8_t *path, uint32_t path_length);
+/* Submit a completion or chat turn with sampling, grammar, stop strings,
+ * per-token raw log-probabilities, special-token flags, and prefix slot.
+ * All borrowed buffers (text, stops, grammar, sampling) are copied/parsed
+ * synchronously before returning. Invalid grammar, sampling, stop strings,
+ * flags, or slot return ML2_INVALID immediately. */
+int32_t ml2_submit_v2(ml2_handle handle, const ml2_request_v2 *request,
+                      const uint8_t *text, uint32_t length);
+/* Submit pre-tokenized prompt IDs with full ml2_request_v2 controls while
+ * preserving prefix reuse in request->prefix_slot. Requires count >= 1 and
+ * count <= context - request->limit. */
+int32_t ml2_submit_tokens_v1(ml2_handle handle, const ml2_request_v2 *request,
+                             const int32_t *ids, uint32_t count);
 /* Multi-turn chat on one session. request->mode picks the action:
  * ML2_CONVERSATION_BEGIN (0) starts an empty conversation, ML2_CONVERSATION_END
  * (1) ends it and frees its saved state, and ML2_CONVERSATION_TURN (2) sends
@@ -157,12 +225,20 @@ int32_t ml2_conversation_v1(ml2_handle handle, const ml2_request *request,
 int32_t ml2_calibrate_v1(ml2_handle handle, const ml2_request *request,
                          const uint8_t *text, uint32_t length);
 int32_t ml2_poll_v1(ml2_handle handle, ml2_event *event);
+/* As ml2_poll_v1, returning ml2_event_v2 with token_id and optional logprob. */
+int32_t ml2_poll_v2(ml2_handle handle, ml2_event_v2 *event);
 /* As ml2_poll_v1, but blocks up to timeout_ms for an event (0 polls once).
  * Returns AGAIN on timeout, or when ml2_cancel_v1 wakes the wait first. */
 int32_t ml2_wait_event_v1(ml2_handle handle, uint32_t timeout_ms,
                           ml2_event *event);
+/* As ml2_wait_event_v1, returning ml2_event_v2 with token_id and optional logprob. */
+int32_t ml2_wait_event_v2(ml2_handle handle, uint32_t timeout_ms,
+                          ml2_event_v2 *event);
 int32_t ml2_cancel_v1(ml2_handle handle, uint64_t request_id);
 int32_t ml2_trim_v1(ml2_handle handle);
+/* Light trim: release auxiliary caches and saved prefixes while keeping
+ * resident layer weights in RAM to avoid slow reloads. */
+int32_t ml2_trim_light_v1(ml2_handle handle);
 int32_t ml2_close_v1(ml2_handle handle);
 
 #ifdef __cplusplus

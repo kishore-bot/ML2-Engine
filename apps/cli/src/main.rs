@@ -3,7 +3,7 @@ mod frames;
 mod hardware;
 mod profile;
 mod routing;
-use ml2_runtime::{Config, Input, Session};
+use ml2_runtime::{Config, Grammar, Input, RequestOptions, Session, StopMatcher};
 use std::{
     env,
     io::{self, Write},
@@ -86,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let routing = routing::Policy::read()?;
     let route = routing.backend.as_str();
+    let request_options = parse_request_options(|key| env::var_os(key))?;
     let profiling = env::var("ML2_PROFILE").as_deref() == Ok("1");
     let before_open = profiling.then(profile::Counters::sample);
     let start = Instant::now();
@@ -305,12 +306,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cancel = AtomicBool::new(false);
     let mut produce = |session: &mut Session| {
-        session.generate_ids(input, limit, &cancel, |id, piece| {
-            if trace_ids {
-                eprintln!("token_id={id}");
-            }
-            emit(piece)
-        })
+        if let Some(options) = request_options.as_ref() {
+            session.generate_with(input, limit, options, &cancel, |ev| {
+                if trace_ids {
+                    eprintln!("token_id={}", ev.id);
+                }
+                if options.logprobs
+                    && let Some(lp) = ev.logprob
+                {
+                    eprintln!("logprob={}:{lp:.6}", ev.id);
+                }
+                emit(ev.piece)
+            })
+        } else {
+            session.generate_ids(input, limit, &cancel, |id, piece| {
+                if trace_ids {
+                    eprintln!("token_id={id}");
+                }
+                emit(piece)
+            })
+        }
     };
     #[cfg(feature = "ablation")]
     let result = if args[1] == "stress" {
@@ -333,6 +348,228 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(out)?;
     eprintln!("{report:?}");
     recorder.emit(&session, &report, delivery);
-    eprintln!("repacked_bytes={}", session.repacked_bytes());
+    eprintln!(
+        "repacked_bytes={} in_place_repacked={} in_place_repacked_bytes={}",
+        session.repacked_bytes(),
+        session.in_place_repacked(),
+        session.in_place_repacked_bytes()
+    );
     Ok(())
+}
+
+fn parse_request_options(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<RequestOptions>, Box<dyn std::error::Error>> {
+    let parse_flag = |key: &str| -> Result<bool, Box<dyn std::error::Error>> {
+        match get(key) {
+            None => Ok(false),
+            Some(v) => match v.to_str() {
+                Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                _ => Err(format!("{key} expects 0 or 1").into()),
+            },
+        }
+    };
+    let parse_val = |key: &str| -> Result<Option<String>, Box<dyn std::error::Error>> {
+        match get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .into_string()
+                .map(Some)
+                .map_err(|_| format!("{key} must be valid UTF-8").into()),
+        }
+    };
+    fn parse_typed<T: std::str::FromStr>(
+        key: &str,
+        raw: Option<String>,
+    ) -> Result<Option<T>, Box<dyn std::error::Error>>
+    where
+        T::Err: std::fmt::Display,
+    {
+        match raw {
+            None => Ok(None),
+            Some(s) => s
+                .parse::<T>()
+                .map(Some)
+                .map_err(|e| format!("{key} invalid value {s:?}: {e}").into()),
+        }
+    }
+
+    let mut options = RequestOptions::default();
+    let mut custom = false;
+
+    if parse_flag("ML2_NO_SPECIAL")? {
+        options.parse_special = false;
+        custom = true;
+    }
+    if parse_flag("ML2_NO_BOS")? {
+        options.add_bos = false;
+        custom = true;
+    }
+    if parse_flag("ML2_NO_SPEC")? {
+        options.no_spec = true;
+        custom = true;
+    }
+    if parse_flag("ML2_LOGPROBS")? {
+        options.logprobs = true;
+        custom = true;
+    }
+    if let Some(path) = get("ML2_GRAMMAR") {
+        let src = std::fs::read_to_string(&path).map_err(|e| {
+            format!(
+                "ML2_GRAMMAR failed to read {}: {e}",
+                std::path::Path::new(&path).display()
+            )
+        })?;
+        options.grammar =
+            Some(Grammar::parse(&src).map_err(|e| format!("ML2_GRAMMAR invalid grammar: {e}"))?);
+        custom = true;
+    }
+    if let Some(stop) = parse_val("ML2_STOP")? {
+        options.stop_strings.push(stop);
+        StopMatcher::new(options.stop_strings.clone())
+            .map_err(|e| format!("ML2_STOP invalid stop string: {e}"))?;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<f32>("ML2_TEMP", parse_val("ML2_TEMP")?)? {
+        options.sampling.temperature = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<usize>("ML2_TOP_K", parse_val("ML2_TOP_K")?)? {
+        options.sampling.top_k = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<f32>("ML2_TOP_P", parse_val("ML2_TOP_P")?)? {
+        options.sampling.top_p = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<f32>("ML2_MIN_P", parse_val("ML2_MIN_P")?)? {
+        options.sampling.min_p = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<f32>("ML2_REPEAT_PENALTY", parse_val("ML2_REPEAT_PENALTY")?)? {
+        options.sampling.repeat_penalty = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<usize>("ML2_REPEAT_LAST_N", parse_val("ML2_REPEAT_LAST_N")?)? {
+        options.sampling.repeat_last_n = v;
+        custom = true;
+    }
+    if let Some(v) = parse_typed::<u64>("ML2_SEED", parse_val("ML2_SEED")?)? {
+        options.sampling.seed = v;
+        custom = true;
+    }
+
+    if custom {
+        options
+            .sampling
+            .validate()
+            .map_err(|e| format!("invalid sampling options: {e}"))?;
+        Ok(Some(options))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_request_options;
+    use std::{collections::HashMap, ffi::OsString};
+
+    fn from_map(
+        pairs: &[(&str, &str)],
+    ) -> Result<Option<ml2_runtime::RequestOptions>, Box<dyn std::error::Error>> {
+        let map: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        parse_request_options(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn request_options_default_when_unset_or_zero_flags() {
+        assert!(from_map(&[]).unwrap().is_none());
+        assert!(
+            from_map(&[
+                ("ML2_NO_SPECIAL", "0"),
+                ("ML2_NO_BOS", "0"),
+                ("ML2_NO_SPEC", "0"),
+                ("ML2_LOGPROBS", "0"),
+            ])
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn request_options_parse_all_switches() {
+        let dir = std::env::temp_dir().join(format!("ml2_cli_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let grammar_path = dir.join("yesno.gbnf");
+        std::fs::write(&grammar_path, "root ::= \"yes\" | \"no\"\n").unwrap();
+
+        let opts = from_map(&[
+            ("ML2_NO_SPECIAL", "1"),
+            ("ML2_NO_BOS", "1"),
+            ("ML2_NO_SPEC", "1"),
+            ("ML2_LOGPROBS", "1"),
+            ("ML2_GRAMMAR", grammar_path.to_str().unwrap()),
+            ("ML2_STOP", "END"),
+            ("ML2_TEMP", "0.7"),
+            ("ML2_TOP_K", "40"),
+            ("ML2_TOP_P", "0.9"),
+            ("ML2_MIN_P", "0.05"),
+            ("ML2_REPEAT_PENALTY", "1.1"),
+            ("ML2_REPEAT_LAST_N", "32"),
+            ("ML2_SEED", "42"),
+        ])
+        .unwrap()
+        .expect("expected custom options");
+
+        let _ = std::fs::remove_file(&grammar_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert!(!opts.parse_special);
+        assert!(!opts.add_bos);
+        assert!(opts.no_spec);
+        assert!(opts.logprobs);
+        assert!(opts.grammar.is_some());
+        assert_eq!(opts.stop_strings, vec!["END"]);
+        assert_eq!(opts.sampling.temperature, 0.7);
+        assert_eq!(opts.sampling.top_k, 40);
+        assert_eq!(opts.sampling.top_p, 0.9);
+        assert_eq!(opts.sampling.min_p, 0.05);
+        assert_eq!(opts.sampling.repeat_penalty, 1.1);
+        assert_eq!(opts.sampling.repeat_last_n, 32);
+        assert_eq!(opts.sampling.seed, 42);
+    }
+
+    #[test]
+    fn request_options_reject_invalid_values() {
+        for (key, value) in [
+            ("ML2_NO_SPECIAL", "true"),
+            ("ML2_NO_BOS", "2"),
+            ("ML2_NO_SPEC", ""),
+            ("ML2_LOGPROBS", "yes"),
+            ("ML2_STOP", ""),
+            ("ML2_GRAMMAR", "/nonexistent/ml2_missing.gbnf"),
+            ("ML2_TEMP", "abc"),
+            ("ML2_TEMP", "-0.1"),
+            ("ML2_TOP_K", "-1"),
+            ("ML2_TOP_P", "0"),
+            ("ML2_TOP_P", "1.5"),
+            ("ML2_MIN_P", "-0.1"),
+            ("ML2_MIN_P", "1.1"),
+            ("ML2_REPEAT_PENALTY", "0"),
+            ("ML2_REPEAT_LAST_N", "nope"),
+            ("ML2_SEED", "nope"),
+        ] {
+            let err = from_map(&[(key, value)]).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(key) || msg.contains("sampling"),
+                "unexpected error for {key}={value}: {msg}"
+            );
+        }
+    }
 }

@@ -1,4 +1,7 @@
 //! Read-only discovery and a separate, explicit KGSL submission diagnostic.
+pub mod vendors;
+pub mod vulkan;
+
 #[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
 use std::io;
 
