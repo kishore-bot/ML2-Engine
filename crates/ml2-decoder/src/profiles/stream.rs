@@ -26,7 +26,7 @@ pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
 
 struct Integrity {
     size: usize,
-    pages: Vec<[u8; 32]>,
+    pages: std::sync::Arc<Vec<[u8; 32]>>,
 }
 
 impl Integrity {
@@ -232,6 +232,12 @@ pub(super) struct Reader {
     pub(super) share: Choice,
     pub(super) head_share: Choice,
     saved: Option<Saved>,
+    #[cfg(unix)]
+    file: Option<std::fs::File>,
+    #[cfg(unix)]
+    digests: Option<std::sync::Arc<Vec<[u8; 32]>>>,
+    #[cfg(unix)]
+    verified_size: usize,
     jobs: SyncSender<Job>,
     done: Receiver<(Vec<u8>, Result<(), String>)>,
     free: Vec<Vec<u8>>,
@@ -312,7 +318,9 @@ impl Reader {
         if self.share.is_off() {
             // Gives the pages and the GPU context back.
             *gpu = None;
-            self.screen_gpu = None;
+            if self.head_share.is_off() {
+                self.screen_gpu = None;
+            }
         }
         if let Some(saved) = &mut self.saved {
             saved.update(&self.share, &self.head_share);
@@ -542,6 +550,13 @@ impl Reader {
         if pages.len() != size.div_ceil(PAGE) {
             return Err("incomplete checkpoint integrity table".into());
         }
+        let pages = std::sync::Arc::new(pages);
+        #[cfg(unix)]
+        let reopen_file = (&file as &dyn std::any::Any)
+            .downcast_ref::<std::fs::File>()
+            .and_then(|f| f.try_clone().ok());
+        #[cfg(unix)]
+        let digests = reopen_file.as_ref().map(|_| std::sync::Arc::clone(&pages));
         let integrity = Integrity { size, pages };
         if !(65536..=8 << 20).contains(&tile) {
             return Err("tile must be 64 KiB to 8 MiB".into());
@@ -585,6 +600,12 @@ impl Reader {
             share: Choice::new(super::gpu::SHARES),
             head_share: Choice::new(super::gpu::HEAD_SHARES),
             saved: None,
+            #[cfg(unix)]
+            file: reopen_file,
+            #[cfg(unix)]
+            digests,
+            #[cfg(unix)]
+            verified_size: size,
             jobs,
             done,
             free: vec![Vec::with_capacity(tile), Vec::with_capacity(tile)],
@@ -627,6 +648,43 @@ impl Reader {
         self.holes.clear();
         self.placed = false;
         Ok(true)
+    }
+    /// Like `retain_cancellable`, but on Unix with `threads > 1` and a cloned
+    /// `File` handle reads and verifies 1 MiB blocks in parallel.
+    pub fn retain_cancellable_parallel(
+        &mut self,
+        len: usize,
+        threads: usize,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        #[cfg(unix)]
+        if threads > 1
+            && len != 0
+            && self.free.len() == 2
+            && len == self.verified_size
+            && let (Some(file), Some(digests)) = (&self.file, &self.digests)
+        {
+            super::check_cancel(cancel)?;
+            self.partial.clear();
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(len).is_err() {
+                return Ok(false);
+            }
+            let cached = super::verify::cached(len, crate::resources::available_memory());
+            super::verify::read_blocks_verified(
+                file, len, cached, &mut buf, threads, digests, cancel,
+            )?;
+            self.bytes += buf.len();
+            self.reads += 1;
+            self.resident = buf;
+            // A fresh buffer holds every original byte again.
+            self.holes.clear();
+            self.placed = false;
+            return Ok(true);
+        }
+        #[cfg(not(unix))]
+        let _ = threads;
+        self.retain_cancellable(len, cancel)
     }
     pub fn unfilled_tile_bytes(&self) -> usize {
         // The page table and initialized portions of both tiles already
@@ -787,9 +845,11 @@ impl Reader {
         let built = self
             .held_rows(s)
             .and_then(|rows| quant::HeadScreen::new_with(s.kind, rows, s.stride, pool).ok());
-        // Only where the GPU may also take part in the layers.
-        if let (Some(screen), Some(_), false) =
-            (&built, self.gpu.get_mut(), self.head_share.is_off())
+        // HeadGpu shares the first pass independently of layer GPU sharing.
+        if let Some(screen) = &built
+            && self.placed
+            && !self.head_share.is_off()
+            && std::env::var_os("ML2_BACKEND").is_none_or(|v| v != "cpu")
         {
             self.screen_gpu = super::gpu::HeadGpu::open(screen);
         }
@@ -804,9 +864,9 @@ impl Reader {
     ) -> Result<Option<(f32, usize)>, String> {
         let mut estimates = std::mem::take(&mut self.head_scratch);
         estimates.resize(s.rows, 0.);
-        // One trial at a time, and only if the GPU helps in the layers.
+        // One trial at a time, independent of layer GPU sharing.
         let mut gpu = self.screen_gpu.take();
-        let choose = self.share.kept() > 0;
+        let choose = gpu.is_some() && !self.head_share.is_off();
         if let Some(gpu) = &mut gpu {
             let share = if choose {
                 self.head_share.next(pool.threads())
@@ -834,6 +894,7 @@ impl Reader {
             }
             if let Some(saved) = &mut self.saved {
                 saved.settle(gpu.usable(), gpu.wrong());
+                saved.update(&self.share, &self.head_share);
             }
         }
         self.screen_gpu = gpu.filter(|_| !self.head_share.is_off());
@@ -3120,6 +3181,77 @@ mod tests {
         reader.begin_request().unwrap();
         assert!(reader.retain_cancellable(data.len(), &cancel).unwrap());
     }
+    #[cfg(unix)]
+    #[test]
+    fn parallel_reload_verifies_bytes_cancellation_tamper_and_reset() {
+        let path = std::env::temp_dir().join(format!(
+            "ml2-parallel-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let len = (3 << 20) + (2 * PAGE) + 137;
+        let data: Vec<u8> = (0..len).map(|i| (i * 29 + i / 257) as u8).collect();
+        let pages: Vec<[u8; 32]> = data.chunks(PAGE).map(digest).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut reader = Reader::verified(file, PAGE, len, pages).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // Byte-for-byte match with multiple threads, resetting any prior placed state.
+        reader.placed = true;
+        reader.holes.push((0, PAGE));
+        reader.begin_request().unwrap();
+        assert!(reader.retain_cancellable_parallel(len, 4, &cancel).unwrap());
+        assert_eq!(reader.resident, data);
+        assert_eq!((reader.bytes, reader.reads), (len, 1));
+        assert!(!reader.is_placed());
+        assert!(reader.holes.is_empty());
+
+        // Single-thread fallback after discard still matches byte-for-byte.
+        reader.discard_resident();
+        reader.begin_request().unwrap();
+        assert!(reader.retain_cancellable_parallel(len, 1, &cancel).unwrap());
+        assert_eq!(reader.resident, data);
+
+        // Respects cancellation and leaves resident empty.
+        reader.discard_resident();
+        let cancelled = AtomicBool::new(true);
+        reader.begin_request().unwrap();
+        assert_eq!(
+            reader
+                .retain_cancellable_parallel(len, 4, &cancelled)
+                .unwrap_err(),
+            "cancelled"
+        );
+        assert!(reader.resident.is_empty());
+
+        // Retrying after clearing cancel succeeds cleanly.
+        cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+        reader.begin_request().unwrap();
+        assert!(
+            reader
+                .retain_cancellable_parallel(len, 4, &cancelled)
+                .unwrap()
+        );
+        assert_eq!(reader.resident, data);
+
+        // Tampered page digest is rejected and never published into resident.
+        reader.discard_resident();
+        let mut tampered = data;
+        tampered[(2 << 20) + PAGE + 7] ^= 0x5a;
+        std::fs::write(&path, &tampered).unwrap();
+        reader.begin_request().unwrap();
+        let err = reader
+            .retain_cancellable_parallel(len, 4, &cancel)
+            .unwrap_err();
+        assert!(err.contains("changed"), "unexpected error: {err}");
+        assert!(reader.resident.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
     #[test]
     fn parallel_tiles_match_scalar_and_use_each_weight_once() {
         let s = Span {
@@ -3413,7 +3545,7 @@ mod tests {
         pages[base / PAGE] = digest(&page);
         let integrity = Integrity {
             size: base + PAGE,
-            pages,
+            pages: std::sync::Arc::new(pages),
         };
         let mut stream = LastPage { seek: 0, page };
         let mut scratch = vec![0; PAGE];

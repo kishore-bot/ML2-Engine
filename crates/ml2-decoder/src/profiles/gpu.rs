@@ -1,4 +1,4 @@
-//! Part of the Q8_0, Q4_K and Q6_K rows of a generated token on the GPU.
+//! Part of the Q4_0, Q8_0, Q4_K and Q6_K rows of a generated token on the GPU.
 //!
 //! Replies are limited by how fast the CPU reads the weights, and the GPU has
 //! its own path to memory. It takes the last rows of each large matrix. Its
@@ -27,6 +27,7 @@ const MODEL_BYTES: usize = 64 << 20;
 /// The layout of a repacked matrix, if the GPU has a program for it.
 fn format(kind: Kind) -> Option<RowFormat> {
     match kind {
+        Kind::Q4_0 => Some(RowFormat::Q4_0),
         Kind::Q8_0 => Some(RowFormat::Q8),
         Kind::Q4K => Some(RowFormat::Q4K),
         Kind::Q6K => Some(RowFormat::Q6K),
@@ -176,7 +177,7 @@ impl Gpu {
             cols: spans[i].cols as u32,
         };
         let parts: [RowPart; N] = std::array::from_fn(part);
-        let started = if formats[0] == RowFormat::Q8 {
+        let started = if matches!(formats[0], RowFormat::Q4_0 | RowFormat::Q8) {
             self.device.begin(&parts, x.q8()?.blocks().map(small))
         } else {
             self.device.begin(&parts, wide(x.k()?))

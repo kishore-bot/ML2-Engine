@@ -1,4 +1,5 @@
 //! Request-local paged KV. Only complete expired pages can be quantized.
+pub mod turbo;
 use super::{MAX_BATCH, Result, pool::Pool, unpack};
 use ml_tensor::quant::encode_halves;
 use std::sync::OnceLock;

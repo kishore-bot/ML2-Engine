@@ -852,56 +852,320 @@ fn is_tail_return(ops: &[Op], mut pc: usize) -> bool {
     false
 }
 
-/// Expand all epsilon transitions from `seeds`, returning consuming stacks and
-/// whether `ACCEPT` (empty stack) is reachable.
-fn expand_epsilon(grammar: &CompiledGrammar, seeds: Vec<Vec<u32>>) -> (Vec<Vec<u32>>, bool) {
-    let mut work = seeds;
-    let mut seen_eps: HashSet<Vec<u32>> = HashSet::new();
-    let mut seen_cons: HashSet<Vec<u32>> = HashSet::new();
-    let mut consuming: Vec<Vec<u32>> = Vec::new();
+#[inline]
+fn set_byte(mask: &mut [u64; 4], b: u8) {
+    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+}
+
+#[inline]
+fn set_byte_range(mask: &mut [u64; 4], lo: u8, hi: u8) {
+    if lo > hi {
+        return;
+    }
+    let w_lo = (lo >> 6) as usize;
+    let w_hi = (hi >> 6) as usize;
+    for (w, word) in mask.iter_mut().enumerate().take(w_hi + 1).skip(w_lo) {
+        let start = if w == w_lo { u32::from(lo & 63) } else { 0 };
+        let end = if w == w_hi { u32::from(hi & 63) } else { 63 };
+        let width = end - start + 1;
+        let bits = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << start
+        };
+        *word |= bits;
+    }
+}
+
+#[inline]
+fn mask_allows_byte(mask: &[u64; 4], b: u8) -> bool {
+    (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0
+}
+
+#[inline]
+fn utf8_lead_byte(cp: u32) -> u8 {
+    if cp <= 0x7F {
+        cp as u8
+    } else if cp <= 0x07FF {
+        0xC0 | ((cp >> 6) as u8)
+    } else if cp <= 0xFFFF {
+        0xE0 | ((cp >> 12) as u8)
+    } else {
+        0xF0 | ((cp >> 18) as u8)
+    }
+}
+
+impl CharClass {
+    /// Set bits in `mask` for every UTF-8 leading byte that can begin a valid
+    /// scalar value matched by this class.
+    fn set_first_bytes(&self, mask: &mut [u64; 4]) {
+        if !self.negated {
+            for &(lo_c, hi_c) in &self.ranges {
+                let lo = u32::from(lo_c);
+                let hi = u32::from(hi_c);
+                if lo <= 0x7F {
+                    set_byte_range(mask, lo as u8, hi.min(0x7F) as u8);
+                }
+                if hi >= 0x80 {
+                    let a = lo.max(0x80);
+                    set_byte_range(mask, utf8_lead_byte(a), utf8_lead_byte(hi));
+                }
+            }
+            return;
+        }
+
+        // Negated: ASCII bytes 0x00..=0x7F are exact complements of positive ranges.
+        let mut pos_ascii = [0u64; 4];
+        for &(lo_c, hi_c) in &self.ranges {
+            let lo = u32::from(lo_c);
+            if lo > 0x7F {
+                break;
+            }
+            let hi = u32::from(hi_c).min(0x7F);
+            set_byte_range(&mut pos_ascii, lo as u8, hi as u8);
+        }
+        mask[0] |= !pos_ascii[0];
+        mask[1] |= !pos_ascii[1];
+
+        // Non-ASCII valid UTF-8 lead bytes (0xC2..=0xF4): allow b0 iff its
+        // valid scalar range is not completely covered by a merged excluded range.
+        let mut r_idx = 0usize;
+        for b0 in 0xC2u8..=0xF4 {
+            let Some((lo, hi)) = utf8_prefix_range(&[b0]) else {
+                continue;
+            };
+            while r_idx < self.ranges.len() && u32::from(self.ranges[r_idx].1) < lo {
+                r_idx += 1;
+            }
+            let covered = self
+                .ranges
+                .get(r_idx)
+                .is_some_and(|&(r_lo, r_hi)| u32::from(r_lo) <= lo && u32::from(r_hi) >= hi);
+            if !covered {
+                set_byte(mask, b0);
+            }
+        }
+    }
+}
+
+const MAX_FREE_STACKS: usize = 1024;
+
+#[inline]
+fn clone_stack(free: &mut Vec<Vec<u32>>, src: &[u32]) -> Vec<u32> {
+    let mut v = free.pop().unwrap_or_default();
+    v.clear();
+    v.extend_from_slice(src);
+    v
+}
+
+#[inline]
+fn recycle_stack(free: &mut Vec<Vec<u32>>, mut v: Vec<u32>) {
+    if free.len() < MAX_FREE_STACKS {
+        v.clear();
+        free.push(v);
+    }
+}
+
+#[derive(Default)]
+struct EpsilonScratch {
+    work: Vec<Vec<u32>>,
+    consuming: Vec<Vec<u32>>,
+    seen_eps: HashSet<Vec<u32>>,
+    seen_cons: HashSet<Vec<u32>>,
+    free_stacks: Vec<Vec<u32>>,
+}
+
+impl EpsilonScratch {
+    fn reset_for_expand(&mut self) {
+        for v in self.seen_eps.drain() {
+            recycle_stack(&mut self.free_stacks, v);
+        }
+        for v in self.seen_cons.drain() {
+            recycle_stack(&mut self.free_stacks, v);
+        }
+        for v in self.consuming.drain(..) {
+            recycle_stack(&mut self.free_stacks, v);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MatchScratch {
+    probe_stacks: Vec<Vec<u32>>,
+    probe_accept: bool,
+    probe_partial: [u8; 3],
+    probe_partial_len: u8,
+    eps: EpsilonScratch,
+}
+
+impl MatchScratch {
+    fn reset_from(&mut self, src: &GrammarState) {
+        while self.probe_stacks.len() > src.stacks.len() {
+            if let Some(v) = self.probe_stacks.pop() {
+                recycle_stack(&mut self.eps.free_stacks, v);
+            }
+        }
+        for (i, s) in src.stacks.iter().enumerate() {
+            if i < self.probe_stacks.len() {
+                self.probe_stacks[i].clear();
+                self.probe_stacks[i].extend_from_slice(s);
+            } else {
+                self.probe_stacks
+                    .push(clone_stack(&mut self.eps.free_stacks, s));
+            }
+        }
+        self.probe_accept = src.accept;
+        self.probe_partial = src.partial;
+        self.probe_partial_len = src.partial_len;
+    }
+
+    fn feed_char(&mut self, grammar: &CompiledGrammar, ch: char) -> bool {
+        self.eps.work.clear();
+        for stack in &self.probe_stacks {
+            let Some(&pc) = stack.last() else {
+                continue;
+            };
+            if op_matches_char(&grammar.ops[pc as usize], ch) {
+                let mut advanced = clone_stack(&mut self.eps.free_stacks, stack);
+                if let Some(top) = advanced.last_mut() {
+                    *top = pc + 1;
+                }
+                self.eps.work.push(advanced);
+            }
+        }
+        if self.eps.work.is_empty() {
+            return false;
+        }
+        self.probe_accept = expand_epsilon_with(grammar, &mut self.eps);
+        std::mem::swap(&mut self.probe_stacks, &mut self.eps.consuming);
+        true
+    }
+
+    fn feed_byte(&mut self, grammar: &CompiledGrammar, b: u8) -> bool {
+        if self.probe_partial_len == 0 {
+            let Some(expected) = utf8_seq_len(b) else {
+                return false;
+            };
+            if expected == 1 {
+                return self.feed_char(grammar, char::from(b));
+            }
+            let Some((lo, hi)) = utf8_prefix_range(&[b]) else {
+                return false;
+            };
+            if !stacks_can_match_range(grammar, &self.probe_stacks, lo, hi) {
+                return false;
+            }
+            self.probe_partial[0] = b;
+            self.probe_partial_len = 1;
+            true
+        } else {
+            let b0 = self.probe_partial[0];
+            let Some(expected) = utf8_seq_len(b0) else {
+                return false;
+            };
+            let len = self.probe_partial_len as usize;
+            let mut tmp = [0u8; 4];
+            tmp[..len].copy_from_slice(&self.probe_partial[..len]);
+            tmp[len] = b;
+            let new_len = len + 1;
+            if new_len == expected as usize {
+                let Ok(s) = std::str::from_utf8(&tmp[..new_len]) else {
+                    return false;
+                };
+                let Some(ch) = s.chars().next() else {
+                    return false;
+                };
+                if !self.feed_char(grammar, ch) {
+                    return false;
+                }
+                self.probe_partial_len = 0;
+                true
+            } else {
+                let Some((lo, hi)) = utf8_prefix_range(&tmp[..new_len]) else {
+                    return false;
+                };
+                if !stacks_can_match_range(grammar, &self.probe_stacks, lo, hi) {
+                    return false;
+                }
+                self.probe_partial[len] = b;
+                self.probe_partial_len = new_len as u8;
+                true
+            }
+        }
+    }
+}
+
+/// Expand all epsilon transitions currently queued in `eps.work`, storing
+/// consuming stacks in `eps.consuming` and returning whether `ACCEPT`
+/// (empty stack) is reachable.
+fn expand_epsilon_with(grammar: &CompiledGrammar, eps: &mut EpsilonScratch) -> bool {
+    eps.reset_for_expand();
     let mut accept = false;
 
-    while let Some(mut stack) = work.pop() {
+    while let Some(mut stack) = eps.work.pop() {
         let Some(&pc_u32) = stack.last() else {
             accept = true;
+            recycle_stack(&mut eps.free_stacks, stack);
             continue;
         };
         let pc = pc_u32 as usize;
         match &grammar.ops[pc] {
             Op::Char(_) | Op::Class(_) => {
-                if consuming.len() < MAX_STATES && seen_cons.insert(stack.clone()) {
-                    consuming.push(stack);
+                if eps.consuming.len() < MAX_STATES && !eps.seen_cons.contains(&stack) {
+                    eps.seen_cons
+                        .insert(clone_stack(&mut eps.free_stacks, &stack));
+                    eps.consuming.push(stack);
+                } else {
+                    recycle_stack(&mut eps.free_stacks, stack);
                 }
             }
             Op::Return => {
                 stack.pop();
-                if seen_eps.len() < MAX_STATES * 4 && seen_eps.insert(stack.clone()) {
-                    work.push(stack);
+                if eps.seen_eps.len() < MAX_STATES * 4 && !eps.seen_eps.contains(&stack) {
+                    eps.seen_eps
+                        .insert(clone_stack(&mut eps.free_stacks, &stack));
+                    eps.work.push(stack);
+                } else {
+                    recycle_stack(&mut eps.free_stacks, stack);
                 }
             }
             Op::Jump(target) => {
                 if let Some(top) = stack.last_mut() {
                     *top = *target as u32;
                 }
-                if seen_eps.len() < MAX_STATES * 4 && seen_eps.insert(stack.clone()) {
-                    work.push(stack);
+                if eps.seen_eps.len() < MAX_STATES * 4 && !eps.seen_eps.contains(&stack) {
+                    eps.seen_eps
+                        .insert(clone_stack(&mut eps.free_stacks, &stack));
+                    eps.work.push(stack);
+                } else {
+                    recycle_stack(&mut eps.free_stacks, stack);
                 }
             }
             Op::Split(a, b) => {
-                if seen_eps.len() < MAX_STATES * 4 {
-                    let mut branch_b = stack.clone();
+                if eps.seen_eps.len() < MAX_STATES * 4 {
+                    let mut branch_b = clone_stack(&mut eps.free_stacks, &stack);
                     if let Some(top) = branch_b.last_mut() {
                         *top = *b as u32;
                     }
-                    if seen_eps.insert(branch_b.clone()) {
-                        work.push(branch_b);
+                    if !eps.seen_eps.contains(&branch_b) {
+                        eps.seen_eps
+                            .insert(clone_stack(&mut eps.free_stacks, &branch_b));
+                        eps.work.push(branch_b);
+                    } else {
+                        recycle_stack(&mut eps.free_stacks, branch_b);
                     }
                     if let Some(top) = stack.last_mut() {
                         *top = *a as u32;
                     }
-                    if seen_eps.insert(stack.clone()) {
-                        work.push(stack);
+                    if !eps.seen_eps.contains(&stack) {
+                        eps.seen_eps
+                            .insert(clone_stack(&mut eps.free_stacks, &stack));
+                        eps.work.push(stack);
+                    } else {
+                        recycle_stack(&mut eps.free_stacks, stack);
                     }
+                } else {
+                    recycle_stack(&mut eps.free_stacks, stack);
                 }
             }
             Op::Call(rule_id) => {
@@ -914,6 +1178,7 @@ fn expand_epsilon(grammar: &CompiledGrammar, seeds: Vec<Vec<u32>>) -> (Vec<Vec<u
                     }
                 } else {
                     if stack.len() >= MAX_STACK_DEPTH {
+                        recycle_stack(&mut eps.free_stacks, stack);
                         continue;
                     }
                     if let Some(top) = stack.last_mut() {
@@ -921,14 +1186,18 @@ fn expand_epsilon(grammar: &CompiledGrammar, seeds: Vec<Vec<u32>>) -> (Vec<Vec<u
                     }
                     stack.push(entry);
                 }
-                if seen_eps.len() < MAX_STATES * 4 && seen_eps.insert(stack.clone()) {
-                    work.push(stack);
+                if eps.seen_eps.len() < MAX_STATES * 4 && !eps.seen_eps.contains(&stack) {
+                    eps.seen_eps
+                        .insert(clone_stack(&mut eps.free_stacks, &stack));
+                    eps.work.push(stack);
+                } else {
+                    recycle_stack(&mut eps.free_stacks, stack);
                 }
             }
         }
     }
 
-    (consuming, accept)
+    accept
 }
 
 /// Expected UTF-8 sequence length from a valid leading byte, or `None` if invalid.
@@ -1051,14 +1320,39 @@ fn op_matches_range(op: &Op, lo: u32, hi: u32) -> bool {
     }
 }
 
+#[inline]
+fn stacks_can_match_char(grammar: &CompiledGrammar, stacks: &[Vec<u32>], ch: char) -> bool {
+    stacks.iter().any(|stack| {
+        stack
+            .last()
+            .is_some_and(|&pc| op_matches_char(&grammar.ops[pc as usize], ch))
+    })
+}
+
+#[inline]
+fn stacks_can_match_range(
+    grammar: &CompiledGrammar,
+    stacks: &[Vec<u32>],
+    lo: u32,
+    hi: u32,
+) -> bool {
+    stacks.iter().any(|stack| {
+        stack
+            .last()
+            .is_some_and(|&pc| op_matches_range(&grammar.ops[pc as usize], lo, hi))
+    })
+}
+
 impl GrammarState {
     /// Start recognizing from the grammar's `root` rule.
     pub fn new(grammar: &Grammar) -> Self {
         let entry = grammar.compiled.rule_entry[grammar.compiled.root] as u32;
-        let (stacks, accept) = expand_epsilon(&grammar.compiled, vec![vec![entry]]);
+        let mut eps = EpsilonScratch::default();
+        eps.work.push(vec![entry]);
+        let accept = expand_epsilon_with(&grammar.compiled, &mut eps);
         Self {
             grammar: Arc::clone(&grammar.compiled),
-            stacks,
+            stacks: eps.consuming,
             accept,
             partial: [0; 3],
             partial_len: 0,
@@ -1070,102 +1364,51 @@ impl GrammarState {
         self.partial_len == 0 && self.accept
     }
 
-    /// Zero-allocation check whether any active stack can match `ch`.
-    fn can_match_char(&self, ch: char) -> bool {
-        self.stacks.iter().any(|stack| {
-            stack
-                .last()
-                .is_some_and(|&pc| op_matches_char(&self.grammar.ops[pc as usize], ch))
-        })
-    }
-
-    /// Zero-allocation check whether any active stack can match some scalar in `[lo, hi]`.
-    fn can_match_range(&self, lo: u32, hi: u32) -> bool {
-        self.stacks.iter().any(|stack| {
-            stack
-                .last()
-                .is_some_and(|&pc| op_matches_range(&self.grammar.ops[pc as usize], lo, hi))
-        })
-    }
-
-    fn feed_char(&mut self, ch: char) -> bool {
-        let mut next_seeds = Vec::new();
+    /// Return a 256-bit mask of first bytes that may validly follow this state.
+    ///
+    /// Bit `b` is `(mask[b >> 6] >> (b & 63)) & 1`.
+    /// At a UTF-8 code-point boundary (`partial_len == 0`), the mask is exact
+    /// against [`Self::can_accept_bytes`]`(&[b])`. When mid-codepoint
+    /// (`partial_len > 0`), all UTF-8 continuation bytes `0x80..=0xBF` are
+    /// conservatively marked while any active stack remains.
+    pub fn allowed_first_bytes(&self) -> [u64; 4] {
+        if self.stacks.is_empty() {
+            return [0; 4];
+        }
+        if self.partial_len > 0 {
+            return [0, 0, u64::MAX, 0];
+        }
+        let mut mask = [0u64; 4];
+        let mut utf8_buf = [0u8; 4];
         for stack in &self.stacks {
             let Some(&pc) = stack.last() else {
                 continue;
             };
-            if op_matches_char(&self.grammar.ops[pc as usize], ch) {
-                let mut advanced = stack.clone();
-                if let Some(top) = advanced.last_mut() {
-                    *top = pc + 1;
+            match &self.grammar.ops[pc as usize] {
+                Op::Char(ch) => {
+                    let b0 = ch.encode_utf8(&mut utf8_buf).as_bytes()[0];
+                    set_byte(&mut mask, b0);
                 }
-                next_seeds.push(advanced);
+                Op::Class(cc) => {
+                    cc.set_first_bytes(&mut mask);
+                }
+                _ => {}
             }
         }
-        if next_seeds.is_empty() {
-            return false;
+        mask
+    }
+
+    fn simulate_bytes_with(&self, bytes: &[u8], scratch: &mut MatchScratch) -> bool {
+        scratch.reset_from(self);
+        for &b in bytes {
+            if !scratch.feed_byte(&self.grammar, b) {
+                return false;
+            }
         }
-        let (stacks, accept) = expand_epsilon(&self.grammar, next_seeds);
-        self.stacks = stacks;
-        self.accept = accept;
         true
     }
 
-    fn feed_byte(&mut self, b: u8) -> bool {
-        if self.partial_len == 0 {
-            let Some(expected) = utf8_seq_len(b) else {
-                return false;
-            };
-            if expected == 1 {
-                return self.feed_char(char::from(b));
-            }
-            let Some((lo, hi)) = utf8_prefix_range(&[b]) else {
-                return false;
-            };
-            if !self.can_match_range(lo, hi) {
-                return false;
-            }
-            self.partial[0] = b;
-            self.partial_len = 1;
-            true
-        } else {
-            let b0 = self.partial[0];
-            let Some(expected) = utf8_seq_len(b0) else {
-                return false;
-            };
-            let len = self.partial_len as usize;
-            let mut tmp = [0u8; 4];
-            tmp[..len].copy_from_slice(&self.partial[..len]);
-            tmp[len] = b;
-            let new_len = len + 1;
-            if new_len == expected as usize {
-                let Ok(s) = std::str::from_utf8(&tmp[..new_len]) else {
-                    return false;
-                };
-                let Some(ch) = s.chars().next() else {
-                    return false;
-                };
-                if !self.feed_char(ch) {
-                    return false;
-                }
-                self.partial_len = 0;
-                true
-            } else {
-                let Some((lo, hi)) = utf8_prefix_range(&tmp[..new_len]) else {
-                    return false;
-                };
-                if !self.can_match_range(lo, hi) {
-                    return false;
-                }
-                self.partial[len] = b;
-                self.partial_len = new_len as u8;
-                true
-            }
-        }
-    }
-
-    /// Check whether feeding `bytes` leaves at least one valid partial or complete parse.
-    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+    fn can_accept_bytes_with(&self, bytes: &[u8], scratch: &mut MatchScratch) -> bool {
         if bytes.is_empty() {
             return self.accept || !self.stacks.is_empty();
         }
@@ -1176,42 +1419,46 @@ impl GrammarState {
                 return false;
             };
             if expected == 1 {
-                if !self.can_match_char(char::from(b0)) {
+                if !stacks_can_match_char(&self.grammar, &self.stacks, char::from(b0)) {
                     return false;
-                }
-                if bytes.len() == 1 {
-                    return true;
                 }
             } else {
                 let Some((lo, hi)) = utf8_prefix_range(&[b0]) else {
                     return false;
                 };
-                if !self.can_match_range(lo, hi) {
+                if !stacks_can_match_range(&self.grammar, &self.stacks, lo, hi) {
                     return false;
                 }
-                if bytes.len() == 1 {
-                    return true;
-                }
+            }
+            if bytes.len() == 1 {
+                return true;
             }
         }
-        let mut probe = self.clone();
-        for &b in bytes {
-            if !probe.feed_byte(b) {
-                return false;
-            }
-        }
-        true
+        self.simulate_bytes_with(bytes, scratch)
+    }
+
+    /// Check whether feeding `bytes` leaves at least one valid partial or complete parse.
+    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+        let mut scratch = MatchScratch::default();
+        self.can_accept_bytes_with(bytes, &mut scratch)
     }
 
     /// Commit `bytes`, updating internal matcher state.
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let mut next = self.clone();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = MatchScratch::default();
+        scratch.reset_from(self);
         for &b in bytes {
-            if !next.feed_byte(b) {
+            if !scratch.feed_byte(&self.grammar, b) {
                 return Err(Error::Invalid("input rejected by grammar"));
             }
         }
-        *self = next;
+        std::mem::swap(&mut self.stacks, &mut scratch.probe_stacks);
+        self.accept = scratch.probe_accept;
+        self.partial = scratch.probe_partial;
+        self.partial_len = scratch.probe_partial_len;
         Ok(())
     }
 
@@ -1233,8 +1480,10 @@ impl GrammarState {
 
     /// Pick the highest-scoring token allowed by the grammar.
     ///
-    /// Fast path: checks the top-1 raw token first without sorting. Only sorts
-    /// remaining finite candidates if top-1 is rejected.
+    /// Fast path: checks the top-1 raw token first without sorting. When top-1
+    /// is rejected, computes a 256-bit [`Self::allowed_first_bytes`] mask once,
+    /// filters out invalid first bytes before sorting, and reuses a single
+    /// scratch buffer across remaining multi-byte candidate checks.
     pub fn pick_greedy<'a>(
         &self,
         raw_scores: &[f32],
@@ -1257,17 +1506,43 @@ impl GrammarState {
             return Ok(top);
         }
 
+        let complete = self.is_complete();
+        let mask = self.allowed_first_bytes();
         let mut candidates: Vec<(usize, f32)> = raw_scores
             .iter()
             .enumerate()
             .filter_map(|(id, &score)| {
-                (id != top && score != f32::NEG_INFINITY).then_some((id, score))
+                if id == top || score == f32::NEG_INFINITY {
+                    return None;
+                }
+                if is_end(id) {
+                    return complete.then_some((id, score));
+                }
+                let piece = piece_of(id)?;
+                if piece.is_empty() || !mask_allows_byte(&mask, piece[0]) {
+                    return None;
+                }
+                Some((id, score))
             })
             .collect();
         candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let partial = self.partial_len != 0;
+        let mut scratch = MatchScratch::default();
         for (id, _) in candidates {
-            if self.allow_token(id, &piece_of, &is_end) {
+            if is_end(id) {
+                return Ok(id);
+            }
+            let Some(piece) = piece_of(id) else {
+                continue;
+            };
+            if piece.is_empty() || !mask_allows_byte(&mask, piece[0]) {
+                continue;
+            }
+            if piece.len() == 1 && !partial {
+                return Ok(id);
+            }
+            if self.simulate_bytes_with(piece, &mut scratch) {
                 return Ok(id);
             }
         }
@@ -1434,5 +1709,315 @@ mod tests {
         }
         s.advance_bytes(b"b").unwrap();
         assert!(s.is_complete());
+    }
+
+    fn assert_mask_sound(label: &str, state: &GrammarState) {
+        let mask = state.allowed_first_bytes();
+        for b in 0u8..=255 {
+            let allowed_by_sim = state.can_accept_bytes(&[b]);
+            let allowed_by_mask = mask_allows_byte(&mask, b);
+            assert!(
+                !allowed_by_sim || allowed_by_mask,
+                "{label}: false negative for byte {b:#04x} (partial_len={})",
+                state.partial_len
+            );
+            if state.partial_len == 0 {
+                assert_eq!(
+                    allowed_by_mask, allowed_by_sim,
+                    "{label}: mask not exact at code-point boundary for byte {b:#04x}"
+                );
+            }
+        }
+    }
+
+    fn reference_pick_greedy<'a>(
+        state: &GrammarState,
+        raw_scores: &[f32],
+        piece_of: impl Fn(usize) -> Option<&'a [u8]>,
+        is_end: impl Fn(usize) -> bool,
+    ) -> Result<usize, Error> {
+        let mut best_id: Option<usize> = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for (id, &score) in raw_scores.iter().enumerate() {
+            if score.is_nan() || score == f32::INFINITY {
+                return Err(Error::InvalidLogits);
+            }
+            if score > best_score {
+                best_id = Some(id);
+                best_score = score;
+            }
+        }
+        let top = best_id.ok_or(Error::InvalidLogits)?;
+        if state.allow_token(top, &piece_of, &is_end) {
+            return Ok(top);
+        }
+        let mut candidates: Vec<(usize, f32)> = raw_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &score)| {
+                (id != top && score != f32::NEG_INFINITY).then_some((id, score))
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (id, _) in candidates {
+            if state.allow_token(id, &piece_of, &is_end) {
+                return Ok(id);
+            }
+        }
+        Err(Error::InvalidLogits)
+    }
+
+    #[test]
+    fn allowed_first_bytes_soundness_across_grammars() {
+        // 1. Voice command grammar at every step through completion.
+        let vc =
+            Grammar::parse(r#"root ::= ("read" | "write") " " [A-Z]{2} " " [0-9]+ " " [0-9]+"#)
+                .unwrap();
+        let mut s = GrammarState::new(&vc);
+        assert_mask_sound("vc/init", &s);
+        for (i, &b) in b"read AB 12 34".iter().enumerate() {
+            s.advance_bytes(&[b]).unwrap();
+            assert_mask_sound(&format!("vc/step-{i}"), &s);
+        }
+        assert!(s.is_complete());
+
+        // 2. JSON grammar across object, string, escape, number, and complete states.
+        let json = Grammar::parse(
+            r#"
+            root   ::= object | array
+            object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
+            array  ::= "[" ws ( value ("," ws value)* )? "]" ws
+            value  ::= object | array | string | number | ("true" | "false" | "null") ws
+            string ::= "\"" ( [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\"" ws
+            number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)? ws
+            ws     ::= ([ \t\n\r])*
+        "#,
+        )
+        .unwrap();
+        let mut js = GrammarState::new(&json);
+        assert_mask_sound("json/init", &js);
+        for (i, chunk) in [
+            b"{" as &[u8],
+            b"\"k\": ",
+            b"\"hi\\",
+            b"u004",
+            b"1",
+            b"\"",
+            b", \"n\": -",
+            b"12",
+            b".5",
+            b"}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            js.advance_bytes(chunk).unwrap();
+            assert_mask_sound(&format!("json/chunk-{i}"), &js);
+        }
+        assert!(js.is_complete());
+
+        // 3. Negated character classes including boundary/surrogate-adjacent ranges.
+        for (label, src) in [
+            ("neg/newline", r#"root ::= [^\n]+ "\n""#),
+            ("neg/json-str", r#"root ::= [^"\\\x00-\x1f]+"#),
+            ("neg/2byte-all", r#"root ::= [^\u0080-\u07FF]+"#),
+            ("neg/ed-partial", r#"root ::= [^\uD000-\uD7FE]+"#),
+            ("neg/ed-full", r#"root ::= [^\uD000-\uD7FF]+"#),
+            ("neg/surr-span", r#"root ::= [^\uD7FF-\uE000]+"#),
+            ("neg/f0-partial", r#"root ::= [^\U00010000-\U0003FFFE]+"#),
+            ("neg/f4-full", r#"root ::= [^\U00100000-\U0010FFFF]+"#),
+            ("neg/all", r#"root ::= [^\x00-\U0010FFFF]"#),
+            (
+                "pos/utf8-span",
+                r#"root ::= [\u0070-\uD7FF\uE000-\U00100000]"#,
+            ),
+        ] {
+            let g = Grammar::parse(src).unwrap();
+            let st = GrammarState::new(&g);
+            assert_mask_sound(label, &st);
+        }
+
+        // 4. Multi-byte UTF-8 mid-codepoint states (2-, 3-, and 4-byte code points).
+        let utf8_g = Grammar::parse(r#"root ::= "é中🚀""#).unwrap();
+        let mut us = GrammarState::new(&utf8_g);
+        let full = "é中🚀".as_bytes();
+        for (i, &b) in full.iter().enumerate() {
+            assert_mask_sound(&format!("utf8/before-{i}"), &us);
+            us.advance_bytes(&[b]).unwrap();
+        }
+        assert_mask_sound("utf8/complete", &us);
+        assert_eq!(us.allowed_first_bytes(), [0; 4]);
+
+        // Mid-codepoint on negated class for boundary lead bytes 0xE0, 0xED, 0xF0, 0xF4.
+        let any_g = Grammar::parse(r#"root ::= [^x]+"#).unwrap();
+        for lead in [0xE0u8, 0xED, 0xF0, 0xF4] {
+            let mut st = GrammarState::new(&any_g);
+            st.advance_bytes(&[lead]).unwrap();
+            assert_eq!(st.partial_len, 1);
+            let mask = st.allowed_first_bytes();
+            assert_eq!(mask, [0, 0, u64::MAX, 0]);
+            assert_mask_sound(&format!("mid/{lead:#x}"), &st);
+        }
+
+        // 5. Complete state with no remaining transitions vs optional tail.
+        let done_g = Grammar::parse(r#"root ::= "x""#).unwrap();
+        let mut ds = GrammarState::new(&done_g);
+        ds.advance_bytes(b"x").unwrap();
+        assert!(ds.is_complete());
+        assert_eq!(ds.allowed_first_bytes(), [0; 4]);
+        assert_mask_sound("done/exact", &ds);
+
+        let opt_g = Grammar::parse(r#"root ::= "a" "b"*"#).unwrap();
+        let mut os = GrammarState::new(&opt_g);
+        os.advance_bytes(b"a").unwrap();
+        assert!(os.is_complete());
+        assert_mask_sound("done/optional-tail", &os);
+        assert!(mask_allows_byte(&os.allowed_first_bytes(), b'b'));
+    }
+
+    #[test]
+    fn pick_greedy_matches_reference_for_multibyte_json_and_voice() {
+        // Multi-byte UTF-8 with split code points, invalid bytes, empty piece, and ties.
+        let utf8_g = Grammar::parse(r#"root ::= "café🚀""#).unwrap();
+        let mut us = GrammarState::new(&utf8_g);
+        let rocket = "🚀".as_bytes();
+        let pieces: Vec<&[u8]> = vec![
+            b"",          // 0: EOS
+            b"",          // 1: empty non-EOS
+            b"bad",       // 2: invalid prefix
+            b"caf",       // 3: valid ASCII prefix
+            b"caX",       // 4: matching byte 0, invalid byte 2
+            &[0xFF],      // 5: invalid UTF-8 lead
+            &[0xC3],      // 6: lead byte of 'é'
+            &[0xA9],      // 7: cont byte of 'é'
+            &[0x80],      // 8: wrong cont byte
+            &rocket[..2], // 9: first 2 bytes of '🚀'
+            &rocket[2..], // 10: last 2 bytes of '🚀'
+            b"!",         // 11: trailing junk
+        ];
+        let is_end = |id: usize| id == 0;
+        let piece_of = |id: usize| Some(pieces[id]);
+
+        let score_sets: &[&[f32]] = &[
+            &[
+                99.0, 98.0, 50.0, 5.0, 40.0, 60.0, 1.0, 2.0, 3.0, 4.0, 0.0, 10.0,
+            ],
+            &[
+                99.0, 98.0, 50.0, 1.0, 40.0, 60.0, 5.0, 5.0, 5.0, 4.0, 0.0, 10.0,
+            ],
+            &[
+                99.0, 98.0, 50.0, 1.0, 40.0, 60.0, 2.0, 5.0, 5.0, 4.0, 0.0, 10.0,
+            ],
+            &[
+                99.0, 98.0, 50.0, 1.0, 40.0, 60.0, 2.0, 3.0, 5.0, 8.0, 1.0, 10.0,
+            ],
+            &[
+                99.0, 98.0, 50.0, 1.0, 40.0, 60.0, 2.0, 3.0, 5.0, 4.0, 8.0, 10.0,
+            ],
+            &[
+                10.0, 98.0, 50.0, 1.0, 40.0, 60.0, 2.0, 3.0, 5.0, 4.0, 8.0, 10.0,
+            ],
+        ];
+        for (step, scores) in score_sets.iter().enumerate() {
+            let expected = reference_pick_greedy(&us, scores, piece_of, is_end).unwrap();
+            let actual = us.pick_greedy(scores, piece_of, is_end).unwrap();
+            assert_eq!(actual, expected, "utf8 step {step}");
+            if !is_end(actual) {
+                us.advance_bytes(pieces[actual]).unwrap();
+            }
+        }
+        assert!(us.is_complete());
+
+        // Voice command grammar with distractors sharing first bytes.
+        let vc =
+            Grammar::parse(r#"root ::= ("read" | "write") " " [A-Z]{2} " " [0-9]+ " " [0-9]+"#)
+                .unwrap();
+        let mut vs = GrammarState::new(&vc);
+        let vc_pieces: &[&[u8]] = &[
+            b"",       // 0: EOS
+            b"reax",   // 1: shares "rea", fails at 'x'
+            b"read ",  // 2: valid
+            b"write ", // 3: valid
+            b"AB",     // 4: valid
+            b"Ab",     // 5: shares 'A', fails at 'b'
+            b" 12",    // 6: valid
+            b" 1x",    // 7: shares " 1", fails at 'x'
+            b" 345",   // 8: valid
+            b"",       // 9: empty non-EOS
+        ];
+        let vc_end = |id: usize| id == 0;
+        let vc_piece = |id: usize| Some(vc_pieces[id]);
+        for scores in [
+            [50.0f32, 40.0, 10.0, 10.0, 1.0, 1.0, 1.0, 1.0, 1.0, 99.0],
+            [50.0, 40.0, 1.0, 1.0, 10.0, 20.0, 1.0, 1.0, 1.0, 99.0],
+            [50.0, 40.0, 1.0, 1.0, 1.0, 20.0, 10.0, 30.0, 1.0, 99.0],
+            [50.0, 40.0, 1.0, 1.0, 1.0, 20.0, 1.0, 30.0, 10.0, 99.0],
+            [5.0, 40.0, 1.0, 1.0, 1.0, 20.0, 1.0, 30.0, 1.0, 99.0],
+        ] {
+            let expected = reference_pick_greedy(&vs, &scores, vc_piece, vc_end).unwrap();
+            let actual = vs.pick_greedy(&scores, vc_piece, vc_end).unwrap();
+            assert_eq!(actual, expected);
+            if !vc_end(actual) {
+                vs.advance_bytes(vc_pieces[actual]).unwrap();
+            }
+        }
+        assert!(vs.is_complete());
+
+        // JSON grammar with distractors, multi-byte string, and EOS gating.
+        let json = Grammar::parse(
+            r#"
+            root   ::= object
+            object ::= "{" string ":" value "}"
+            value  ::= "true" | "false" | "null"
+            string ::= "\"" [^"\\\x00-\x1f]* "\""
+        "#,
+        )
+        .unwrap();
+        let mut js = GrammarState::new(&json);
+        let j_pieces: &[&[u8]] = &[
+            b"",          // 0: EOS
+            b"[",         // 1: invalid root
+            b"{",         // 2: valid
+            b"\"caf\xC3", // 3: valid partial UTF-8 inside string
+            b"\xA9\":",   // 4: finishes 'é' and closes key + ':'
+            b"truX",      // 5: shares "tru", fails at 'X'
+            b"true",      // 6: valid
+            b"}",         // 7: valid
+            b"",          // 8: empty non-EOS
+        ];
+        let j_end = |id: usize| id == 0;
+        let j_piece = |id: usize| Some(j_pieces[id]);
+        for scores in [
+            [90.0f32, 80.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 99.0],
+            [90.0, 80.0, 1.0, 5.0, 1.0, 1.0, 1.0, 1.0, 99.0],
+            [90.0, 80.0, 1.0, 1.0, 5.0, 1.0, 1.0, 1.0, 99.0],
+            [90.0, 80.0, 1.0, 1.0, 1.0, 50.0, 5.0, 1.0, 99.0],
+            [90.0, 80.0, 1.0, 1.0, 1.0, 50.0, 1.0, 5.0, 99.0],
+            [1.0, 80.0, 1.0, 1.0, 1.0, 50.0, 1.0, 1.0, 99.0],
+        ] {
+            let expected = reference_pick_greedy(&js, &scores, j_piece, j_end).unwrap();
+            let actual = js.pick_greedy(&scores, j_piece, j_end).unwrap();
+            assert_eq!(actual, expected);
+            if !j_end(actual) {
+                js.advance_bytes(j_pieces[actual]).unwrap();
+            }
+        }
+        assert!(js.is_complete());
+
+        // Error cases: NaN, +Inf, and no allowed candidate.
+        let one = Grammar::parse(r#"root ::= "a""#).unwrap();
+        let os = GrammarState::new(&one);
+        assert!(matches!(
+            os.pick_greedy(&[f32::NAN, 1.0], |_| Some(b"a"), |_| false),
+            Err(Error::InvalidLogits)
+        ));
+        assert!(matches!(
+            os.pick_greedy(&[f32::INFINITY, 1.0], |_| Some(b"a"), |_| false),
+            Err(Error::InvalidLogits)
+        ));
+        assert!(matches!(
+            os.pick_greedy(&[1.0, 2.0], |_| Some(b"b"), |_| false),
+            Err(Error::InvalidLogits)
+        ));
     }
 }

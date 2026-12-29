@@ -24,7 +24,8 @@ const X0C: usize = 11;
 const X30: usize = 12;
 const XC0: usize = 13;
 const X3C: usize = 14;
-const FIXED: usize = 15;
+const X88: usize = 15;
+const FIXED: usize = 16;
 /// Blocks whose weights are loaded and computed together.
 const BATCH: usize = 2;
 
@@ -35,6 +36,7 @@ const AND: u64 = 28;
 const OR: u64 = 29;
 const XOR: u64 = 31;
 const SHR: u64 = 55;
+const ASHR: u64 = 56;
 /// Negates a float source of `alu`.
 const NEG: u64 = 1 << 14;
 
@@ -65,7 +67,7 @@ pub(crate) struct Shape {
 /// 16 constants.
 pub(crate) const fn max_blocks(format: RowFormat) -> usize {
     match format {
-        RowFormat::Q8 | RowFormat::Q8Top => 80,
+        RowFormat::Q4_0 | RowFormat::Q8 | RowFormat::Q8Top => 80,
         RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => 10,
     }
 }
@@ -74,7 +76,7 @@ pub(crate) const fn max_blocks(format: RowFormat) -> usize {
 pub(crate) const fn block_len(format: RowFormat) -> usize {
     match format {
         // 32 activations, scale, bias.
-        RowFormat::Q8 | RowFormat::Q8Top => 10,
+        RowFormat::Q4_0 | RowFormat::Q8 | RowFormat::Q8Top => 10,
         RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => k::BLOCK_WORDS,
     }
 }
@@ -82,7 +84,9 @@ pub(crate) const fn block_len(format: RowFormat) -> usize {
 /// Vec4 registers of a program.
 pub(crate) const fn registers(format: RowFormat) -> u32 {
     match format {
-        RowFormat::Q8 | RowFormat::Q8Top => ((WORK + 8 * BATCH as u64) / 4) as u32,
+        RowFormat::Q4_0 | RowFormat::Q8 | RowFormat::Q8Top => {
+            ((WORK + 8 * BATCH as u64) / 4) as u32
+        }
         RowFormat::Q4K | RowFormat::Q6K | RowFormat::Q6Top => k::REGISTERS,
     }
 }
@@ -123,7 +127,7 @@ impl Head {
         ]);
         c.extend(halves(self.spill));
         c.extend([0x0f0f_0f0f, 0x0303_0303, 0x0c0c_0c0c]);
-        c.extend([0x3030_3030, 0xc0c0_c0c0, 0x3c3c_3c3c]);
+        c.extend([0x3030_3030, 0xc0c0_c0c0, 0x3c3c_3c3c, 0x8888_8888]);
         c.resize(head_words(shape.blocks), 0);
         c
     }
@@ -318,19 +322,21 @@ fn store_word(src: u64, base: usize, offset: u64, bytes: u64) -> u64 {
 pub(crate) fn program(shape: Shape) -> Image {
     assert!((1..=max_blocks(shape.format)).contains(&shape.blocks));
     match shape.format {
-        RowFormat::Q8 | RowFormat::Q8Top => small(shape),
+        RowFormat::Q4_0 | RowFormat::Q8 | RowFormat::Q8Top => small(shape),
         RowFormat::Q4K => k::q4(shape),
         RowFormat::Q6K => k::q6(shape),
         RowFormat::Q6Top => k::q6_top(shape),
     }
 }
 
-/// Q8_0, or its top bits. Every slice writes its sums where the scores go.
+/// Q4_0, Q8_0, or the top bits of Q8_0. Every slice writes its sums where the
+/// scores go.
 fn small(shape: Shape) -> Image {
     let Shape { format, blocks, .. } = shape;
     let c = |i: usize| 0x1000 | i as u64;
     let fixed = 2 * blocks;
     // Four columns of a row lie together, eight without the low bits.
+    let q4 = format == RowFormat::Q4_0;
     let top = format == RowFormat::Q8Top;
     let (row_shift, row_step) = if top { (2, 32) } else { (3, 64) };
     let mut code = prologue();
@@ -356,9 +362,22 @@ fn small(shape: Shape) -> Image {
         let count = BATCH.min(blocks - first);
         for j in 0..count as u64 {
             let base = 2 * (first as u64 + j);
-            for k in 0..4 {
-                let (size, dst) = if top { (1, 4 + k) } else { (2, 2 * k) };
-                code.push(load(3, size, BANK + 8 * j + dst, base, ROW, row_step * k));
+            if q4 {
+                for k in 0..2 {
+                    code.push(load(
+                        3,
+                        2,
+                        BANK + 8 * j + 4 + 2 * k,
+                        base,
+                        ROW,
+                        row_step * k,
+                    ));
+                }
+            } else {
+                for k in 0..4 {
+                    let (size, dst) = if top { (1, 4 + k) } else { (2, 2 * k) };
+                    code.push(load(3, size, BANK + 8 * j + dst, base, ROW, row_step * k));
+                }
             }
             code.push(load(0, 1, 2 * (SCALE + j), base, SCALE_ROW, 0));
         }
@@ -368,7 +387,17 @@ fn small(shape: Shape) -> Image {
             let w: [u64; 8] = std::array::from_fn(|i| BANK + (8 * j + i) as u64);
             let v: [u64; 8] = std::array::from_fn(|i| WORK + (8 * j + i) as u64);
             let x = head_words(blocks) + block_len(format) * (first + j);
-            if top {
+            if q4 {
+                // Each byte of Wide4 is (file_byte ^ 0x88), packing low nibbles
+                // for columns 0..16 and high nibbles for columns 16..32. XORing
+                // 0x88 restores unsigned file nibbles (value + 8) in [0, 15].
+                for k in 0..4 {
+                    batch.alu(XOR, w[4 + k], w[4 + k], c(fixed + X88));
+                    batch.alu(AND, w[k], w[4 + k], c(fixed + X0F));
+                    batch.alu(SHR, w[4 + k], w[4 + k], IMMEDIATE | 4);
+                    batch.alu(AND, w[4 + k], w[4 + k], c(fixed + X0F));
+                }
+            } else if top {
                 // The low nibbles are columns 0 to 16, the high ones the rest.
                 for k in 0..4 {
                     batch.alu(SHL, w[k], w[4 + k], IMMEDIATE | 4);
@@ -378,7 +407,9 @@ fn small(shape: Shape) -> Image {
             }
             // Three sums, so that dot products need not wait for each other.
             for (k, &w) in w.iter().enumerate() {
-                batch.alu(XOR, w, w, c(fixed + X80));
+                if !q4 {
+                    batch.alu(XOR, w, w, c(fixed + X80));
+                }
                 let sum = v[k % 3];
                 batch.dot(sum, c(x + k), w, if k < 3 { ZERO } else { sum });
             }
@@ -387,10 +418,18 @@ fn small(shape: Shape) -> Image {
             batch.alu(MUL_F, d, d, c(x + 8));
             batch.alu(ADD_S, v[1], v[1], v[2]);
             batch.alu(ADD_S, v[0], v[0], v[1]);
-            if top {
-                batch.alu(SHL, v[0], v[0], IMMEDIATE | 1);
+            if q4 {
+                // The shared Q8 bias is -128 * sum(x); shifting right by 4
+                // yields exact -8 * sum(x) for the (value + 8) nibbles.
+                batch.alu(ADD_S, v[5], ZERO, c(x + 9));
+                batch.alu(ASHR, v[5], v[5], IMMEDIATE | 4);
+                batch.alu(ADD_S, v[0], v[0], v[5]);
+            } else {
+                if top {
+                    batch.alu(SHL, v[0], v[0], IMMEDIATE | 1);
+                }
+                batch.alu(ADD_S, v[0], v[0], c(x + 9));
             }
-            batch.alu(ADD_S, v[0], v[0], c(x + 9));
             batch.float(f, v[0], false);
             batch.fused(ACC, f, d, c(fixed + SPLIT), w, v);
         }
@@ -470,6 +509,7 @@ mod tests {
     #[test]
     fn programs_fit_the_constant_file_and_name_only_reserved_registers() {
         for format in [
+            RowFormat::Q4_0,
             RowFormat::Q8,
             RowFormat::Q8Top,
             RowFormat::Q4K,

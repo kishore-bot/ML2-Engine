@@ -328,6 +328,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         (RowFormat::Q4K, 144, 128),
         (RowFormat::Q6K, 210, 64),
         (RowFormat::Q8, 34, 64),
+        (RowFormat::Q4_0, 18, 64),
     ] {
         let stride = cols / format.block_cols() * block;
         let mut data: Vec<u8> = (0..rows * stride).map(|_| noise(&mut seed) as u8).collect();
@@ -370,9 +371,16 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
                 Q6kMatrix::place(&mut data, stride, &mut Serial).unwrap();
                 scores = q6_scores(&raw, stride, &k);
             }
-            _ => {
+            RowFormat::Q8 => {
                 Ref32::place(Kind::Q8_0, &mut data, stride, &mut Serial).unwrap();
                 let matrix = Ref32::placed(Kind::Q8_0, &data, stride).unwrap();
+                matrix
+                    .dot_one(&small, 0, rows, |i, v| scores[i] = v)
+                    .unwrap();
+            }
+            _ => {
+                Ref32::place(Kind::Q4_0, &mut data, stride, &mut Serial).unwrap();
+                let matrix = Ref32::placed(Kind::Q4_0, &data, stride).unwrap();
                 matrix
                     .dot_one(&small, 0, rows, |i, v| scores[i] = v)
                     .unwrap();
@@ -401,6 +409,8 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
     };
     let q8_top = top(tops.pop().unwrap());
     let q6_top = top(tops.pop().unwrap());
+    let q4_0 = parts.pop().unwrap();
+    let q4_0_scores = want.pop().unwrap();
     let q8 = parts.pop().unwrap();
     let q8_scores = want.pop().unwrap();
 
@@ -421,6 +431,7 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
         ((parts, want.concat()), &of_k),
         (q6_top, &of_k),
         ((vec![q8], q8_scores), &of_small),
+        ((vec![q4_0], q4_0_scores), &of_small),
         (q8_top, &of_small),
     ];
     for (((job, want), x), generation) in cases
@@ -468,6 +479,157 @@ fn programs_give_the_bits_of_the_cpu_kernels() {
                 want.to_bits(),
                 "{generation:?} {format:?} {row}: {got} {want}"
             );
+        }
+    }
+}
+
+#[test]
+fn q4_0_matches_cpu_on_edge_cases_and_shares_input_with_q8() {
+    assert!(RowFormat::Q4_0.shares_input(RowFormat::Q8));
+    assert!(RowFormat::Q8.shares_input(RowFormat::Q4_0));
+    assert!(!RowFormat::Q4_0.shares_input(RowFormat::Q8Top));
+    assert!(!RowFormat::Q8.shares_input(RowFormat::Q8Top));
+
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let scales: [u16; 10] = [
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x0001, // smallest +subnormal
+        0x8001, // smallest -subnormal
+        0x03ff, // largest +subnormal
+        0x83ff, // largest -subnormal
+        0x3c00, // +1.0
+        0xbc00, // -1.0
+        0x3555, // normal positive
+        0xb7af, // normal negative
+    ];
+    let nibble_bytes: [u8; 5] = [0x00, 0xff, 0x0f, 0xf0, 0x88];
+    let rows = 64;
+    for blocks in [1usize, 3, 161] {
+        let cols = blocks * 32;
+        // Extreme activations: all-positive, all-negative, alternating, zero, random.
+        let x: Vec<f32> = (0..cols)
+            .map(|i| match (i / 32) % 5 {
+                0 => 1.0,
+                1 => -1.0,
+                2 => {
+                    if i % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                3 => 0.0,
+                _ => (noise(&mut seed) >> 40) as f32 / 8_388_608. - 1.,
+            })
+            .collect();
+        let small = Packed32::new(&x).unwrap();
+        let small = Q8Tokens::single(&small).unwrap();
+        let of_small: Vec<_> = small
+            .blocks()
+            .map(|(values, scale)| Activation::Small { values, scale })
+            .collect();
+
+        let stride4 = blocks * 18;
+        let mut data4 = vec![0u8; rows * stride4];
+        for (i, b) in data4.as_chunks_mut::<18>().0.iter_mut().enumerate() {
+            b[..2].copy_from_slice(&scales[i % scales.len()].to_le_bytes());
+            if i % 4 < 2 {
+                b[2..].fill(nibble_bytes[i % nibble_bytes.len()]);
+            } else {
+                b[2..].fill_with(|| noise(&mut seed) as u8);
+            }
+        }
+        let stride8 = blocks * 34;
+        let mut data8 = vec![0u8; rows * stride8];
+        for (i, b) in data8.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            b[..2].copy_from_slice(&scales[(i + 3) % scales.len()].to_le_bytes());
+            b[2..].fill_with(|| noise(&mut seed) as u8);
+        }
+
+        Ref32::place(Kind::Q4_0, &mut data4, stride4, &mut Serial).unwrap();
+        Ref32::place(Kind::Q8_0, &mut data8, stride8, &mut Serial).unwrap();
+        let mut want = vec![0f32; rows * 2];
+        Ref32::placed(Kind::Q4_0, &data4, stride4)
+            .unwrap()
+            .dot_one(&small, 0, rows, |r, v| want[r] = v)
+            .unwrap();
+        Ref32::placed(Kind::Q8_0, &data8, stride8)
+            .unwrap()
+            .dot_one(&small, 0, rows, |r, v| want[rows + r] = v)
+            .unwrap();
+
+        let mut weights = vec![0u8; 16];
+        let off4 = weights.len() as u64;
+        weights.extend(data4);
+        weights.resize(weights.len().next_multiple_of(16), 0);
+        let off8 = weights.len() as u64;
+        weights.extend(data8);
+        weights.resize(weights.len().next_multiple_of(16), 0);
+
+        // Run Q4_0 and Q8 together in one job, sharing the activation table.
+        let job = vec![
+            RowPart {
+                format: RowFormat::Q4_0,
+                offset: off4,
+                rows: rows as u32,
+                cols: cols as u32,
+            },
+            RowPart {
+                format: RowFormat::Q8,
+                offset: off8,
+                rows: rows as u32,
+                cols: cols as u32,
+            },
+        ];
+        for generation in [Generation::A7xx, Generation::A8xx] {
+            let jobs = [job.clone()];
+            let programs = Programs::new(&jobs, generation);
+            let at = Place {
+                weights: 1 << 32,
+                code: 2 << 32,
+                table: 3 << 32,
+                out: 4 << 32,
+                go: 5 << 32,
+                done: (5 << 32) + 256,
+            };
+            let t = token(&jobs, &programs, at);
+            let mut table = Vec::new();
+            for &block in &of_small {
+                block_words(RowFormat::Q4_0, block, &mut table);
+            }
+            // Verify Q4_0 and Q8 produce byte-for-byte identical activation constants.
+            let mut table_q8 = Vec::new();
+            for &block in &of_small {
+                block_words(RowFormat::Q8, block, &mut table_q8);
+            }
+            assert_eq!(table, table_q8);
+            let own = table.len();
+            table.extend(&t.table[own..]);
+            let mut code = vec![0u8; command_space(launches(&jobs))];
+            code.extend(&programs.code);
+            let mut machine = Machine {
+                generation,
+                memory: vec![
+                    (at.weights, weights.clone()),
+                    (at.code, code),
+                    (
+                        at.table,
+                        table.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                    ),
+                    (at.out, vec![0; 4 * t.out_words]),
+                ],
+                constants: vec![0; 1024],
+            };
+            machine.run(&t.commands);
+            for (row, &expected) in want.iter().enumerate() {
+                let got = f32::from_bits(machine.word(at.out + 4 * row as u64));
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "{generation:?} blocks={blocks} row={row}: got={got} want={expected}"
+                );
+            }
         }
     }
 }

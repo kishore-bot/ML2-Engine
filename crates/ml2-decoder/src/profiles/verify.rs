@@ -90,51 +90,82 @@ pub(super) fn cached(size: usize, available: Option<u64>) -> usize {
     usize::try_from(spare.saturating_sub(size as u64)).map_or(size, |n| n.min(size))
 }
 
-/// Read and hash blocks of the file on `threads` threads, straight into the
-/// final allocation. Whichever thread is free takes the next block, so slower
-/// cores only take fewer of them. The system's cached copy is dropped from
-/// byte `cached` on.
 #[cfg(unix)]
-pub(super) fn read_blocks(
+enum BlockDigests<'a> {
+    Compute(std::slice::ChunksMut<'a, [u8; 32]>),
+    Verify(&'a [[u8; 32]]),
+}
+
+#[cfg(unix)]
+fn fill_blocks(
     file: &std::fs::File,
     size: usize,
     cached: usize,
     prefix: &mut Vec<u8>,
     threads: usize,
     cancel: &AtomicBool,
-    profile: &mut LoadProfile,
-) -> Result<Pages> {
+    digests: BlockDigests<'_>,
+) -> Result<[std::time::Duration; 2]> {
     use std::os::unix::fs::FileExt;
+    use std::sync::atomic::Ordering;
     if !prefix.is_empty() || prefix.capacity() < size {
         return Err("checkpoint storage was not reserved".into());
     }
-    let mut pages: Pages = Vec::new();
-    pages
-        .try_reserve_exact(size.div_ceil(PAGE))
-        .map_err(|e| e.to_string())?;
-    pages.resize(size.div_ceil(PAGE), [0; 32]);
     // The reservation above was only a promise of memory, not touched yet.
     *prefix = Vec::new();
     let mut data = zeroed(size).ok_or("checkpoint storage was not reserved")?;
-    let blocks = data
-        .chunks_mut(BLOCK)
-        .zip(pages.chunks_mut(BLOCK / PAGE))
-        .enumerate();
-    let next = std::sync::Mutex::new(blocks);
+    let next = std::sync::Mutex::new((data.chunks_mut(BLOCK).enumerate(), digests));
+    let stopped = AtomicBool::new(false);
     let work = || -> Result<[std::time::Duration; 2]> {
         let mut spent = [std::time::Duration::ZERO; 2];
         loop {
-            let claim = next.lock().map_err(|_| "load thread panicked")?.next();
-            let Some((i, (block, digests))) = claim else {
-                return Ok(spent);
+            let (i, block, mode) = {
+                let mut guard = next.lock().map_err(|_| "load thread panicked")?;
+                if stopped.load(Ordering::Relaxed) {
+                    return Ok(spent);
+                }
+                let Some((i, block)) = guard.0.next() else {
+                    return Ok(spent);
+                };
+                let mode = match &mut guard.1 {
+                    BlockDigests::Compute(chunks) => Err(chunks
+                        .next()
+                        .ok_or("incomplete checkpoint integrity table")?),
+                    BlockDigests::Verify(all) => {
+                        let first = i * (BLOCK / PAGE);
+                        let count = block.len().div_ceil(PAGE);
+                        Ok(&all[first..first + count])
+                    }
+                };
+                (i, block, mode)
             };
-            check_cancel(cancel)?;
+            if let Err(err) = check_cancel(cancel) {
+                stopped.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
             let started = Instant::now();
-            file.read_exact_at(block, (i * BLOCK) as u64)
-                .map_err(|e| e.to_string())?;
+            if let Err(err) = file
+                .read_exact_at(block, (i * BLOCK) as u64)
+                .map_err(|e| e.to_string())
+            {
+                stopped.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
             let read = Instant::now();
-            for (page, out) in block.chunks(PAGE).zip(digests) {
-                *out = digest(page);
+            match mode {
+                Err(out) => {
+                    for (page, slot) in block.chunks(PAGE).zip(out) {
+                        *slot = digest(page);
+                    }
+                }
+                Ok(expected) => {
+                    for (page, want) in block.chunks(PAGE).zip(expected) {
+                        if digest(page) != *want {
+                            stopped.store(true, Ordering::Relaxed);
+                            return Err("checkpoint weights changed, reopen model".into());
+                        }
+                    }
+                }
             }
             spent[0] += read - started;
             spent[1] += read.elapsed();
@@ -143,7 +174,7 @@ pub(super) fn read_blocks(
             }
         }
     };
-    thread::scope(|scope| -> Result<()> {
+    let spent = thread::scope(|scope| -> Result<[std::time::Duration; 2]> {
         let workers = (1..threads.max(1))
             .map(|_| {
                 thread::Builder::new()
@@ -159,13 +190,70 @@ pub(super) fn read_blocks(
                 .unwrap_or_else(|_| Err("load thread panicked".into()));
             first = first.and_then(|a| other.map(|b| [a[0] + b[0], a[1] + b[1]]));
         }
-        [profile.read, profile.page_hash] = first?;
-        Ok(())
+        first
     })?;
     check_cancel(cancel)?;
     *prefix = data;
+    Ok(spent)
+}
+
+/// Read and hash blocks of the file on `threads` threads, straight into the
+/// final allocation. Whichever thread is free takes the next block, so slower
+/// cores only take fewer of them. The system's cached copy is dropped from
+/// byte `cached` on.
+#[cfg(unix)]
+pub(super) fn read_blocks(
+    file: &std::fs::File,
+    size: usize,
+    cached: usize,
+    prefix: &mut Vec<u8>,
+    threads: usize,
+    cancel: &AtomicBool,
+    profile: &mut LoadProfile,
+) -> Result<Pages> {
+    let mut pages: Pages = Vec::new();
+    pages
+        .try_reserve_exact(size.div_ceil(PAGE))
+        .map_err(|e| e.to_string())?;
+    pages.resize(size.div_ceil(PAGE), [0; 32]);
+    [profile.read, profile.page_hash] = fill_blocks(
+        file,
+        size,
+        cached,
+        prefix,
+        threads,
+        cancel,
+        BlockDigests::Compute(pages.chunks_mut(BLOCK / PAGE)),
+    )?;
     profile.bytes_read = size as u64;
     Ok(pages)
+}
+
+/// Read blocks of the file in parallel on `threads` threads straight into the
+/// final allocation, verifying every 64 KiB page against `expected`.
+#[cfg(unix)]
+pub(super) fn read_blocks_verified(
+    file: &std::fs::File,
+    size: usize,
+    cached: usize,
+    prefix: &mut Vec<u8>,
+    threads: usize,
+    expected: &[[u8; 32]],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if expected.len() != size.div_ceil(PAGE) {
+        return Err("incomplete checkpoint integrity table".into());
+    }
+    fill_blocks(
+        file,
+        size,
+        cached,
+        prefix,
+        threads,
+        cancel,
+        BlockDigests::Verify(expected),
+    )?;
+    Ok(())
 }
 
 struct Mode {
