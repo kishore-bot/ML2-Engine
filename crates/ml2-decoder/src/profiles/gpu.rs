@@ -10,12 +10,48 @@ use ml_tensor::quant::{HeadActivation, HeadScreen, PackedK};
 use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart, ShaderCheck, check_shader};
 use std::time::{Duration, Instant};
 
-/// Percent of the rows that the GPU can take, see `Choice`. On SM7675 60 to 80
-/// are within 2% of the best.
-pub(super) const SHARES: &[usize] = &[35, 70];
+/// Percent of the rows that the GPU can take, see `Choice`. On SM7675,
+/// 55-60% beat 70% in 3/3 alternating Q4_0 decode rounds (+4.9% mean).
+pub(super) const SHARES: &[usize] = &[35, 60];
 /// The same for the first pass over the output matrix. There 75 to 97 are
 /// within 1% of each other, and 55 is 2% slower.
 pub(super) const HEAD_SHARES: &[usize] = &[45, 85];
+
+fn parse_shares(raw: &str) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut prev = 0;
+    for part in raw.split(',') {
+        let v: usize = part.trim().parse().ok()?;
+        if !(1..=99).contains(&v) || v <= prev {
+            return None;
+        }
+        out.push(v);
+        prev = v;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn env_shares(var: &str, default: &'static [usize]) -> &'static [usize] {
+    match std::env::var(var) {
+        Ok(raw) => match parse_shares(&raw) {
+            Some(v) => Box::leak(v.into_boxed_slice()),
+            None => default,
+        },
+        Err(_) => default,
+    }
+}
+
+/// Layer GPU row-share candidates (override with `ML2_GPU_SHARES=35,70,85`).
+pub(super) fn layer_shares() -> &'static [usize] {
+    static SHARES_CELL: std::sync::OnceLock<&'static [usize]> = std::sync::OnceLock::new();
+    SHARES_CELL.get_or_init(|| env_shares("ML2_GPU_SHARES", SHARES))
+}
+
+/// Output-head screen GPU row-share candidates (`ML2_HEAD_GPU_SHARES=45,85,95`).
+pub(super) fn head_shares() -> &'static [usize] {
+    static HEAD_CELL: std::sync::OnceLock<&'static [usize]> = std::sync::OnceLock::new();
+    HEAD_CELL.get_or_init(|| env_shares("ML2_HEAD_GPU_SHARES", HEAD_SHARES))
+}
 /// Rows of each matrix that the CPU also computes on an untested chip, in every
 /// job. The kernels of the CPU work on groups of this size.
 const SAMPLE: usize = 8;
@@ -348,5 +384,22 @@ impl HeadGpu {
             None => cpu(0, out)?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_shares;
+
+    #[test]
+    fn parse_shares_accepts_strictly_ascending_percents() {
+        assert_eq!(parse_shares("35,70,85"), Some(vec![35, 70, 85]));
+        assert_eq!(parse_shares(" 80 "), Some(vec![80]));
+        assert_eq!(parse_shares(""), None);
+        assert_eq!(parse_shares("0,70"), None);
+        assert_eq!(parse_shares("70,100"), None);
+        assert_eq!(parse_shares("80,70"), None);
+        assert_eq!(parse_shares("70,70"), None);
+        assert_eq!(parse_shares("bad"), None);
     }
 }

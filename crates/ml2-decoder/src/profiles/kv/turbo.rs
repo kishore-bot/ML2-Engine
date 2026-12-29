@@ -71,6 +71,16 @@ pub enum TurboBits {
 
 impl TurboBits {
     #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            2 => Some(Self::Two),
+            3 => Some(Self::Three),
+            4 => Some(Self::Four),
+            _ => None,
+        }
+    }
+
+    #[inline]
     const fn bits(self) -> u8 {
         self as u8
     }
@@ -113,8 +123,11 @@ pub struct PreparedQuery {
 pub struct TurboQuantizer {
     head_dim: usize,
     bits: TurboBits,
-    d1_seed: u64,
-    d2_seed: u64,
+    /// Precomputed Rademacher sign masks (1 bit = `-1.0`, 0 bit = `+1.0`) for `D1`.
+    d1_masks: Vec<u64>,
+    /// Precomputed Rademacher sign masks for `D2`.
+    d2_masks: Vec<u64>,
+    inv_sqrt_d: f32,
     qjl_scale: f32,
     centroids: Vec<f32>,
     thresholds: Vec<f32>,
@@ -131,10 +144,13 @@ impl TurboQuantizer {
         let centroids: Vec<f32> = unit.iter().map(|&c| c * inv_sqrt_d).collect();
         let thresholds: Vec<f32> = centroids.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
 
+        let words = head_dim.div_ceil(64);
         let mut s1 = seed ^ D1_SALT;
         let mut s2 = seed ^ D2_SALT;
         let d1_seed = splitmix64(&mut s1);
         let d2_seed = splitmix64(&mut s2);
+        let d1_masks = build_sign_masks(d1_seed, words);
+        let d2_masks = build_sign_masks(d2_seed, words);
 
         // With normalized `P2 = H · D2`, `E[<P2 q_rot, sign(P2 r)>] = sqrt(2d / pi) * <q_rot, r> / ||r||`,
         // equivalent to `sqrt(pi / 2) / d * ||r|| * <H_unnorm D2 q_rot, sign(H D2 r)>`.
@@ -143,8 +159,9 @@ impl TurboQuantizer {
         Ok(Self {
             head_dim,
             bits,
-            d1_seed,
-            d2_seed,
+            d1_masks,
+            d2_masks,
+            inv_sqrt_d,
             qjl_scale,
             centroids,
             thresholds,
@@ -162,34 +179,41 @@ impl TurboQuantizer {
     }
 
     #[inline]
-    fn code_bytes(&self) -> usize {
+    pub fn code_bytes(&self) -> usize {
         (self.head_dim * usize::from(self.bits.bits())).div_ceil(8)
     }
 
     #[inline]
-    fn qjl_bytes(&self) -> usize {
+    pub fn qjl_bytes(&self) -> usize {
         self.head_dim.div_ceil(8)
+    }
+
+    /// Heap bytes held by this quantizer's lookup tables.
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.centroids.capacity() + self.thresholds.capacity()) * size_of::<f32>()
+            + (self.d1_masks.capacity() + self.d2_masks.capacity()) * size_of::<u64>()
     }
 
     /// Applies the orthogonal preconditioner `P = H · D1` in place.
     pub fn apply_precond(&self, x: &mut [f32]) {
         assert_eq!(x.len(), self.head_dim, "slice length must match head_dim");
-        apply_rademacher(x, self.d1_seed);
-        fwht_normalized(x);
+        apply_rademacher_masks(x, &self.d1_masks);
+        fwht_scaled(x, self.inv_sqrt_d);
     }
 
     /// Applies the inverse preconditioner `P^-1 = D1 · H` in place.
     pub fn apply_precond_inverse(&self, x: &mut [f32]) {
         assert_eq!(x.len(), self.head_dim, "slice length must match head_dim");
-        fwht_normalized(x);
-        apply_rademacher(x, self.d1_seed);
+        fwht_scaled(x, self.inv_sqrt_d);
+        apply_rademacher_masks(x, &self.d1_masks);
     }
 
     /// Applies the second orthogonal transform `P2 = H · D2` in place.
     #[inline]
     fn apply_qjl_transform(&self, x: &mut [f32]) {
-        apply_rademacher(x, self.d2_seed);
-        fwht_normalized(x);
+        apply_rademacher_masks(x, &self.d2_masks);
+        fwht_scaled(x, self.inv_sqrt_d);
     }
 
     /// Pre-rotates a query vector into the Stage-1 and Stage-2 QJL bases.
@@ -207,53 +231,73 @@ impl TurboQuantizer {
         Ok(PreparedQuery { rot, qjl_rot })
     }
 
-    /// Quantizes a key vector using Stage-1 Lloyd-Max + Stage-2 1-bit QJL residual.
-    pub fn quantize_key(&self, k: &[f32]) -> Result<PackedKey, &'static str> {
-        if k.len() != self.head_dim {
-            return Err("key length must match head_dim");
+    /// Quantizes a key vector into caller-provided buffers (zero heap allocation).
+    /// Returns `(norm, res_norm)`.
+    pub fn quantize_key_into(
+        &self,
+        k: &[f32],
+        scratch: &mut [f32],
+        codes: &mut [u8],
+        qjl: &mut [u8],
+    ) -> Result<(f32, f32), &'static str> {
+        if k.len() != self.head_dim
+            || scratch.len() != self.head_dim
+            || codes.len() != self.code_bytes()
+            || qjl.len() != self.qjl_bytes()
+        {
+            return Err("key or scratch buffer length mismatch");
         }
         if k.iter().any(|v| !v.is_finite()) {
             return Err("key contains non-finite value");
         }
+        codes.fill(0);
+        qjl.fill(0);
         let norm = l2_norm(k);
         if norm == 0.0 {
-            return Ok(PackedKey {
-                norm: 0.0,
-                res_norm: 0.0,
-                codes: vec![0; self.code_bytes()],
-                qjl: vec![0; self.qjl_bytes()],
-            });
+            return Ok((0.0, 0.0));
         }
         if !norm.is_finite() {
             return Err("key norm overflow");
         }
 
         let inv_norm = 1.0 / norm;
-        let mut buf: Vec<f32> = k.iter().map(|&v| v * inv_norm).collect();
-        self.apply_precond(&mut buf);
+        for (dst, &v) in scratch.iter_mut().zip(k) {
+            *dst = v * inv_norm;
+        }
+        self.apply_precond(scratch);
 
         let bits = self.bits.bits();
-        let mut codes = vec![0u8; self.code_bytes()];
         let mut res_sq = 0.0_f32;
-        for (i, v) in buf.iter_mut().enumerate() {
+        for (i, v) in scratch.iter_mut().enumerate() {
             let code = self.quantize_scalar(*v);
-            write_code(&mut codes, i, code, bits);
+            write_code(codes, i, code, bits);
             let r = *v - self.centroids[usize::from(code)];
             *v = r;
             res_sq += r * r;
         }
         let res_norm = res_sq.sqrt();
 
-        let mut qjl = vec![0u8; self.qjl_bytes()];
         if res_norm > 0.0 {
-            self.apply_qjl_transform(&mut buf);
-            for (i, &z) in buf.iter().enumerate() {
+            self.apply_qjl_transform(scratch);
+            for (i, &z) in scratch.iter().enumerate() {
                 if z >= 0.0 {
                     qjl[i / 8] |= 1u8 << (i % 8);
                 }
             }
         }
 
+        Ok((norm, res_norm))
+    }
+
+    /// Quantizes a key vector using Stage-1 Lloyd-Max + Stage-2 1-bit QJL residual.
+    pub fn quantize_key(&self, k: &[f32]) -> Result<PackedKey, &'static str> {
+        if k.len() != self.head_dim {
+            return Err("key length must match head_dim");
+        }
+        let mut scratch = vec![0.0_f32; self.head_dim];
+        let mut codes = vec![0u8; self.code_bytes()];
+        let mut qjl = vec![0u8; self.qjl_bytes()];
+        let (norm, res_norm) = self.quantize_key_into(k, &mut scratch, &mut codes, &mut qjl)?;
         Ok(PackedKey {
             norm,
             res_norm,
@@ -262,36 +306,55 @@ impl TurboQuantizer {
         })
     }
 
-    /// Quantizes a value vector using Stage-1 Lloyd-Max only (no QJL bit).
-    pub fn quantize_value(&self, v: &[f32]) -> Result<PackedValue, &'static str> {
-        if v.len() != self.head_dim {
-            return Err("value length must match head_dim");
+    /// Quantizes a value vector into caller-provided buffers (zero heap allocation).
+    /// Returns `norm`.
+    pub fn quantize_value_into(
+        &self,
+        v: &[f32],
+        scratch: &mut [f32],
+        codes: &mut [u8],
+    ) -> Result<f32, &'static str> {
+        if v.len() != self.head_dim
+            || scratch.len() != self.head_dim
+            || codes.len() != self.code_bytes()
+        {
+            return Err("value or scratch buffer length mismatch");
         }
         if v.iter().any(|x| !x.is_finite()) {
             return Err("value contains non-finite value");
         }
+        codes.fill(0);
         let norm = l2_norm(v);
         if norm == 0.0 {
-            return Ok(PackedValue {
-                norm: 0.0,
-                codes: vec![0; self.code_bytes()],
-            });
+            return Ok(0.0);
         }
         if !norm.is_finite() {
             return Err("value norm overflow");
         }
 
         let inv_norm = 1.0 / norm;
-        let mut buf: Vec<f32> = v.iter().map(|&x| x * inv_norm).collect();
-        self.apply_precond(&mut buf);
+        for (dst, &x) in scratch.iter_mut().zip(v) {
+            *dst = x * inv_norm;
+        }
+        self.apply_precond(scratch);
 
         let bits = self.bits.bits();
-        let mut codes = vec![0u8; self.code_bytes()];
-        for (i, &x) in buf.iter().enumerate() {
+        for (i, &x) in scratch.iter().enumerate() {
             let code = self.quantize_scalar(x);
-            write_code(&mut codes, i, code, bits);
+            write_code(codes, i, code, bits);
         }
 
+        Ok(norm)
+    }
+
+    /// Quantizes a value vector using Stage-1 Lloyd-Max only (no QJL bit).
+    pub fn quantize_value(&self, v: &[f32]) -> Result<PackedValue, &'static str> {
+        if v.len() != self.head_dim {
+            return Err("value length must match head_dim");
+        }
+        let mut scratch = vec![0.0_f32; self.head_dim];
+        let mut codes = vec![0u8; self.code_bytes()];
+        let norm = self.quantize_value_into(v, &mut scratch, &mut codes)?;
         Ok(PackedValue { norm, codes })
     }
 
@@ -338,27 +401,82 @@ impl TurboQuantizer {
         k.norm * (stage1 + qjl_term)
     }
 
-    /// Reconstructs a quantized value vector into `out`.
-    pub fn dequantize_value(&self, v: &PackedValue, out: &mut [f32]) {
+    /// Reconstructs the linear-equivalent key vector whose dot product with `q`
+    /// equals `dot_query_key(prepare_query(q), packed_key)` up to f32 rounding.
+    /// Zero heap allocation when `scratch` and `out` have length `head_dim`.
+    pub fn dequantize_key_raw(
+        &self,
+        norm: f32,
+        res_norm: f32,
+        codes: &[u8],
+        qjl: &[u8],
+        scratch: &mut [f32],
+        out: &mut [f32],
+    ) {
         assert_eq!(out.len(), self.head_dim, "output length mismatch");
-        assert_eq!(
-            v.codes.len(),
-            self.code_bytes(),
-            "value codes length mismatch"
-        );
-        if v.norm == 0.0 {
+        assert_eq!(scratch.len(), self.head_dim, "scratch length mismatch");
+        assert_eq!(codes.len(), self.code_bytes(), "key codes length mismatch");
+        assert_eq!(qjl.len(), self.qjl_bytes(), "key qjl length mismatch");
+        if norm == 0.0 {
             out.fill(0.0);
             return;
         }
         let bits = self.bits.bits();
         for (i, dst) in out.iter_mut().enumerate() {
-            *dst = self.centroids[read_code(&v.codes, i, bits)];
+            *dst = self.centroids[read_code(codes, i, bits)];
         }
-        self.apply_precond_inverse(out);
-        let norm = v.norm;
+        if res_norm > 0.0 {
+            let pos = 1.0_f32.to_bits();
+            for (&byte, s_chunk) in qjl.iter().zip(scratch.chunks_mut(8)) {
+                for (bit, dst) in s_chunk.iter_mut().enumerate() {
+                    let neg = (u32::from((byte >> bit) & 1) ^ 1) << 31;
+                    *dst = f32::from_bits(pos | neg);
+                }
+            }
+            // Inverse of `P2 = H · D2` is `D2 · H`. Combine the `1/sqrt(d)`
+            // normalization from `P2^-1` and `P1^-1` into `qjl_coeff` once.
+            fwht_unnormalized(scratch);
+            apply_rademacher_masks(scratch, &self.d2_masks);
+            let qjl_coeff = self.qjl_scale * res_norm * self.inv_sqrt_d;
+            for (dst, &s) in out.iter_mut().zip(scratch.iter()) {
+                *dst = qjl_coeff.mul_add(s, *dst);
+            }
+        }
+        fwht_unnormalized(out);
+        apply_rademacher_masks(out, &self.d1_masks);
+        let scale = norm * self.inv_sqrt_d;
         for dst in out.iter_mut() {
-            *dst *= norm;
+            *dst *= scale;
         }
+    }
+
+    /// Reconstructs a quantized value vector directly from flat storage slices.
+    pub fn dequantize_value_raw(&self, norm: f32, codes: &[u8], out: &mut [f32]) {
+        assert_eq!(out.len(), self.head_dim, "output length mismatch");
+        assert_eq!(
+            codes.len(),
+            self.code_bytes(),
+            "value codes length mismatch"
+        );
+        if norm == 0.0 {
+            out.fill(0.0);
+            return;
+        }
+        let bits = self.bits.bits();
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = self.centroids[read_code(codes, i, bits)];
+        }
+        fwht_unnormalized(out);
+        apply_rademacher_masks(out, &self.d1_masks);
+        let scale = norm * self.inv_sqrt_d;
+        for dst in out.iter_mut() {
+            *dst *= scale;
+        }
+    }
+
+    /// Reconstructs a quantized value vector into `out`.
+    pub fn dequantize_value(&self, v: &PackedValue, out: &mut [f32]) {
+        self.dequantize_value_raw(v.norm, &v.codes, out);
     }
 
     /// Computes `out += weight * dequantize(v)`.
@@ -421,6 +539,57 @@ impl TurboQuantizer {
     }
 }
 
+/// Unnormalized in-place Fast Walsh-Hadamard Transform (`H`).
+#[inline]
+fn fwht_unnormalized(x: &mut [f32]) {
+    let n = x.len();
+    debug_assert!(n > 0 && n.is_power_of_two());
+    // Fast radix-2 butterflies for the first 3 stages (length 2, 4, 8).
+    for c in x.as_chunks_mut::<2>().0 {
+        let (u, v) = (c[0], c[1]);
+        c[0] = u + v;
+        c[1] = u - v;
+    }
+    if n >= 4 {
+        for c in x.as_chunks_mut::<4>().0 {
+            let (u0, v0, u1, v1) = (c[0], c[2], c[1], c[3]);
+            c[0] = u0 + v0;
+            c[2] = u0 - v0;
+            c[1] = u1 + v1;
+            c[3] = u1 - v1;
+        }
+    }
+    if n >= 8 {
+        for c in x.as_chunks_mut::<8>().0 {
+            for i in 0..4 {
+                let (u, v) = (c[i], c[i + 4]);
+                c[i] = u + v;
+                c[i + 4] = u - v;
+            }
+        }
+    }
+    let mut h = 8;
+    while h < n {
+        for chunk in x.chunks_exact_mut(h * 2) {
+            let (lo, hi) = chunk.split_at_mut(h);
+            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                let (u, v) = (*a, *b);
+                *a = u + v;
+                *b = u - v;
+            }
+        }
+        h <<= 1;
+    }
+}
+
+#[inline]
+fn fwht_scaled(x: &mut [f32], scale: f32) {
+    fwht_unnormalized(x);
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
 /// In-place normalized Fast Walsh-Hadamard Transform (`H / sqrt(d)`).
 ///
 /// The transform is symmetric and orthogonal, so applying it twice recovers
@@ -431,23 +600,7 @@ pub fn fwht_normalized(x: &mut [f32]) {
         n > 0 && n.is_power_of_two(),
         "FWHT length must be a positive power of two"
     );
-    let mut h = 1;
-    while h < n {
-        for chunk in x.chunks_exact_mut(h * 2) {
-            let (lo, hi) = chunk.split_at_mut(h);
-            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
-                let u = *a;
-                let v = *b;
-                *a = u + v;
-                *b = u - v;
-            }
-        }
-        h <<= 1;
-    }
-    let scale = 1.0 / (n as f32).sqrt();
-    for v in x.iter_mut() {
-        *v *= scale;
-    }
+    fwht_scaled(x, 1.0 / (n as f32).sqrt());
 }
 
 #[inline]
@@ -459,15 +612,18 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-#[inline]
-fn apply_rademacher(x: &mut [f32], seed: u64) {
+fn build_sign_masks(seed: u64, words: usize) -> Vec<u64> {
     let mut state = seed;
-    for chunk in x.chunks_mut(64) {
-        let bits = splitmix64(&mut state);
+    (0..words).map(|_| splitmix64(&mut state)).collect()
+}
+
+/// Branchless IEEE-754 sign-bit flip using precomputed Rademacher masks.
+#[inline]
+fn apply_rademacher_masks(x: &mut [f32], masks: &[u64]) {
+    for (chunk, &bits) in x.chunks_mut(64).zip(masks) {
         for (i, v) in chunk.iter_mut().enumerate() {
-            if (bits >> i) & 1 != 0 {
-                *v = -*v;
-            }
+            let sign = (((bits >> i) & 1) as u32) << 31;
+            *v = f32::from_bits(v.to_bits() ^ sign);
         }
     }
 }
@@ -794,6 +950,35 @@ mod tests {
         assert_eq!(q4.bytes_per_key(), 88);
         assert_eq!(q4.bytes_per_value(), 68);
         assert!((q4.compression_ratio_vs_fp16() - 512.0 / 156.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn raw_dequantize_key_matches_dot_query_key() {
+        let mut rng = 0x55AA_1234_9988_7766;
+        for bits in [TurboBits::Two, TurboBits::Three, TurboBits::Four] {
+            let qtz = TurboQuantizer::new(128, bits, 77).unwrap();
+            let q = gaussian_vec(128, &mut rng);
+            let k = gaussian_vec(128, &mut rng);
+            let pq = qtz.prepare_query(&q).unwrap();
+            let pk = qtz.quantize_key(&k).unwrap();
+            let expected = qtz.dot_query_key(&pq, &pk);
+
+            let mut scratch = [0.0_f32; 128];
+            let mut k_hat = [0.0_f32; 128];
+            qtz.dequantize_key_raw(
+                pk.norm,
+                pk.res_norm,
+                &pk.codes,
+                &pk.qjl,
+                &mut scratch,
+                &mut k_hat,
+            );
+            let actual = dot(&q, &k_hat);
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "bits={bits:?}: expected={expected}, actual={actual}"
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod planning;
 pub mod profile;
 use profile::RequestProfile;
 pub mod grammar;
+pub mod radix;
 pub mod sampling;
 pub mod speculate;
 pub mod stop;

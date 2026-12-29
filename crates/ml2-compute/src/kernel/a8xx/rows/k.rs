@@ -122,7 +122,7 @@ pub(super) fn q4(shape: Shape) -> Image {
     }
     for b in 0..blocks {
         let base = 2 * b as u64;
-        let x = head_words(blocks) + BLOCK_WORDS * b;
+        let x = head_words(shape.format, blocks) + BLOCK_WORDS * b;
         // Two groups of 32 columns at a time.
         for first in (0..8).step_by(2) {
             for i in 0..2u64 {
@@ -279,7 +279,7 @@ pub(super) fn q6(shape: Shape) -> Image {
     let far = |at: u64| (BASE[(at / 256) as usize], at % 256);
     for b in 0..blocks {
         let base = 2 * b as u64;
-        let x = head_words(blocks) + BLOCK_WORDS * b;
+        let x = head_words(shape.format, blocks) + BLOCK_WORDS * b;
         // Half of each group of 32 columns in half a block at a time.
         for (tile, half) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let (first, end) = (tile + half == 0, tile + half == 2);
@@ -415,7 +415,7 @@ pub(super) fn q6_top(shape: Shape) -> Image {
     let sums = eight(WORK + 4);
     for b in 0..blocks {
         let base = 2 * b as u64;
-        let x = head_words(blocks) + BLOCK_WORDS * b;
+        let x = head_words(shape.format, blocks) + BLOCK_WORDS * b;
         for half in 0..2 {
             for i in 0..16 {
                 let at = 512 * half + 32 * i;

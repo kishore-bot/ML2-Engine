@@ -102,7 +102,7 @@ fn constants(c: &mut Vec<u32>, slot: usize, address: u64, words: usize) {
 fn state(c: &mut Vec<u32>, generation: Generation, address: u64, bytes: usize, shape: Shape) {
     let (lo, hi) = (address as u32, (address >> 32) as u32);
     let units = (bytes / 128) as u32;
-    let words = head_words(shape.blocks) + block_len(shape.format) * shape.blocks;
+    let words = head_words(shape.format, shape.blocks) + block_len(shape.format) * shape.blocks;
     if generation == Generation::A7xx {
         // As in `shader::commands`. A8xx has another layout for some of them.
         for first in [0xab02, 0xa9be, 0xa9c5] {
@@ -174,7 +174,7 @@ pub(super) fn token(jobs: &[Vec<RowPart>], programs: &Programs, at: Place) -> To
                     stride: part.cols as usize / format.block_cols() * block,
                 };
                 table.extend(head.words(key));
-                let (words, len) = (head_words(key.blocks), block_len(format));
+                let (words, len) = (head_words(format, key.blocks), block_len(format));
                 constants(&mut c, 0, fixed, words);
                 let x = at.table + (4 * len * first) as u64;
                 constants(&mut c, words, x, len * key.blocks);
