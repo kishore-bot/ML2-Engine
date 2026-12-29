@@ -597,8 +597,8 @@ impl Reader {
             holes: Vec::new(),
             placed: false,
             gpu: RefCell::new(None),
-            share: Choice::new(super::gpu::SHARES),
-            head_share: Choice::new(super::gpu::HEAD_SHARES),
+            share: Choice::new(super::gpu::layer_shares()),
+            head_share: Choice::new(super::gpu::head_shares()),
             saved: None,
             #[cfg(unix)]
             file: reopen_file,
@@ -1004,14 +1004,6 @@ impl Reader {
         }
         let mut best = (f32::NEG_INFINITY, 0);
         let mut capture = self.capture.take();
-        let mut consider = |i: usize, score: f32| {
-            if let Some(hash) = hash.as_deref_mut() {
-                *hash = (*hash ^ u64::from(score.to_bits())).wrapping_mul(0x100_0000_01b3);
-            }
-            if score.is_nan() || score > best.0 {
-                best = (score, i);
-            }
-        };
         if pool.config.split_decode && pool.threads() > 1 {
             // Write into the request's empty capture buffer directly. Greedy
             // calls instead reuse the scratch row, with one ordered scan for
@@ -1031,8 +1023,19 @@ impl Reader {
                 |_, v| v,
             );
             if result.is_ok() {
-                for (i, &score) in scores.iter().enumerate() {
-                    consider(i, score);
+                if let Some(hash) = hash {
+                    for (i, &score) in scores.iter().enumerate() {
+                        *hash = (*hash ^ u64::from(score.to_bits())).wrapping_mul(0x100_0000_01b3);
+                        if score.is_nan() || score > best.0 {
+                            best = (score, i);
+                        }
+                    }
+                } else {
+                    for (i, &score) in scores.iter().enumerate() {
+                        if score.is_nan() || score > best.0 {
+                            best = (score, i);
+                        }
+                    }
                 }
                 if let Some(dest) = &mut capture {
                     dest.extend_from_slice(&scores);
@@ -1052,7 +1055,12 @@ impl Reader {
                 if let Some(dest) = &mut capture {
                     dest.push(score);
                 }
-                consider(i, score);
+                if let Some(hash) = hash.as_deref_mut() {
+                    *hash = (*hash ^ u64::from(score.to_bits())).wrapping_mul(0x100_0000_01b3);
+                }
+                if score.is_nan() || score > best.0 {
+                    best = (score, i);
+                }
             });
             self.capture = capture;
             result?;
@@ -1517,7 +1525,8 @@ impl Reader {
             *slot = self.held_rows(s).ok_or("short matrix")?;
         }
         let chunks = spans.map(|s| {
-            let rows = projection_chunk(s.rows, threads, false, false);
+            let pair = matches!(s.kind, Kind::Q4K | Kind::Q6K) && quant::ArmTiles::current().decode;
+            let rows = projection_chunk(s.rows, threads, pair, false);
             if s.kind == Kind::Q8_0 && quant::q8_rows_enabled() {
                 rows.next_multiple_of(4).min(s.rows)
             } else {
@@ -1738,10 +1747,12 @@ impl Reader {
                         && s.kind == Kind::Q5_0
                         && quant::q5_pair_enabled();
                     let pair_rows = q5_pair
-                        || (batched
-                            && panel_budget.is_some()
-                            && matches!(s.kind, Kind::Q4K | Kind::Q6K)
-                            && quant::ArmTiles::current().gemm);
+                        || (matches!(s.kind, Kind::Q4K | Kind::Q6K)
+                            && if batched {
+                                panel_budget.is_some() && quant::ArmTiles::current().gemm
+                            } else {
+                                quant::ArmTiles::current().decode
+                            });
                     // Q8_0 rows run in groups of four, for prompts and decode.
                     let q8 = s.kind == Kind::Q8_0 && quant::q8_rows_enabled();
                     let panel_rows = if batched {
@@ -3515,6 +3526,129 @@ mod tests {
         assert_eq!(captured, reader.head_scratch);
         reader.clear_head_scratch();
         assert_eq!(reader.head_scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn q6_and_q8_head_argmax_and_project_batch_match_serial_bits() {
+        assert_eq!(projection_chunk(151_936, 5, false, false), 1267);
+        assert_eq!(projection_chunk(151_936, 5, true, false), 1268);
+        for kind in [Kind::Q6K, Kind::Q8_0] {
+            let (span, mut data) = split_span(kind);
+            let x: Vec<f32> = (0..span.cols)
+                .map(|i| ((i * 37 + 11) % 61) as f32 / 30. - 1.)
+                .collect();
+            let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 1 << 20).unwrap();
+            let mut expected = vec![0f32; span.rows];
+            reader.project(span, &x, |i, v| expected[i] = v).unwrap();
+            // Duplicate the winning row further down so ties must pick the lower index.
+            let best_row = (0..span.rows)
+                .max_by(|&a, &b| expected[a].total_cmp(&expected[b]))
+                .unwrap();
+            let row = data[best_row * span.stride..][..span.stride].to_vec();
+            let tie_at = 11_500;
+            data[tie_at * span.stride..][..span.stride].copy_from_slice(&row);
+            expected[tie_at] = expected[best_row];
+            let expected_best = (expected[best_row].to_bits(), best_row.min(tie_at));
+            let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+            let mut expected_hash = 0xcbf2_9ce4_8422_2325u64;
+            for &bits in &expected_bits {
+                expected_hash = (expected_hash ^ u64::from(bits)).wrapping_mul(0x100_0000_01b3);
+            }
+
+            let mut reader = Reader::new(std::io::Cursor::new(data.clone()), 1 << 20).unwrap();
+            reader.resident = data;
+            for (threads, split_decode, with_screen) in [
+                (1, false, false),
+                (1, true, false),
+                (3, true, false),
+                (5, true, false),
+                (5, true, true),
+            ] {
+                let mut pool = Pool::new(Parallelism {
+                    threads,
+                    split_decode,
+                    multi_token_kernel: true,
+                    ..Parallelism::default()
+                });
+                reader.begin_request().unwrap();
+                if with_screen {
+                    reader.build_screen(&mut pool, span);
+                    assert!(reader.screen_bytes() != 0);
+                } else {
+                    reader.drop_screen();
+                }
+
+                // project_batch bit-exact parity.
+                let mut y = vec![vec![0f32; span.rows]];
+                reader
+                    .project_batch(&mut pool, span, std::slice::from_ref(&x), &mut y, |_, v| v)
+                    .unwrap();
+                let y_bits: Vec<u32> = y[0].iter().map(|v| v.to_bits()).collect();
+                assert_eq!(y_bits, expected_bits, "{kind:?} t={threads} project_batch");
+
+                // argmax: hash=None, capture=None (greedy, screened when built).
+                let got = reader.argmax(&mut pool, span, &x, None).unwrap();
+                assert_eq!(
+                    (got.0.to_bits(), got.1),
+                    expected_best,
+                    "{kind:?} t={threads} screen={with_screen} greedy"
+                );
+
+                // argmax: hash=Some, capture=None (profiled).
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                let got = reader.argmax(&mut pool, span, &x, Some(&mut hash)).unwrap();
+                assert_eq!(
+                    (got.0.to_bits(), got.1),
+                    expected_best,
+                    "{kind:?} t={threads} hashed"
+                );
+                assert_eq!(hash, expected_hash, "{kind:?} t={threads} hash");
+
+                // argmax: hash=None, capture=Some(empty) (direct capture path).
+                let capture = Vec::with_capacity(span.rows);
+                let ptr = capture.as_ptr();
+                reader.capture = Some(capture);
+                let got = reader.argmax(&mut pool, span, &x, None).unwrap();
+                let captured = reader.capture.take().unwrap();
+                assert_eq!((got.0.to_bits(), got.1), expected_best);
+                if split_decode && threads > 1 {
+                    assert_eq!(captured.as_ptr(), ptr);
+                }
+                assert_eq!(
+                    captured.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected_bits,
+                    "{kind:?} t={threads} capture direct"
+                );
+
+                // argmax: hash=Some, capture=Some(empty).
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                reader.capture = Some(Vec::with_capacity(span.rows));
+                let got = reader.argmax(&mut pool, span, &x, Some(&mut hash)).unwrap();
+                let captured = reader.capture.take().unwrap();
+                assert_eq!((got.0.to_bits(), got.1), expected_best);
+                assert_eq!(hash, expected_hash);
+                assert_eq!(
+                    captured.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected_bits,
+                    "{kind:?} t={threads} capture+hash"
+                );
+
+                // argmax: hash=None, capture=Some(non-empty) (append path).
+                reader.capture = Some(vec![-9.0]);
+                let got = reader.argmax(&mut pool, span, &x, None).unwrap();
+                let captured = reader.capture.take().unwrap();
+                assert_eq!((got.0.to_bits(), got.1), expected_best);
+                assert_eq!(captured[0].to_bits(), (-9.0f32).to_bits());
+                assert_eq!(
+                    captured[1..]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected_bits,
+                    "{kind:?} t={threads} capture append"
+                );
+            }
+        }
     }
     #[test]
     #[cfg(target_pointer_width = "64")]

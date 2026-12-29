@@ -63,12 +63,12 @@ fn a_token_waits_once_per_job_and_resumes_wide_matrices() {
     assert_eq!(groups, [2, 1, 3, 3, 3]);
     // Two per job, and one before each launch that follows another.
     assert_eq!(idle, 7);
-    // 48 blocks, 80, 80 resumed, and 56 resumed to the end.
+    // 48 blocks, 96, 96 resumed, and 24 resumed to the end (cols = 6912 = 216 blocks).
     let sizes: usize = [
         (48, false, true),
-        (80, false, false),
-        (80, true, false),
-        (56, true, true),
+        (96, false, false),
+        (96, true, false),
+        (24, true, true),
     ]
     .map(|(blocks, resume, last)| {
         let format = RowFormat::Q8;
@@ -505,7 +505,7 @@ fn q4_0_matches_cpu_on_edge_cases_and_shares_input_with_q8() {
     ];
     let nibble_bytes: [u8; 5] = [0x00, 0xff, 0x0f, 0xf0, 0x88];
     let rows = 64;
-    for blocks in [1usize, 3, 161] {
+    for blocks in [1usize, 3, 96, 161, 192] {
         let cols = blocks * 32;
         // Extreme activations: all-positive, all-negative, alternating, zero, random.
         let x: Vec<f32> = (0..cols)

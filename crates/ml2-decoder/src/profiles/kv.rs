@@ -13,6 +13,10 @@ struct Scan {
 }
 
 pub(super) const PAGE: usize = 16;
+const TURBO_RESIDUAL: usize = 32;
+const TURBO_SEED: u64 = 0x4D4C_325F_5455_5242;
+const TURBO_MAX_DIM: usize = 128;
+
 // Four quantization levels are especially sensitive to local outliers.
 // Preserve a longer FP16 suffix for KV2 and halve the value-axis span.
 // Keys still use one axis per channel over an entire 16-token page.
@@ -31,10 +35,60 @@ fn packed_pages(visible: usize, bits: u8) -> usize {
     }
 }
 
+fn turbo_packed_pages(visible: usize) -> usize {
+    // Page 0 stays pinned in FP16 as an exact attention sink for long contexts.
+    if visible < PAGE + TURBO_RESIDUAL {
+        0
+    } else {
+        visible.saturating_sub(TURBO_RESIDUAL) / PAGE
+    }
+}
+
 // A batch pushes all rows before evaluating the first query. A page may need
 // both forms until the earliest possible query sees the same compressed prefix.
 fn keep(batch: usize, bits: u8) -> usize {
     1 + (batch + residual(bits)).div_ceil(PAGE)
+}
+
+fn turbo_keep(batch: usize) -> usize {
+    1 + (batch + TURBO_RESIDUAL).div_ceil(PAGE)
+}
+
+fn turbo_group_dim(width: usize) -> Option<usize> {
+    if width == 0 {
+        None
+    } else if width.is_multiple_of(128) {
+        Some(128)
+    } else if width.is_multiple_of(64) {
+        Some(64)
+    } else if width.is_multiple_of(32) {
+        Some(32)
+    } else {
+        None
+    }
+}
+
+fn parse_turbo(var: std::result::Result<&str, std::env::VarError>) -> Result<Option<u8>> {
+    match var {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok("2") => Ok(Some(2)),
+        Ok("3") => Ok(Some(3)),
+        Ok("4") => Ok(Some(4)),
+        _ => Err("ML2_KV_TURBO must be 2, 3 or 4".into()),
+    }
+}
+
+fn turbo_mode() -> Result<Option<u8>> {
+    static TURBO: OnceLock<Option<u8>> = OnceLock::new();
+    match TURBO.get_or_init(|| match std::env::var("ML2_KV_TURBO") {
+        Err(std::env::VarError::NotPresent) => Some(0),
+        Ok(ref v) => parse_turbo(Ok(v.as_str())).ok().flatten(),
+        _ => None,
+    }) {
+        Some(0) => Ok(None),
+        Some(b @ 2..=4) => Ok(Some(*b)),
+        _ => Err("ML2_KV_TURBO must be 2, 3 or 4".into()),
+    }
 }
 
 fn mode() -> Result<u8> {
@@ -184,10 +238,150 @@ impl Packed {
     }
 }
 
+struct TurboPage {
+    /// Flat per-`(row, group)` payload: `[k_codes | k_qjl | v_codes]`.
+    data: Vec<u8>,
+    /// Flat per-`(row, group)` scalars: `[k_norm, k_res_norm, v_norm]`.
+    meta: Vec<f32>,
+}
+
+impl TurboPage {
+    fn layout(width: usize, qtz: &turbo::TurboQuantizer) -> Option<(usize, usize, usize)> {
+        let gdim = qtz.head_dim();
+        if width == 0 || !width.is_multiple_of(gdim) {
+            return None;
+        }
+        let groups = width / gdim;
+        let vectors = PAGE.checked_mul(groups)?;
+        let stride = 2usize
+            .checked_mul(qtz.code_bytes())?
+            .checked_add(qtz.qjl_bytes())?;
+        let data_bytes = vectors.checked_mul(stride)?;
+        let meta_floats = vectors.checked_mul(3)?;
+        Some((
+            groups,
+            stride,
+            data_bytes.checked_add(meta_floats.checked_mul(size_of::<f32>())?)?,
+        ))
+    }
+
+    fn allocated(&self) -> usize {
+        self.data.capacity() + self.meta.capacity() * size_of::<f32>()
+    }
+
+    fn pack(rows: &[u16], width: usize, qtz: &turbo::TurboQuantizer) -> Result<Self> {
+        let gdim = qtz.head_dim();
+        let (groups, stride, _) = Self::layout(width, qtz).ok_or("invalid turbo KV page layout")?;
+        if rows.len() != 2 * PAGE * width || gdim > TURBO_MAX_DIM {
+            return Err("invalid turbo KV source page".into());
+        }
+        let vectors = PAGE * groups;
+        let cb = qtz.code_bytes();
+        let qb = qtz.qjl_bytes();
+        let mut data = reserved(vectors * stride)?;
+        data.resize(vectors * stride, 0);
+        let mut meta = reserved(vectors * 3)?;
+        meta.resize(vectors * 3, 0.0);
+
+        let mut vec_buf = [0.0_f32; TURBO_MAX_DIM];
+        let mut scratch = [0.0_f32; TURBO_MAX_DIM];
+        for (r, row) in rows.chunks_exact(2 * width).enumerate() {
+            let (k_row, v_row) = row.split_at(width);
+            for g in 0..groups {
+                let idx = r * groups + g;
+                let off = idx * stride;
+                let (k_codes, rest) = data[off..off + stride].split_at_mut(cb);
+                let (k_qjl, v_codes) = rest.split_at_mut(qb);
+
+                for (dst, &bits) in vec_buf[..gdim].iter_mut().zip(&k_row[g * gdim..][..gdim]) {
+                    *dst = unpack(bits);
+                }
+                let (k_norm, k_res_norm) = qtz
+                    .quantize_key_into(&vec_buf[..gdim], &mut scratch[..gdim], k_codes, k_qjl)
+                    .map_err(|e| e.to_string())?;
+
+                for (dst, &bits) in vec_buf[..gdim].iter_mut().zip(&v_row[g * gdim..][..gdim]) {
+                    *dst = unpack(bits);
+                }
+                let v_norm = qtz
+                    .quantize_value_into(&vec_buf[..gdim], &mut scratch[..gdim], v_codes)
+                    .map_err(|e| e.to_string())?;
+
+                let m = idx * 3;
+                meta[m] = k_norm;
+                meta[m + 1] = k_res_norm;
+                meta[m + 2] = v_norm;
+            }
+        }
+        Ok(Self { data, meta })
+    }
+
+    fn group(
+        &self,
+        qtz: &turbo::TurboQuantizer,
+        width: usize,
+        row: usize,
+        start: usize,
+        k: &mut [f32],
+        v: &mut [f32],
+    ) {
+        let gdim = qtz.head_dim();
+        let groups = width / gdim;
+        let cb = qtz.code_bytes();
+        let qb = qtz.qjl_bytes();
+        let stride = 2 * cb + qb;
+        let end = start + k.len();
+        let mut scratch = [0.0_f32; TURBO_MAX_DIM];
+        let mut k_buf = [0.0_f32; TURBO_MAX_DIM];
+        let mut v_buf = [0.0_f32; TURBO_MAX_DIM];
+
+        for g in (start / gdim)..end.div_ceil(gdim) {
+            let idx = row * groups + g;
+            let off = idx * stride;
+            let k_codes = &self.data[off..off + cb];
+            let k_qjl = &self.data[off + cb..off + cb + qb];
+            let v_codes = &self.data[off + cb + qb..off + stride];
+            let m = idx * 3;
+            let (k_norm, k_res_norm, v_norm) = (self.meta[m], self.meta[m + 1], self.meta[m + 2]);
+
+            let g_start = g * gdim;
+            let lo = start.max(g_start) - g_start;
+            let hi = end.min(g_start + gdim) - g_start;
+            let dst_lo = g_start + lo - start;
+            let dst_hi = g_start + hi - start;
+            if lo == 0 && hi == gdim {
+                qtz.dequantize_key_raw(
+                    k_norm,
+                    k_res_norm,
+                    k_codes,
+                    k_qjl,
+                    &mut scratch[..gdim],
+                    &mut k[dst_lo..dst_hi],
+                );
+                qtz.dequantize_value_raw(v_norm, v_codes, &mut v[dst_lo..dst_hi]);
+            } else {
+                qtz.dequantize_key_raw(
+                    k_norm,
+                    k_res_norm,
+                    k_codes,
+                    k_qjl,
+                    &mut scratch[..gdim],
+                    &mut k_buf[..gdim],
+                );
+                qtz.dequantize_value_raw(v_norm, v_codes, &mut v_buf[..gdim]);
+                k[dst_lo..dst_hi].copy_from_slice(&k_buf[lo..hi]);
+                v[dst_lo..dst_hi].copy_from_slice(&v_buf[lo..hi]);
+            }
+        }
+    }
+}
+
 pub(super) struct PagedKv {
     scan: Option<Scan>,
     pages: Vec<Vec<u16>>,
     packed: Vec<Packed>,
+    turbo: Option<Box<turbo::TurboQuantizer>>,
+    turbo_pages: Vec<TurboPage>,
     bits: u8,
     refine: bool,
     keep_pages: usize,
@@ -203,7 +397,45 @@ pub(super) struct PagedKv {
 
 impl PagedKv {
     pub fn projected_bytes(width: usize, limit: usize, batch: usize) -> Result<usize> {
-        Self::estimate(width, limit, mode()?, batch)
+        if let Some(bits) = turbo_mode()? {
+            Self::estimate_turbo(width, limit, bits, batch)
+        } else {
+            Self::estimate(width, limit, mode()?, batch)
+        }
+    }
+    fn estimate_turbo(width: usize, limit: usize, bits: u8, batch: usize) -> Result<usize> {
+        let Some(tb) = turbo::TurboBits::from_bits(bits) else {
+            return Err("invalid turbo KV bit width".into());
+        };
+        let Some(gdim) = turbo_group_dim(width) else {
+            return Err("invalid turbo KV shape (width must be a positive multiple of 32)".into());
+        };
+        if limit == 0 || !(1..=MAX_BATCH).contains(&batch) {
+            return Err("invalid KV shape or compression format".into());
+        }
+        let qtz = turbo::TurboQuantizer::new(gdim, tb, TURBO_SEED).map_err(|e| e.to_string())?;
+        let (_, _, page_bytes) =
+            TurboPage::layout(width, &qtz).ok_or("invalid turbo KV page layout")?;
+        let pages = limit.div_ceil(PAGE);
+        // Pin page 0 as FP16 attention sink alongside the rolling hot suffix.
+        let full = pages.min(turbo_keep(batch) + 1);
+        let cold = turbo_packed_pages(limit).saturating_sub(1);
+        let bytes = (|| {
+            let directory = pages.checked_mul(size_of::<Vec<u16>>())?;
+            let hot = full
+                .checked_mul(2 * PAGE * size_of::<u16>())?
+                .checked_mul(width)?;
+            let extra = page_bytes
+                .checked_add(size_of::<TurboPage>())?
+                .checked_mul(cold)?;
+            directory
+                .checked_add(hot)?
+                .checked_add(extra)?
+                .checked_add(qtz.allocated_bytes())
+        })();
+        bytes
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| "KV page size overflow".into())
     }
     fn estimate(width: usize, limit: usize, bits: u8, batch: usize) -> Result<usize> {
         if width == 0
@@ -244,11 +476,36 @@ impl PagedKv {
     }
 
     pub fn new(width: usize, limit: usize, batch: usize) -> Result<Self> {
+        if let Some(bits) = turbo_mode()? {
+            return Self::with_turbo(width, limit, bits, batch);
+        }
         static REFINE: OnceLock<bool> = OnceLock::new();
         let mut cache = Self::with_bits(width, limit, mode()?, batch)?;
         cache.refine = cache.compressed()
             && *REFINE.get_or_init(|| std::env::var("ML2_KV_REFINE").as_deref() == Ok("1"));
         Ok(cache)
+    }
+    pub(super) fn with_turbo(width: usize, limit: usize, bits: u8, batch: usize) -> Result<Self> {
+        Self::estimate_turbo(width, limit, bits, batch)?;
+        let tb = turbo::TurboBits::from_bits(bits).ok_or("invalid turbo KV bit width")?;
+        let gdim = turbo_group_dim(width)
+            .ok_or("invalid turbo KV shape (width must be a positive multiple of 32)")?;
+        let qtz = turbo::TurboQuantizer::new(gdim, tb, TURBO_SEED).map_err(|e| e.to_string())?;
+        let cold = turbo_packed_pages(limit).saturating_sub(1);
+        Ok(Self {
+            scan: None,
+            pages: reserved(limit.div_ceil(PAGE))?,
+            packed: Vec::new(),
+            turbo: Some(Box::new(qtz)),
+            turbo_pages: reserved(cold)?,
+            bits,
+            refine: false,
+            keep_pages: turbo_keep(batch),
+            width,
+            part: width,
+            limit,
+            len: 0,
+        })
     }
     pub(super) fn with_bits(width: usize, limit: usize, bits: u8, batch: usize) -> Result<Self> {
         Self::estimate(width, limit, bits, batch)?;
@@ -257,6 +514,8 @@ impl PagedKv {
             scan: None,
             pages: reserved(limit.div_ceil(PAGE))?,
             packed: reserved(cold)?,
+            turbo: None,
+            turbo_pages: Vec::new(),
             bits,
             refine: false,
             keep_pages: if bits == 16 {
@@ -368,6 +627,7 @@ impl PagedKv {
     pub fn allocated(&self) -> usize {
         self.pages.capacity() * size_of::<Vec<u16>>()
             + self.packed.capacity() * size_of::<Packed>()
+            + self.turbo_pages.capacity() * size_of::<TurboPage>()
             + self
                 .pages
                 .iter()
@@ -378,6 +638,15 @@ impl PagedKv {
                 .iter()
                 .map(|p| p.bytes.capacity() + p.axes.capacity() * size_of::<Axis>())
                 .sum::<usize>()
+            + self
+                .turbo_pages
+                .iter()
+                .map(TurboPage::allocated)
+                .sum::<usize>()
+            + self
+                .turbo
+                .as_deref()
+                .map_or(0, turbo::TurboQuantizer::allocated_bytes)
     }
     /// Compressed pages may already have recycled the required FP16 history.
     pub fn rewind(&mut self, len: usize) -> Result<()> {
@@ -402,10 +671,14 @@ impl PagedKv {
         Ok(())
     }
     pub fn compressed(&self) -> bool {
-        self.bits != 16
+        self.bits != 16 || self.turbo.is_some()
     }
     pub fn visible_packed(&self, visible: usize) -> usize {
-        packed_pages(visible, self.bits)
+        if self.turbo.is_some() {
+            turbo_packed_pages(visible)
+        } else {
+            packed_pages(visible, self.bits)
+        }
     }
     pub fn has_first_page(&self) -> bool {
         self.pages.first().is_some_and(|page| !page.is_empty())
@@ -414,7 +687,11 @@ impl PagedKv {
     // Decide from the query's own visibility even if a later query in this
     // batch packed the first page. KV4 retains its existing tiled contract.
     pub fn exact_prefix(&self, visible: usize) -> bool {
-        self.bits == 16 || (self.bits == 2 && self.visible_packed(visible) == 0)
+        if self.turbo.is_some() {
+            self.visible_packed(visible) == 0
+        } else {
+            self.bits == 16 || (self.bits == 2 && self.visible_packed(visible) == 0)
+        }
     }
     pub fn width(&self) -> usize {
         self.width
@@ -520,7 +797,16 @@ impl PagedKv {
         }
         let index = self.len / PAGE;
         if index == self.pages.len() {
-            let page = if self.compressed() && index >= self.keep_pages {
+            let page = if self.turbo.is_some() {
+                // Keep page 0 pinned as exact FP16 attention sink.
+                if index > self.keep_pages {
+                    let mut recycled = std::mem::take(&mut self.pages[index - self.keep_pages]);
+                    recycled.clear();
+                    recycled
+                } else {
+                    reserved(2 * PAGE * self.width)?
+                }
+            } else if self.compressed() && index >= self.keep_pages {
                 let mut recycled = std::mem::take(&mut self.pages[index - self.keep_pages]);
                 recycled.clear();
                 recycled
@@ -555,7 +841,19 @@ impl PagedKv {
             page.truncate(start);
             return Err(e.into());
         }
-        if self.visible_packed(self.len + 1) > self.packed.len() {
+        if let Some(qtz) = &self.turbo {
+            let needed = self.visible_packed(self.len + 1).saturating_sub(1);
+            if needed > self.turbo_pages.len() {
+                let source = &self.pages[1 + self.turbo_pages.len()];
+                match TurboPage::pack(source, self.width, qtz) {
+                    Ok(p) => self.turbo_pages.push(p),
+                    Err(e) => {
+                        self.pages[index].truncate(start);
+                        return Err(e);
+                    }
+                }
+            }
+        } else if self.visible_packed(self.len + 1) > self.packed.len() {
             let source = &self.pages[self.packed.len()];
             match Packed::pack(source, self.width, self.bits, self.refine) {
                 Ok(p) => self.packed.push(p),
@@ -628,7 +926,30 @@ impl PagedKv {
         v: &mut [f32],
     ) -> Result<()> {
         if compressed {
-            self.packed[page].group(self.bits, self.width, row, start, k, v);
+            if let Some(qtz) = &self.turbo {
+                if page == 0 {
+                    // Attention sink page 0 stays pinned in FP16.
+                    let Some(data) = self.find(0, row, start, k.len()) else {
+                        return Err("expired FP16 KV sink row".into());
+                    };
+                    for (i, (key, val)) in k.iter_mut().zip(v.iter_mut()).enumerate() {
+                        *key = unpack(data[self.key_at(row, start + i)]);
+                        *val = unpack(data[self.value_at(row, start + i)]);
+                    }
+                    return Ok(());
+                }
+                let t_page = page - 1;
+                if k.len() != v.len()
+                    || row >= PAGE
+                    || t_page >= self.turbo_pages.len()
+                    || start.checked_add(k.len()).is_none_or(|e| e > self.width)
+                {
+                    return Err("invalid turbo KV read".into());
+                }
+                self.turbo_pages[t_page].group(qtz, self.width, row, start, k, v);
+            } else {
+                self.packed[page].group(self.bits, self.width, row, start, k, v);
+            }
         } else {
             let Some(data) = self.find(page, row, start, k.len()) else {
                 return Err("expired FP16 KV row".into());
@@ -1046,5 +1367,224 @@ mod compressed_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod turbo_kv_tests {
+    use super::*;
+
+    fn next_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_normal(state: &mut u64) -> f32 {
+        let u1 = ((next_u64(state) >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+        let u2 = (next_u64(state) >> 11) as f64 / (1u64 << 53) as f64;
+        ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut ab, mut aa, mut bb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (xd, yd) = (f64::from(x), f64::from(y));
+            ab += xd * yd;
+            aa += xd * xd;
+            bb += yd * yd;
+        }
+        ab / (aa.sqrt() * bb.sqrt())
+    }
+
+    fn rel_err(truth: &[f32], approx: &[f32]) -> f64 {
+        let (mut err2, mut norm2) = (0.0_f64, 0.0_f64);
+        for (&t, &a) in truth.iter().zip(approx) {
+            let d = f64::from(a - t);
+            err2 += d * d;
+            norm2 += f64::from(t) * f64::from(t);
+        }
+        (err2 / norm2).sqrt()
+    }
+
+    #[test]
+    fn env_parsing_validates_turbo_bits_and_defaults_off() {
+        assert_eq!(
+            parse_turbo(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+        assert_eq!(parse_turbo(Ok("2")).unwrap(), Some(2));
+        assert_eq!(parse_turbo(Ok("3")).unwrap(), Some(3));
+        assert_eq!(parse_turbo(Ok("4")).unwrap(), Some(4));
+        for bad in ["", "0", "1", "5", "8", "16", "true", " 3", "3 "] {
+            assert!(parse_turbo(Ok(bad)).is_err(), "expected error for {bad:?}");
+        }
+        // Invalid widths, batch sizes, and bit widths rejected cleanly.
+        for bad_bits in [0, 1, 5, 8, 16] {
+            assert!(PagedKv::with_turbo(128, 64, bad_bits, 16).is_err());
+        }
+        for bad_width in [0, 1, 16, 33, 48, 95] {
+            assert!(PagedKv::with_turbo(bad_width, 64, 3, 16).is_err());
+        }
+        assert!(PagedKv::with_turbo(128, 0, 3, 16).is_err());
+        assert!(PagedKv::with_turbo(128, 64, 3, 0).is_err());
+        assert!(PagedKv::estimate_turbo(usize::MAX - 31, usize::MAX, 3, 16).is_err());
+    }
+
+    #[test]
+    fn round_trip_accuracy_across_cold_turbo_and_hot_fp16_pages() {
+        const WIDTH: usize = 128;
+        const LIMIT: usize = 128; // 8 pages: 6 cold turbo pages + 2 hot FP16 pages
+        let mut rng = 0x1357_9BDF_2468_ACE0;
+        let keys: Vec<Vec<f32>> = (0..LIMIT)
+            .map(|_| (0..WIDTH).map(|_| next_normal(&mut rng)).collect())
+            .collect();
+        let vals: Vec<Vec<f32>> = (0..LIMIT)
+            .map(|_| (0..WIDTH).map(|_| next_normal(&mut rng)).collect())
+            .collect();
+
+        for (bits, min_k_cos, min_v_cos, max_k_err, max_v_err) in [
+            (2u8, 0.94, 0.92, 0.34, 0.38),
+            (3u8, 0.98, 0.97, 0.20, 0.22),
+            (4u8, 0.99, 0.99, 0.12, 0.12),
+        ] {
+            let mut kv = PagedKv::with_turbo(WIDTH, LIMIT, bits, 16)
+                .unwrap()
+                .by_head(64);
+            assert!(kv.compressed());
+            assert!(!kv.split());
+            for (k, v) in keys.iter().zip(&vals) {
+                kv.push(k, v).unwrap();
+            }
+            let cold = kv.visible_packed(LIMIT);
+            assert_eq!(cold, 6);
+            // Page 0 is pinned as an exact FP16 attention sink; pages 1..cold are TurboQuant.
+            assert_eq!(kv.turbo_pages.len(), cold - 1);
+
+            let (mut k_cos, mut v_cos, mut k_err, mut v_err) = (0.0, 0.0, 0.0, 0.0);
+            let mut k_out = vec![0.0_f32; WIDTH];
+            let mut v_out = vec![0.0_f32; WIDTH];
+            for t in 0..PAGE {
+                kv.group(0, t, true, 0, &mut k_out, &mut v_out).unwrap();
+                assert!(cosine(&keys[t], &k_out) > 0.99999);
+                assert!(cosine(&vals[t], &v_out) > 0.99999);
+            }
+            for t in PAGE..cold * PAGE {
+                kv.group(t / PAGE, t % PAGE, true, 0, &mut k_out, &mut v_out)
+                    .unwrap();
+                k_cos += cosine(&keys[t], &k_out);
+                v_cos += cosine(&vals[t], &v_out);
+                k_err += rel_err(&keys[t], &k_out);
+                v_err += rel_err(&vals[t], &v_out);
+            }
+            // Also verify sub-head read (d = 64 inside 128-dim block) on a turbo page.
+            let (mut k_sub, mut v_sub) = ([0.0_f32; 64], [0.0_f32; 64]);
+            kv.group(1, 0, true, 64, &mut k_sub, &mut v_sub).unwrap();
+            kv.group(1, 0, true, 0, &mut k_out, &mut v_out).unwrap();
+            assert_eq!(&k_sub[..], &k_out[64..]);
+            assert_eq!(&v_sub[..], &v_out[64..]);
+
+            let n = ((cold - 1) * PAGE) as f64;
+            let (k_cos, v_cos, k_err, v_err) = (k_cos / n, v_cos / n, k_err / n, v_err / n);
+            eprintln!(
+                "turbo_kv bits={bits} K_cos={k_cos:.4} V_cos={v_cos:.4} K_rel_err={k_err:.4} V_rel_err={v_err:.4}"
+            );
+            assert!(
+                k_cos > min_k_cos,
+                "bits={bits}: K cos {k_cos} <= {min_k_cos}"
+            );
+            assert!(
+                v_cos > min_v_cos,
+                "bits={bits}: V cos {v_cos} <= {min_v_cos}"
+            );
+            assert!(
+                k_err < max_k_err,
+                "bits={bits}: K err {k_err} >= {max_k_err}"
+            );
+            assert!(
+                v_err < max_v_err,
+                "bits={bits}: V err {v_err} >= {max_v_err}"
+            );
+
+            // Hot FP16 suffix remains exact (up to FP16 rounding).
+            for t in cold * PAGE..LIMIT {
+                kv.group(t / PAGE, t % PAGE, false, 0, &mut k_out, &mut v_out)
+                    .unwrap();
+                assert!(cosine(&keys[t], &k_out) > 0.99999);
+                assert!(cosine(&vals[t], &v_out) > 0.99999);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_footprint_matches_estimate_and_compresses_strongly_vs_fp16() {
+        const WIDTH: usize = 1024;
+        const LIMIT: usize = 8192;
+        const BATCH: usize = 32;
+        let fp16_bytes = PagedKv::estimate(WIDTH, LIMIT, 16, BATCH).unwrap();
+
+        let mut ratios = [0.0_f64; 3];
+        for (i, bits) in [2u8, 3, 4].iter().copied().enumerate() {
+            let projected = PagedKv::estimate_turbo(WIDTH, LIMIT, bits, BATCH).unwrap();
+            let mut kv = PagedKv::with_turbo(WIDTH, LIMIT, bits, BATCH).unwrap();
+            let row = vec![0.25_f32; WIDTH];
+            for _ in 0..LIMIT {
+                kv.push(&row, &row).unwrap();
+            }
+            let allocated = kv.allocated();
+            assert_eq!(allocated, projected, "bits={bits}: allocated != projected");
+            let ratio = fp16_bytes as f64 / allocated as f64;
+            ratios[i] = ratio;
+            eprintln!("turbo_kv bits={bits} fp16={fp16_bytes} turbo={allocated} ratio={ratio:.3}x");
+        }
+        assert!(ratios[0] > 5.0, "2-bit ratio too low: {}", ratios[0]);
+        assert!(
+            ratios[1] > 3.5 && ratios[1] < 4.5,
+            "3-bit ratio out of expected range: {}",
+            ratios[1]
+        );
+        assert!(ratios[2] > 3.0, "4-bit ratio too low: {}", ratios[2]);
+        assert!(ratios[0] > ratios[1] && ratios[1] > ratios[2]);
+    }
+
+    #[test]
+    fn rewind_refusal_and_width_mismatch_rejection() {
+        let mut kv = PagedKv::with_turbo(128, 80, 3, 16).unwrap();
+        assert!(kv.rewind(0).is_err());
+        assert!(kv.rows(0, |_| Ok::<_, ()>(())).is_none());
+        assert!(kv.rows_span(0, 0, |_, _| Ok::<_, ()>(())).is_none());
+        assert!(kv.restore(0, |_| Ok(())).is_err());
+
+        // Width mismatch rejected without mutating len or pages.
+        assert!(kv.push(&[1.0; 64], &[1.0; 128]).is_err());
+        assert!(kv.push(&[1.0; 128], &[1.0; 64]).is_err());
+        assert_eq!(kv.len(), 0);
+        assert!(kv.pages.is_empty());
+
+        for t in 0..64 {
+            let k = vec![t as f32 * 0.01; 128];
+            let v = vec![-(t as f32) * 0.01; 128];
+            kv.push(&k, &v).unwrap();
+        }
+        assert!(kv.rewind(16).is_err());
+        assert!(kv.rewind(64).is_err());
+        assert_eq!(kv.len(), 64);
+
+        // Non-finite push rolls back cleanly.
+        assert!(kv.push(&[f32::NAN; 128], &[0.0; 128]).is_err());
+        assert_eq!(kv.len(), 64);
+
+        // Invalid group reads rejected cleanly.
+        let (mut k, mut v) = ([0.0; 64], [0.0; 32]);
+        assert!(kv.group(1, 0, true, 0, &mut k, &mut v).is_err());
+        let (mut k, mut v) = ([0.0; 64], [0.0; 64]);
+        assert!(kv.group(1, PAGE, true, 0, &mut k, &mut v).is_err());
+        assert!(kv.group(1, 0, true, 96, &mut k, &mut v).is_err());
+        assert!(
+            kv.group(1 + kv.turbo_pages.len(), 0, true, 0, &mut k, &mut v)
+                .is_err()
+        );
     }
 }
