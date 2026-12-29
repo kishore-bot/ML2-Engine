@@ -210,20 +210,6 @@ unsafe fn wide_scales(d: &[[u8; 2]; 8]) -> [float32x4_t; 2] {
     [lo, hi]
 }
 
-/// Four half-precision scales as one vector.
-#[inline(always)]
-unsafe fn half_scales(d: &[[u8; 2]; 4]) -> float32x4_t {
-    let out: float32x4_t;
-    // SAFETY: the load covers the eight bytes of `d` with byte alignment.
-    // FCVTL is base Armv8 Advanced SIMD.
-    unsafe {
-        let h = vreinterpret_u16_u8(vld1_u8(d.as_ptr().cast()));
-        asm!("fcvtl {v:v}.4s, {h:v}.4h", v = out(vreg) out, h = in(vreg) h,
-             options(pure, nomem, nostack, preserves_flags));
-    }
-    out
-}
-
 /// Eight interleaved rows by four interleaved tokens. Returns `[row][token]`.
 /// SAFETY: the caller checks NEON and I8MM.
 #[target_feature(enable = "neon,i8mm")]
@@ -325,156 +311,6 @@ pub(in crate::quant) unsafe fn wide_batch4(groups: &[Wide4], x: &[TokenBlock]) -
     }
 }
 
-/// Four interleaved Q8_0 rows (`0..4` when `UPPER` is false, `4..8` when true)
-/// by eight tokens (two `TokenBlock`s). Returns `[row][token]`.
-/// SAFETY: the caller checks NEON and I8MM.
-#[target_feature(enable = "neon,i8mm")]
-pub(in crate::quant) unsafe fn wide_batch_4x8<const UPPER: bool>(
-    groups: &[Wide8],
-    x0: &[TokenBlock],
-    x1: &[TokenBlock],
-) -> [[f32; 8]; 4] {
-    let row_base = if UPPER { 4 } else { 0 };
-    // SAFETY: every load covers one whole array of its struct; `row_base` is 0 or 4.
-    unsafe {
-        // [row pair][token pair], lanes [r0t0, r0t1, r1t0, r1t1].
-        // 8 regs for acc + 8 regs for z leaves 16 NEON regs for weights, activations and scales.
-        let mut acc = [[vdupq_n_f32(0.); 4]; 2];
-        for ((group, a0), a1) in groups.iter().zip(x0).zip(x1) {
-            let mut z = [[vdupq_n_s32(0); 4]; 2];
-            for (w, (a0, a1)) in group.w.iter().zip(a0.values.iter().zip(&a1.values)) {
-                let w0 = vld1q_s8(w[row_base..].as_ptr().cast());
-                let w1 = vld1q_s8(w[row_base + 2..].as_ptr().cast());
-                let t = [
-                    vld1q_s8(a0[0].as_ptr().cast()),
-                    vld1q_s8(a0[1].as_ptr().cast()),
-                    vld1q_s8(a1[0].as_ptr().cast()),
-                    vld1q_s8(a1[1].as_ptr().cast()),
-                ];
-                for k in 0..4 {
-                    z[0][k] = mmla(z[0][k], w0, t[k]);
-                    z[1][k] = mmla(z[1][k], w1, t[k]);
-                }
-            }
-            let xs0 = vld1q_f32(a0.scale.as_ptr());
-            let xs1 = vld1q_f32(a1.scale.as_ptr());
-            let tscale = [
-                vcombine_f32(vget_low_f32(xs0), vget_low_f32(xs0)),
-                vcombine_f32(vget_high_f32(xs0), vget_high_f32(xs0)),
-                vcombine_f32(vget_low_f32(xs1), vget_low_f32(xs1)),
-                vcombine_f32(vget_high_f32(xs1), vget_high_f32(xs1)),
-            ];
-            let dv = half_scales(if UPPER {
-                group.d.last_chunk::<4>().unwrap()
-            } else {
-                group.d.first_chunk::<4>().unwrap()
-            });
-            let d = [vzip1q_f32(dv, dv), vzip2q_f32(dv, dv)];
-            for ((acc, z), d) in acc.iter_mut().zip(z).zip(d) {
-                for k in 0..4 {
-                    acc[k] = vfmaq_f32(acc[k], vcvtq_f32_s32(z[k]), vmulq_f32(tscale[k], d));
-                }
-            }
-        }
-        let mut out = [[0.; 8]; 4];
-        for (rows, acc) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc) {
-            let even0 = vcombine_f32(vget_low_f32(acc[0]), vget_low_f32(acc[1]));
-            let odd0 = vcombine_f32(vget_high_f32(acc[0]), vget_high_f32(acc[1]));
-            let even1 = vcombine_f32(vget_low_f32(acc[2]), vget_low_f32(acc[3]));
-            let odd1 = vcombine_f32(vget_high_f32(acc[2]), vget_high_f32(acc[3]));
-            vst1q_f32(rows[0].as_mut_ptr(), even0);
-            vst1q_f32(rows[1].as_mut_ptr(), odd0);
-            vst1q_f32(rows[0].as_mut_ptr().add(4), even1);
-            vst1q_f32(rows[1].as_mut_ptr().add(4), odd1);
-        }
-        out
-    }
-}
-
-/// Four interleaved Q4_0 rows (`0..4` when `UPPER` is false, `4..8` when true)
-/// by eight tokens (two `TokenBlock`s). Returns `[row][token]`.
-/// SAFETY: the caller checks NEON and I8MM.
-#[target_feature(enable = "neon,i8mm")]
-pub(in crate::quant) unsafe fn wide_batch4_4x8<const UPPER: bool>(
-    groups: &[Wide4],
-    x0: &[TokenBlock],
-    x1: &[TokenBlock],
-) -> [[f32; 8]; 4] {
-    let row_base = if UPPER { 4 } else { 0 };
-    // SAFETY: every load covers one whole array of its struct; `row_base` is 0 or 4.
-    unsafe {
-        let top = vdupq_n_u8(0xf0);
-        // [row pair][token pair], lanes [r0t0, r0t1, r1t0, r1t1].
-        // 8 acc + 8 z + 1 mask + 4 unpacked w + 4 act = 25 NEON regs peak (no spilling).
-        let mut acc = [[vdupq_n_f32(0.); 4]; 2];
-        for ((group, a0), a1) in groups.iter().zip(x0).zip(x1) {
-            // Sixteen times the exact sums; magnitude is at most 2^19, exact in i32 and f32.
-            let mut z = [[vdupq_n_s32(0); 4]; 2];
-            for (h, w) in group.w.iter().enumerate() {
-                let w0 = vld1q_u8(w[row_base..].as_ptr().cast());
-                let low0 = vreinterpretq_s8_u8(vshlq_n_u8::<4>(w0));
-                let high0 = vreinterpretq_s8_u8(vandq_u8(w0, top));
-                let w1 = vld1q_u8(w[row_base + 2..].as_ptr().cast());
-                let low1 = vreinterpretq_s8_u8(vshlq_n_u8::<4>(w1));
-                let high1 = vreinterpretq_s8_u8(vandq_u8(w1, top));
-                let tl = [
-                    vld1q_s8(a0.values[h][0].as_ptr().cast()),
-                    vld1q_s8(a0.values[h][1].as_ptr().cast()),
-                    vld1q_s8(a1.values[h][0].as_ptr().cast()),
-                    vld1q_s8(a1.values[h][1].as_ptr().cast()),
-                ];
-                for k in 0..4 {
-                    z[0][k] = mmla(z[0][k], low0, tl[k]);
-                    z[1][k] = mmla(z[1][k], low1, tl[k]);
-                }
-                let th = [
-                    vld1q_s8(a0.values[h + 2][0].as_ptr().cast()),
-                    vld1q_s8(a0.values[h + 2][1].as_ptr().cast()),
-                    vld1q_s8(a1.values[h + 2][0].as_ptr().cast()),
-                    vld1q_s8(a1.values[h + 2][1].as_ptr().cast()),
-                ];
-                for k in 0..4 {
-                    z[0][k] = mmla(z[0][k], high0, th[k]);
-                    z[1][k] = mmla(z[1][k], high1, th[k]);
-                }
-            }
-            let xs0 = vld1q_f32(a0.scale.as_ptr());
-            let xs1 = vld1q_f32(a1.scale.as_ptr());
-            let tscale = [
-                vcombine_f32(vget_low_f32(xs0), vget_low_f32(xs0)),
-                vcombine_f32(vget_high_f32(xs0), vget_high_f32(xs0)),
-                vcombine_f32(vget_low_f32(xs1), vget_low_f32(xs1)),
-                vcombine_f32(vget_high_f32(xs1), vget_high_f32(xs1)),
-            ];
-            let dv = half_scales(if UPPER {
-                group.d.last_chunk::<4>().unwrap()
-            } else {
-                group.d.first_chunk::<4>().unwrap()
-            });
-            let d = [vzip1q_f32(dv, dv), vzip2q_f32(dv, dv)];
-            for ((acc, z), d) in acc.iter_mut().zip(z).zip(d) {
-                for k in 0..4 {
-                    // At most 2^19, so the conversion and the division by 16 are exact.
-                    let sum = vcvtq_n_f32_s32::<4>(z[k]);
-                    acc[k] = vfmaq_f32(acc[k], sum, vmulq_f32(tscale[k], d));
-                }
-            }
-        }
-        let mut out = [[0.; 8]; 4];
-        for (rows, acc) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc) {
-            let even0 = vcombine_f32(vget_low_f32(acc[0]), vget_low_f32(acc[1]));
-            let odd0 = vcombine_f32(vget_high_f32(acc[0]), vget_high_f32(acc[1]));
-            let even1 = vcombine_f32(vget_low_f32(acc[2]), vget_low_f32(acc[3]));
-            let odd1 = vcombine_f32(vget_high_f32(acc[2]), vget_high_f32(acc[3]));
-            vst1q_f32(rows[0].as_mut_ptr(), even0);
-            vst1q_f32(rows[1].as_mut_ptr(), odd0);
-            vst1q_f32(rows[0].as_mut_ptr().add(4), even1);
-            vst1q_f32(rows[1].as_mut_ptr().add(4), odd1);
-        }
-        out
-    }
-}
-
 /// Eight interleaved rows by one token.
 /// SAFETY: the caller checks NEON and DOTPROD.
 #[target_feature(enable = "neon,dotprod")]
@@ -546,7 +382,6 @@ pub(in crate::quant) unsafe fn wide_one4(groups: &[Wide4], x: &[OneBlock]) -> [f
 
 /// `Wide4::expand` for a run of blocks.
 /// SAFETY: the caller checks NEON.
-#[cfg(test)]
 #[target_feature(enable = "neon")]
 pub(in crate::quant) unsafe fn expand(groups: &[Wide4], out: &mut [Wide8]) {
     for (group, out) in groups.iter().zip(out) {

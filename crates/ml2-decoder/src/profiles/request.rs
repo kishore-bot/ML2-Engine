@@ -457,7 +457,8 @@ impl Model {
             return Err("request needs at least one thread".into());
         }
         self.reader.begin_request()?;
-        let reload_time = self.prepare_request_weights(workspace, reserve_bytes, cancel)?;
+        let reload_time =
+            self.prepare_request_weights(workspace, reserve_bytes, threads, cancel)?;
         check_cancel(cancel)?;
         self.place_weights()?;
         if self.weights_resident() && self.reader.panels.enabled() {
@@ -509,6 +510,7 @@ impl Model {
         &mut self,
         workspace: u64,
         reserve: u64,
+        threads: usize,
         cancel: &AtomicBool,
     ) -> Result<Duration> {
         let needed = workspace
@@ -539,7 +541,15 @@ impl Model {
             && let Ok(length) = usize::try_from(self.file_bytes)
         {
             let started = Instant::now();
-            if self.reader.retain_cancellable(length, cancel)? {
+            let reload_threads = if threads > 1 {
+                super::loading::threads(threads)
+            } else {
+                1
+            };
+            if self
+                .reader
+                .retain_cancellable_parallel(length, reload_threads, cancel)?
+            {
                 reload_time = started.elapsed();
             }
         }

@@ -65,6 +65,8 @@ pub enum ShaderCheck {
 /// How the weights of eight interleaved rows are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowFormat {
+    /// Q4_0 blocks, `Ref32` in ml2-tensor.
+    Q4_0,
     /// Q8_0 blocks, `Ref32` in ml2-tensor.
     Q8,
     /// Their top four bits, `HeadScreen` in ml2-tensor.
@@ -81,7 +83,7 @@ impl RowFormat {
     /// Columns of a block.
     pub const fn block_cols(self) -> usize {
         match self {
-            Self::Q8 | Self::Q8Top => 32,
+            Self::Q4_0 | Self::Q8 | Self::Q8Top => 32,
             Self::Q4K | Self::Q6K | Self::Q6Top => 256,
         }
     }
@@ -89,6 +91,7 @@ impl RowFormat {
     /// Bytes of a block of one row.
     pub const fn block_bytes(self) -> usize {
         match self {
+            Self::Q4_0 => 18,
             Self::Q8 => 34,
             Self::Q8Top => 18,
             Self::Q4K => 144,
@@ -108,15 +111,16 @@ impl RowFormat {
 
     /// Whether both read the same form of an activation.
     pub fn shares_input(self, other: Self) -> bool {
+        let small = |f| matches!(f, Self::Q4_0 | Self::Q8);
         let k = |f| matches!(f, Self::Q4K | Self::Q6K);
-        self == other || k(self) && k(other)
+        self == other || small(self) && small(other) || k(self) && k(other)
     }
 }
 
 /// One block of an activation.
 #[derive(Debug, Clone, Copy)]
 pub enum Activation<'a> {
-    /// For `Q8` and `Q8Top`.
+    /// For `Q4_0`, `Q8`, and `Q8Top`.
     Small { values: &'a [u8; 32], scale: f32 },
     /// For the other formats, with the sums of 32 and of 16 adjacent values.
     K {
