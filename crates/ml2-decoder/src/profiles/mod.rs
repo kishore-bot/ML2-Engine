@@ -139,6 +139,8 @@ pub struct Model {
     /// The caller's weight budget covers the file. The copy may be released
     /// under pressure or by a trim, and is read again when memory allows.
     retain_weights: bool,
+    /// When the pass over one token began, until its prediction is there.
+    step: Option<Instant>,
 }
 /// Gemma 3 settings that the shared decoder does not use.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -507,6 +509,7 @@ impl Model {
             gemma,
 
             retain_weights: decision != Retention::Stream,
+            step: None,
         };
         check_cancel(cancel)?;
         let retention = Instant::now();
@@ -894,6 +897,30 @@ impl Model {
         Ok(workspace.x.split_off(ids.len() - score))
     }
 
+    /// Set the threads of the next pass and its prediction. One token is limited by
+    /// how fast the weights are read, so it may do without some of them. Returns
+    /// the threads it could use, or 1 if it cannot share its work.
+    fn narrow(&mut self, one: bool) -> usize {
+        let full = self.cpu.settings().threads.clamp(1, self.pool.capacity());
+        let shared = one && self.pool.config.split_decode;
+        let less = if !shared {
+            0
+        } else if self.reader.trying() {
+            self.reader.less.kept()
+        } else {
+            // Two threads always stay.
+            self.reader.less.next(if full > 2 { full } else { 1 })
+        };
+        let threads = full - less.min(full.saturating_sub(2));
+        if self.pool.threads() != threads {
+            self.pool.activate(Parallelism {
+                threads,
+                ..self.pool.config
+            });
+        }
+        if shared { full } else { 1 }
+    }
+
     /// Run every layer, appending all positions to the caches. Only the last
     /// `score` rows are carried through the final layer's FFN. They are left
     /// at the end of `workspace.x`.
@@ -904,8 +931,11 @@ impl Model {
         workspace: &mut BatchWorkspace,
         score: usize,
     ) -> Result<()> {
+        self.step = None;
+        let threads = self.narrow(ids.len() == 1);
         if ids.len() == 1 {
-            self.reader.start_token(self.pool.threads());
+            self.step = Some(Instant::now());
+            self.reader.start_token(threads);
         }
         let result = self.layers(ids, states, workspace, score);
         // Also after an error, or the GPU would wait for the rest.
@@ -1145,6 +1175,9 @@ impl Model {
         }
         if self.audit {
             audit::head(&mut self.reader, emb, x, best)?;
+        }
+        if let Some(begun) = self.step.take() {
+            self.reader.end_step(begun.elapsed());
         }
         Ok(best.1)
     }

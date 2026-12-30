@@ -22,7 +22,7 @@
   <a href="CONTRIBUTING.md">🤝 Contributing</a>
 </p>
 
-ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 and some other chips the GPU helps with replies of Q8_0 and Q4_K_M models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
+ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 and some other chips the GPU helps with replies of Q4_0, Q8_0 and Q4_K_M models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
 
 <p align="center">
   <img src="docs/assets/stats.svg" alt="29.0 tokens per second and 1.09 seconds to the first token with a 177-token prompt, 1.8 times the reply speed of llama.cpp with a 7,151-token prompt, 8K tokens of context" width="100%">
@@ -165,7 +165,7 @@ flowchart TD
     RT --> HW[Hardware and policy<br>threads, heat, memory]
     RT --> DEC[Decoder<br>tokenizer, layers, history]
     DEC --> TEN[Tensor<br>GGUF reader, ARM kernels]
-    DEC -.Q8_0 and Q4_K_M replies.-> GPU[Adreno GPU]
+    DEC -.Q4_0, Q8_0 and Q4_K_M replies.-> GPU[Adreno GPU]
     classDef app fill:#2563eb,stroke:#1e3a8a,color:#fff
     classDef api fill:#7c3aed,stroke:#4c1d95,color:#fff
     classDef core fill:#be185d,stroke:#831843,color:#fff
@@ -187,7 +187,7 @@ flowchart TD
 | `crates/ml2-tensor` | GGUF reader, number formats and ARM kernels |
 | `crates/ml2-hardware`, `crates/ml2-policy` | Processor detection, thread choice and memory limits |
 | `crates/ml2-ffi`, `include` | C interface |
-| `crates/ml2-compute` | Adreno GPU: rows of Q8_0 and Q4_K_M replies, and an experiment |
+| `crates/ml2-compute` | Adreno GPU: rows of Q4_0, Q8_0 and Q4_K_M replies, and an experiment |
 | `native` | Kotlin connector and Hexagon experiment |
 | `scripts` | Builds, checks and phone measurements |
 
@@ -213,7 +213,7 @@ Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_Q
 
 ## 🚧 Known limits
 
-- Replies from Q8_0 and Q4_K_M models also use the Adreno GPU on some Snapdragon chips. The speed gain is measured only on the Adreno 732 of the Snapdragon SM7675. 15 other A7xx and A8xx chips use it with extra checks if a short trial shows that it helps. Of these only the 810 was tested, and there it does not. The rest run on the CPU. See [which chips](docs/ADRENO_RUNTIME.md#which-chips). The Hexagon path is an experiment and is never chosen automatically.
+- Replies from Q4_0, Q8_0 and Q4_K_M models also use the Adreno GPU on some Snapdragon chips. The speed gain is measured only on the Adreno 732 of the Snapdragon SM7675. 15 other A7xx and A8xx chips use it with extra checks if a short trial shows that it helps. Of these only the 810 was tested, and there it does not. The rest run on the CPU. See [which chips](docs/ADRENO_RUNTIME.md#which-chips). The Hexagon path is an experiment and is never chosen automatically.
 - The main speed comparison is on one tablet. The phone comparison is partial (single runs) and does not cover every prompt length.
 - LFM2-8B-A1B (`lfm2moe`) matched llama.cpp on a computer but decodes about 2x slower there, because its experts are read without repacking. It has not run on a phone.
 - Llama 3.2, Qwen 2.5 and Gemma 3 have not run on a phone. The chat screen of the sample app has not been run on a device.
