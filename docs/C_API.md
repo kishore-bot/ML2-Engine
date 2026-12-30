@@ -49,6 +49,8 @@ Initialize size and ABI version on each options, request and event struct. All l
 | `ml2_wait_event_v1` | Same arguments and events as `ml2_poll_v1`, plus `timeout_ms`: blocks until an event arrives or the timeout passes (0 polls once). Returns AGAIN on timeout, and also when `ml2_cancel_v1` wakes the wait before an event, so call it again. Use it instead of a sleep-and-poll loop. Added in ABI v1 alongside `ml2_poll_v1`, which is unchanged. |
 | `ml2_cancel_v1` | Targets the active ID, discards queued pieces and wakes a blocked producer. Consume CANCELLED before reusing a loaded handle. |
 | `ml2_trim_v1` | Requests cache release on the session owner at the next idle boundary. Cancel abandoned work before trimming. |
+| `ml2_submit_v2`, `ml2_submit_tokens_v1` | As `ml2_submit_v1`, with a grammar, stop strings, sampling, log-probabilities and a prompt slot in `ml2_request_v2`. The second takes token IDs. Read the results with `ml2_poll_v2` or `ml2_wait_event_v2`. |
+| `ml2_trim_light_v1` | Frees caches and saved prompt starts but keeps the weights in memory. |
 | `ml2_close_v1` | Invalidates the handle, wakes the producer and joins the owner. Call off the main thread. A stale handle returns CLOSED. |
 
 The [worker](../crates/ml2-ffi/src/worker.rs) allows one input, eight pieces of at most 4,096 bytes and a separate terminal slot per handle. Slow clients exert backpressure. Cancellation is cooperative at verification, prefill and decode boundaries. A blocking provider read or an active kernel can delay shutdown.

@@ -53,6 +53,7 @@ jobs:
         run: |
           bash scripts/android-arm64.sh
           bash native/android/build.sh
+          bash native/android/test.sh
           mkdir out
           cp target/aarch64-linux-android/fat/ml2 target/connector-fat/libml2_jni.so target/connector-fat/ml2.jar out/
           cd out

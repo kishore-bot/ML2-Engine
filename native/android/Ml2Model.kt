@@ -262,7 +262,11 @@ internal class Utf8Stream {
         output.clear()
         check(decoder.decode(input, output, end).isUnderflow)
         input.compact()
-        if (end) check(decoder.flush(output).isUnderflow)
+        if (end) {
+            check(decoder.flush(output).isUnderflow)
+            // A flushed decoder refuses more input, also an empty one.
+            decoder.reset()
+        }
         return output.flip().toString()
     }
 }
@@ -400,6 +404,7 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
     @Synchronized fun preparePrefix(shared: String, path: String, mode: Mode = Mode.CHAT): Long {
         check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
         val id = lastId + 1
+        decoder = Utf8Stream()
         checkStatus(Native.preparePrefix(handle, id, mode.code, shared.encodeToByteArray(),
                                          path.encodeToByteArray()))
         lastId = id
@@ -417,6 +422,7 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         require(slot in 0 until MAX_PREFIX_SLOTS)
         check(ready && handle != 0L && lastId < Long.MAX_VALUE) { "Session unavailable or busy" }
         val id = lastId + 1
+        decoder = Utf8Stream()
         checkStatus(
             Native.preparePrefixV2(
                 handle, id, mode.code, slot,
