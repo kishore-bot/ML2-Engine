@@ -13,8 +13,13 @@ use std::{env, fs, io, path::PathBuf, time::Duration};
 /// changed.
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// For the layers and for the first pass over the output matrix.
-type Peaks = [Option<Peak>; 2];
+/// Raise it with every change of the GPU programs or the shares. What an older
+/// program did or how fast it was says nothing about the new one.
+const PROGRAMS: u32 = 2;
+
+/// For the layers, for the first pass over the output matrix, and the threads that
+/// replies do without.
+type Peaks = [Option<Peak>; 3];
 
 pub(super) struct Saved {
     path: PathBuf,
@@ -36,9 +41,9 @@ impl Saved {
         let kind = kind.map_or(String::new(), |s| format!("{:?}", s.kind));
         let version = env!("CARGO_PKG_VERSION");
         Self {
-            path: dir.join(format!("ml2-gpu-{version}-{kind}-{bytes}")),
+            path: dir.join(format!("ml2-gpu-{version}-{PROGRAMS}-{kind}-{bytes}")),
             peaks: Peaks::default(),
-            risk: dir.join(format!("ml2-gpu-{version}-off")),
+            risk: dir.join(format!("ml2-gpu-{version}-{PROGRAMS}-off")),
             guarded: false,
         }
     }
@@ -71,14 +76,13 @@ impl Saved {
         self.guarded = false;
     }
 
-    pub(super) fn load(&mut self, layers: &mut Choice, head: &mut Choice) {
+    pub(super) fn load(&mut self, layers: &mut Choice, head: &mut Choice, less: &mut Choice) {
         if self.risk.exists() {
             layers.turn_off();
             head.turn_off();
-            return;
         }
         self.peaks = self.read().unwrap_or_default();
-        for (choice, peak) in [layers, head].into_iter().zip(self.peaks) {
+        for (choice, peak) in [layers, head, less].into_iter().zip(self.peaks) {
             if let Some(peak) = peak {
                 choice.resume(peak);
             }
@@ -94,8 +98,8 @@ impl Saved {
     }
 
     /// Write the file if a trial found something new.
-    pub(super) fn update(&mut self, layers: &Choice, head: &Choice) {
-        let peaks = [layers.peak(), head.peak()];
+    pub(super) fn update(&mut self, layers: &Choice, head: &Choice, less: &Choice) {
+        let peaks = [layers.peak(), head.peak(), less.peak()];
         if peaks == self.peaks {
             return;
         }
@@ -163,7 +167,7 @@ mod tests {
         let path = env::temp_dir().join(format!("ml2-risk-{}", std::process::id()));
         let off = || {
             let (mut layers, mut head) = (choice(), choice());
-            saved(&path).load(&mut layers, &mut head);
+            saved(&path).load(&mut layers, &mut head, &mut choice());
             layers.is_off() && head.is_off()
         };
         let mut session = saved(&path);
@@ -198,16 +202,16 @@ mod tests {
             time: 0.010_3,
             threads: 5,
         };
-        for peaks in [[Some(peak), None], [Some(peak); 2], [None; 2]] {
+        for peaks in [[Some(peak), None, None], [Some(peak); 3], [None; 3]] {
             assert_eq!(parse(&text(&peaks)), Some(peaks));
         }
         for bad in [
             "",
-            "70 0.01 5",
-            "70 NaN 5\n-",
-            "70 -1 5\n-",
-            "x\n-",
-            "70\n-",
+            "70 0.01 5\n-",
+            "70 NaN 5\n-\n-",
+            "70 -1 5\n-\n-",
+            "x\n-\n-",
+            "70\n-\n-",
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
@@ -218,11 +222,11 @@ mod tests {
         let path = env::temp_dir().join(format!("ml2-saved-{}", std::process::id()));
         let load = || {
             let (mut layers, mut head) = (choice(), choice());
-            saved(&path).load(&mut layers, &mut head);
+            saved(&path).load(&mut layers, &mut head, &mut choice());
             (layers.kept(), head.is_off())
         };
         assert_eq!(load(), (0, false));
-        fs::write(&path, "70 0.01 5\n0 0 5\n").unwrap();
+        fs::write(&path, "70 0.01 5\n0 0 5\n-\n").unwrap();
         assert_eq!(load(), (70, true));
         let file = fs::File::options().write(true).open(&path).unwrap();
         let old = std::time::SystemTime::now() - MAX_AGE - Duration::from_secs(60);

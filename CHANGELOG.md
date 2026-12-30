@@ -2,6 +2,16 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- Phones without I8MM use the fast weight layout too, with new dot product kernels. Measured on the Xiaomi Pad 7 with I8MM switched off (`ML2_ARM_ISA=dotprod`, 4 threads, 295 to 343-token prompts, medians of two runs): prompts of Qwen3 1.7B Q4_0 went from 30 to 120 tokens/s, of LFM2.5 1.2B Q4_K_M from 82 to 150 and of Qwen3 0.6B Q8_0 from 195 to 329. Replies of the Q4_0 model went from 20 to 29 tokens/s, the others gained 2 to 5%. The text is the same. Not yet run on a phone that really lacks I8MM. The GPU can now help on such phones as well, with the extra checks for untested chips.
+- The GPU also helps with Q4_0 replies.
+- ML2 tries larger and smaller shares of the GPU on every chip, also on the Adreno 732, and keeps another one only if it is clearly faster.
+- Replies do without one or two threads where that is not slower. On the Xiaomi Pad 7 (four models, 295 to 343-token prompts, 200-token replies, 5 threads, medians of four runs taken in turn) a request took 14 to 15% less processor time at the same or a slightly higher speed. The one long first reply in which ML2 tries its settings was 1 to 2% slower. Battery use was not measured.
+- `ML2_ADAPT=0` keeps the first guess of these settings.
+- The GPU program for Q8_0 waits for its loads before it moves on. Without that the Adreno 732 computed wrong rows. The check caught them, and the GPU was turned off. No release has this error.
+- A wrong result in one part of the GPU work ends the other part too, so the file that keeps the GPU off stays. A reply on a single thread no longer saves that the GPU does not help.
+
 ## 0.4.0 (2026-12-25)
 
 - The GPU can now help with Q8_0 and Q4_K_M replies on 15 more Adreno models: 710, 720, 722, 730, 735, 740, 750, 753, 810, 812, 825, 829, 830, 831 and 840. Only the 810 has been tested. An untested chip first has to solve one tiny job. If the app or the device does not survive the first jobs, the GPU stays off from the next start on. The processor also recalculates eight rows of each matrix in every job, and the first error turns the GPU off until the model is loaded again. `ML2_BACKEND=cpu` turns the GPU off everywhere. See [which chips](docs/ADRENO_RUNTIME.md#which-chips).

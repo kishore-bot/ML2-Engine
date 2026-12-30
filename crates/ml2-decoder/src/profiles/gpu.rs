@@ -10,12 +10,21 @@ use ml_tensor::quant::{HeadActivation, HeadScreen, PackedK};
 use ml2_compute::device::{Activation, RowFormat, RowGpu, RowPart, ShaderCheck, check_shader};
 use std::time::{Duration, Instant};
 
-/// Percent of the rows that the GPU can take, see `Choice`. On SM7675,
-/// 55-60% beat 70% in 3/3 alternating Q4_0 decode rounds (+4.9% mean).
-pub(super) const SHARES: &[usize] = &[35, 60];
+/// Percent of the rows that the GPU can take. `Choice` times them on the device.
+pub(super) const SHARES: &[usize] = &[35, 60, 80];
+/// Where a device begins on which the GPU is known to help. On SM7675 55 and 60
+/// are 5% faster than 70 with Q4_0, and 60 and 70 are equal with Q8_0.
+pub(super) const FIRST_SHARE: usize = 60;
 /// The same for the first pass over the output matrix. There 75 to 97 are
 /// within 1% of each other, and 55 is 2% slower.
 pub(super) const HEAD_SHARES: &[usize] = &[45, 85];
+pub(super) const FIRST_HEAD_SHARE: usize = 85;
+
+/// Whether ML2 may try other settings during replies. `ML2_ADAPT=0` keeps the
+/// first guess of each, for comparisons.
+pub(super) fn adapt() -> bool {
+    std::env::var_os("ML2_ADAPT").is_none_or(|v| v != "0")
+}
 
 fn parse_shares(raw: &str) -> Option<Vec<usize>> {
     let mut out = Vec::new();
@@ -323,6 +332,11 @@ impl HeadGpu {
 
     pub(super) fn usable(&self) -> bool {
         self.device.usable()
+    }
+
+    /// As in `Gpu`.
+    pub(super) fn tested(&self) -> bool {
+        self.device.tested()
     }
 
     /// Start the estimates of the last rows. Returns the rows that stay with

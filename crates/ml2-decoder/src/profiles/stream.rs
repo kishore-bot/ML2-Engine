@@ -231,6 +231,11 @@ pub(super) struct Reader {
     /// Shares of the GPU in the layers and in `screen`. They outlive `gpu`.
     pub(super) share: Choice,
     pub(super) head_share: Choice,
+    /// Threads that a token of a reply does without, see `Model::narrow`.
+    pub(super) less: Choice,
+    /// Threads of a reply before `less`. The shares are timed per count, and one
+    /// that is only on trial must not start them over.
+    width: usize,
     saved: Option<Saved>,
     #[cfg(unix)]
     file: Option<std::fs::File>,
@@ -290,6 +295,7 @@ impl Reader {
     }
     /// A pass over one token begins.
     pub(super) fn start_token(&mut self, threads: usize) {
+        self.width = threads;
         if let Some(gpu) = self.gpu.get_mut() {
             gpu.start(self.share.next(threads));
             if gpu.risky()
@@ -309,11 +315,18 @@ impl Reader {
         };
         match running.end() {
             _ if !running.usable() => self.share.turn_off(),
+            // The number of threads is on trial.
+            Some(_) if self.less.trying() => {}
             Some(time) => self.share.record(time),
             None => self.share.pause(),
         }
         if let Some(saved) = &mut self.saved {
             saved.settle(running.usable(), running.wrong());
+        }
+        // The other part would only find out later, and its first good pass would
+        // take back the file that keeps the GPU off.
+        if !running.usable() && (running.wrong() || !running.tested()) {
+            self.head_share.turn_off();
         }
         if self.share.is_off() {
             // Gives the pages and the GPU context back.
@@ -323,7 +336,23 @@ impl Reader {
             }
         }
         if let Some(saved) = &mut self.saved {
-            saved.update(&self.share, &self.head_share);
+            saved.update(&self.share, &self.head_share, &self.less);
+        }
+    }
+
+    /// Whether a share of the GPU is on trial.
+    pub(super) fn trying(&self) -> bool {
+        self.share.trying() || self.head_share.trying()
+    }
+
+    /// A token with its prediction took this long.
+    pub(super) fn end_step(&mut self, time: std::time::Duration) {
+        if self.trying() {
+            return;
+        }
+        self.less.record(time);
+        if let Some(saved) = &mut self.saved {
+            saved.update(&self.share, &self.head_share, &self.less);
         }
     }
 
@@ -467,12 +496,12 @@ impl Reader {
         }
         if self.placed && !self.share.is_off() {
             let saved = self.saved.insert(Saved::new(spans));
-            saved.load(&mut self.share, &mut self.head_share);
+            saved.load(&mut self.share, &mut self.head_share, &mut self.less);
             if !self.share.is_off() {
                 let gpu = super::gpu::Gpu::open(&self.resident, spans);
                 if gpu.as_ref().is_some_and(super::gpu::Gpu::tested) {
-                    self.share.expect_gain();
-                    self.head_share.expect_gain();
+                    self.share.expect_gain(super::gpu::FIRST_SHARE);
+                    self.head_share.expect_gain(super::gpu::FIRST_HEAD_SHARE);
                 }
                 *self.gpu.get_mut() = gpu;
             }
@@ -597,8 +626,12 @@ impl Reader {
             holes: Vec::new(),
             placed: false,
             gpu: RefCell::new(None),
-            share: Choice::new(super::gpu::layer_shares()),
-            head_share: Choice::new(super::gpu::head_shares()),
+            share: Choice::new(super::gpu::layer_shares()).fix(!super::gpu::adapt()),
+            head_share: Choice::new(super::gpu::head_shares()).fix(!super::gpu::adapt()),
+            width: 1,
+            less: Choice::new(&[1, 2])
+                .by(super::choice::THREADS)
+                .fix(!super::gpu::adapt() || std::env::var_os("ML2_DECODE_THREADS").is_some()),
             saved: None,
             #[cfg(unix)]
             file: reopen_file,
@@ -869,7 +902,7 @@ impl Reader {
         let choose = gpu.is_some() && !self.head_share.is_off();
         if let Some(gpu) = &mut gpu {
             let share = if choose {
-                self.head_share.next(pool.threads())
+                self.head_share.next(self.width)
             } else {
                 0
             };
@@ -885,16 +918,21 @@ impl Reader {
         if let Some(gpu) = &mut gpu {
             let time = started.elapsed();
             match gpu.end() {
-                true if choose => self.head_share.record(time),
+                true if choose && !self.less.trying() => self.head_share.record(time),
                 true => {}
                 false => self.head_share.pause(),
             }
             if !gpu.usable() {
                 self.head_share.turn_off();
+                // As in `end_token`.
+                if gpu.wrong() || !gpu.tested() {
+                    self.share.turn_off();
+                    *self.gpu.get_mut() = None;
+                }
             }
             if let Some(saved) = &mut self.saved {
                 saved.settle(gpu.usable(), gpu.wrong());
-                saved.update(&self.share, &self.head_share);
+                saved.update(&self.share, &self.head_share, &self.less);
             }
         }
         self.screen_gpu = gpu.filter(|_| !self.head_share.is_off());

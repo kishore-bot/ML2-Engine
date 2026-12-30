@@ -31,3 +31,17 @@ exact hardware, numbers, and root cause before retrying it.
 - **Source:** Cross-engine guardrail (`dialectmaterial/extensa` `docs/DEAD_ENDS.md`), directly relevant to passively cooled phones/tablets.
 - **Cost:** Extra memory-subsystem power draw pushes the SoC boost governor into lower clock bins, slowing down the primary compute kernel more than overlap saves.
 - **Rule:** Fuse producer-consumer ops or serialize small norms/quants around heavy prefill batches instead of launching concurrent secondary streams.
+
+## 5. Learning the cost of guess-ahead passes from real replies
+
+- **Tested on:** Xiaomi Pad 7 (`SM7675`), 30 December 2026, 300-token replies, 4 threads, three runs each in turn, GPU share and threads fixed.
+- **Idea:** the built-in cost table was 12% too low for Qwen3 1.7B Q4_0 and about 40% too high for long passes of Qwen3 0.6B Q8_0. A moving average of real step and pass times corrected it during the reply.
+- **Result:** the same text, but slower. JSON-like text 50.6 to 48.0 tok/s (1.7B) and 109.8 to 107.2 (0.6B), repeated text 49.1 to 48.4 and 233.6 to 231.7, normal text unchanged within 1%.
+- **Likely cause:** the acceptance estimates are cautious on purpose, and the low costs make up for that. Correcting only one of the two stops passes that would have paid. An earlier attempt with costs fitted to the GPU step lost 9% on repeated text.
+- **Rule:** do not change the costs without fitting the acceptance estimates at the same time.
+
+## 6. Prompt batches of 96 instead of 48
+
+- **Tested on:** Xiaomi Pad 7, 30 December 2026, 706 to 719-token prompts, 5 threads, three runs each in turn.
+- **Result:** Qwen3 1.7B Q4_0 183.9 and 184.2 tok/s, Qwen3 0.6B Q8_0 453 and 464, the same model without I8MM 359 and 351. No setting wins by more than the runs differ, and cancelling during a prompt takes twice as long.
+- **Rule:** keep 48. Try again only on a chip with much slower memory.
