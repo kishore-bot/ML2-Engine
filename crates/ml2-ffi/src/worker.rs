@@ -8,7 +8,8 @@ use ml2_hardware::{
     thermal::Monitor,
 };
 use ml2_runtime::{
-    Config, Error, Input, Kernels, MAX_PREFIX_SLOTS, Metrics, RequestOptions, Session, TokenEvent,
+    Config, Error, Input, Kernels, MAX_PREFIX_SLOTS, Metrics, NO_TOKEN, RequestOptions, Session,
+    TokenEvent,
 };
 use std::{
     collections::VecDeque,
@@ -69,6 +70,42 @@ mod tests {
             [&a.bytes[..], &b.bytes[..b.length as usize]].concat(),
             text.as_bytes()
         );
+    }
+
+    #[test]
+    fn a_late_cancel_takes_a_finished_turn_back() {
+        // The cancel arrives before or after the worker reports the turn.
+        for (turn, late) in [(true, true), (true, false), (false, true)] {
+            let shared = Shared::new(512);
+            shared.lock().turn = turn;
+            let done = Ok(EventV2::new(0, FINISHED, &[]));
+            if late {
+                shared.finish(done, Instant::now(), false);
+                shared.cancel(0).unwrap();
+            } else {
+                shared.cancel(0).unwrap();
+                shared.finish(done, Instant::now(), false);
+            }
+            assert_eq!(shared.poll().unwrap().kind, CANCELLED);
+            assert_eq!(shared.lock().undo, turn);
+        }
+    }
+
+    #[test]
+    fn every_token_has_one_event_with_its_id() {
+        let shared = Shared::new(512);
+        let send = |id, piece: &[u8]| {
+            let logprob = None;
+            assert!(shared.emit_v2(0, TokenEvent { id, piece, logprob }));
+        };
+        send(7, b"");
+        send(8, &vec![b'a'; BYTES + 1]);
+        send(NO_TOKEN, b"tail");
+        send(NO_TOKEN, b"");
+        let ids: Vec<u32> = std::iter::from_fn(|| shared.poll().ok())
+            .map(|e| e.token_id)
+            .collect();
+        assert_eq!(ids, [7, 8, u32::MAX, u32::MAX]);
     }
 
     #[test]
@@ -275,6 +312,11 @@ struct State {
     active_slot: usize,
     condition: Option<HostCondition>,
     prefix_reuse: bool,
+    // The running job is a chat turn.
+    turn: bool,
+    // The last turn was completed but reported as cancelled. The worker takes
+    // it out of the transcript before the next job.
+    undo: bool,
     failed: bool,
     closed: bool,
     // Bumped by each accepted cancel, so a blocked wait can return at once.
@@ -383,7 +425,8 @@ impl Shared {
         }
         self.cancel.store(true, Ordering::Relaxed);
         s.pieces.clear();
-        if s.terminal.is_some() {
+        if let Some(done) = &s.terminal {
+            s.undo |= s.turn && done.kind == FINISHED;
             s.terminal = Some(EventV2::new(id, CANCELLED, &[]));
             s.failed |= id == 0;
         }
@@ -469,7 +512,9 @@ impl Shared {
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            s.pieces.push_back(EventV2::new(id, PIECE, chunk));
+            let mut event = EventV2::new(id, PIECE, chunk);
+            event.token_id = u32::MAX;
+            s.pieces.push_back(event);
             self.ready.notify_all();
         }
         true
@@ -481,7 +526,8 @@ impl Shared {
         loop {
             let chunk = match chunks.next() {
                 Some(c) => c,
-                None if first && ev.logprob.is_some() => &[],
+                // Every token has an event, also one without text.
+                None if first && ev.id != NO_TOKEN => &[],
                 None => break,
             };
             let mut s = self
@@ -494,8 +540,9 @@ impl Shared {
                 return false;
             }
             let mut event = EventV2::new(id, PIECE, chunk);
-            event.token_id = ev.id as u32;
+            event.token_id = u32::MAX;
             if first {
+                event.token_id = u32::try_from(ev.id).unwrap_or(u32::MAX);
                 if let Some(lp) = ev.logprob {
                     event.logprob = lp;
                     event.has_logprob = 1;
@@ -515,6 +562,7 @@ impl Shared {
         }
         let mut event =
             if self.cancel.load(Ordering::Relaxed) || matches!(result, Err(Error::Cancelled)) {
+                s.undo |= s.turn && result.is_ok();
                 EventV2::new(s.id, CANCELLED, &[])
             } else {
                 match result {
@@ -616,7 +664,12 @@ impl Shared {
             s.prefix_reuse |= matches!(job.task, Task::Prefix { .. });
             let prefix_reuse = s.prefix_reuse;
             let active_slot = s.active_slot;
+            s.turn = matches!(job.task, Task::Chat(Chat::Turn));
+            let undo = std::mem::take(&mut s.undo);
             drop(s);
+            if undo {
+                session.undo_turn();
+            }
             // An open conversation owns prefix reuse and slot until it ends.
             if !session.in_conversation() {
                 session.set_prefix_reuse(prefix_reuse);

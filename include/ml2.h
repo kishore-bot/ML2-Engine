@@ -225,7 +225,10 @@ int32_t ml2_conversation_v1(ml2_handle handle, const ml2_request *request,
 int32_t ml2_calibrate_v1(ml2_handle handle, const ml2_request *request,
                          const uint8_t *text, uint32_t length);
 int32_t ml2_poll_v1(ml2_handle handle, ml2_event *event);
-/* As ml2_poll_v1, returning ml2_event_v2 with token_id and optional logprob. */
+/* As ml2_poll_v1, returning ml2_event_v2 with token_id and optional logprob.
+ * With ml2_submit_v2 and ml2_submit_tokens_v1 each generated token has one
+ * PIECE with its token_id. Its length can be 0. More text of the same token,
+ * and text held back for a stop string, has token_id UINT32_MAX. */
 int32_t ml2_poll_v2(ml2_handle handle, ml2_event_v2 *event);
 /* As ml2_poll_v1, but blocks up to timeout_ms for an event (0 polls once).
  * Returns AGAIN on timeout, or when ml2_cancel_v1 wakes the wait first. */

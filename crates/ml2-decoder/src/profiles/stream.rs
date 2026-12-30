@@ -882,7 +882,7 @@ impl Reader {
         if let Some(screen) = &built
             && self.placed
             && !self.head_share.is_off()
-            && std::env::var_os("ML2_BACKEND").is_none_or(|v| v != "cpu")
+            && super::gpu::allowed()
         {
             self.screen_gpu = super::gpu::HeadGpu::open(screen);
         }

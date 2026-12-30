@@ -640,7 +640,7 @@ fn emit_v2_attaches_logprob_to_first_chunk_and_handles_oversized_piece() {
     assert_eq!(first.length as usize, BYTES);
     assert_eq!(
         (second.kind, second.token_id, second.has_logprob),
-        (PIECE, 42, 0)
+        (PIECE, u32::MAX, 0)
     );
     assert_eq!(second.length as usize, 10);
 

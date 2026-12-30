@@ -127,16 +127,22 @@ pub(super) struct Gpu {
     wrong: bool,
 }
 
+/// False with `ML2_BACKEND=cpu` or `ML2_DISABLE_ADRENO=1`.
+pub(super) fn allowed() -> bool {
+    let is = |name, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
+    !is("ML2_BACKEND", "cpu") && !is("ML2_DISABLE_ADRENO", "1")
+}
+
 impl Gpu {
     /// `weights` holds the matrices `spans` in their repacked form. None where
-    /// no usable GPU exists, and with `ML2_BACKEND=cpu`.
+    /// no usable GPU exists, and where the user turned it off.
     pub(super) fn open(weights: &[u8], spans: &[Span]) -> Option<Self> {
         let bytes: usize = spans
             .iter()
             .filter(|s| format(s.kind).is_some())
             .map(|s| s.rows * s.stride)
             .sum();
-        if bytes < MODEL_BYTES || std::env::var_os("ML2_BACKEND").is_some_and(|v| v == "cpu") {
+        if bytes < MODEL_BYTES || !allowed() {
             return None;
         }
         Some(Self {

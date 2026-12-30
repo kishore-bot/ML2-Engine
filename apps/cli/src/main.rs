@@ -311,7 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut produce = |session: &mut Session| {
         if let Some(options) = request_options.as_ref() {
             session.generate_with(input, limit, options, &cancel, |ev| {
-                if trace_ids {
+                if trace_ids && ev.id != ml2_runtime::NO_TOKEN {
                     eprintln!("token_id={}", ev.id);
                 }
                 if options.logprobs
