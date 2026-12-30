@@ -149,30 +149,37 @@ pub(in crate::quant) unsafe fn q6_8x1(groups: &[Wide6], x: &[OneBlock]) -> [f32;
             let mut totals = [vdupq_n_s32(0); 2];
             for tile in 0..2 {
                 for half in 0..2 {
-                    // [group][row pair]
-                    let mut dots = [[vdupq_n_s32(0); 4]; 4];
-                    for pair in 0..4 {
-                        let q = [
-                            unpack(w, tile, 2 * half, pair),
-                            unpack(w, tile, 2 * half + 1, pair),
-                        ];
-                        for g in 0..4 {
-                            let group = 4 * tile + g;
-                            let chunk = 4 * group + 2 * half;
-                            let dot = vld1q_s32(a.bias[2 * group + half].as_ptr());
-                            let dot = usdot(dot, q[0][g], vld1q_s8(a.act[chunk].as_ptr()));
-                            let dot = usdot(dot, q[1][g], vld1q_s8(a.act[chunk + 1].as_ptr()));
-                            dots[g][pair] = dot;
+                    // Process two row pairs at a time so live `dots` drops from
+                    // 16 to 8 NEON registers, eliminating the 13q/15q stack spills
+                    // LLVM emitted when all 4 pairs were live at once.
+                    for pair_half in 0..2 {
+                        // [group][pair within half]
+                        let mut dots = [[vdupq_n_s32(0); 2]; 4];
+                        for p in 0..2 {
+                            let pair = 2 * pair_half + p;
+                            let q = [
+                                unpack(w, tile, 2 * half, pair),
+                                unpack(w, tile, 2 * half + 1, pair),
+                            ];
+                            for g in 0..4 {
+                                let group = 4 * tile + g;
+                                let chunk = 4 * group + 2 * half;
+                                let dot = vld1q_s32(a.bias[2 * group + half].as_ptr());
+                                let dot = usdot(dot, q[0][g], vld1q_s8(a.act[chunk].as_ptr()));
+                                let dot = usdot(dot, q[1][g], vld1q_s8(a.act[chunk + 1].as_ptr()));
+                                dots[g][p] = dot;
+                            }
                         }
-                    }
-                    for g in 0..4 {
-                        let v = row_scales(&w.scales, 2 * (4 * tile + g) + half);
-                        let rows = [
-                            vpaddq_s32(dots[g][0], dots[g][1]),
-                            vpaddq_s32(dots[g][2], dots[g][3]),
-                        ];
-                        totals[0] = vmlaq_s32(totals[0], rows[0], vmovl_s16(vget_low_s16(v)));
-                        totals[1] = vmlaq_s32(totals[1], rows[1], vmovl_high_s16(v));
+                        for g in 0..4 {
+                            let v = row_scales(&w.scales, 2 * (4 * tile + g) + half);
+                            let rows = vpaddq_s32(dots[g][0], dots[g][1]);
+                            let sc = if pair_half == 0 {
+                                vmovl_s16(vget_low_s16(v))
+                            } else {
+                                vmovl_high_s16(v)
+                            };
+                            totals[pair_half] = vmlaq_s32(totals[pair_half], rows, sc);
+                        }
                     }
                 }
             }

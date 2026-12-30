@@ -1302,6 +1302,17 @@ impl RadixCache {
         })
     }
 
+    /// Return whether an index file (or conflicting directory entry) exists in `dir`.
+    ///
+    /// Distinguishes `ErrorKind::NotFound` (first boot on an empty directory) from
+    /// other metadata errors so callers let `load_from_dir` surface real errors.
+    pub fn has_index(dir: &Path) -> bool {
+        match fs::symlink_metadata(dir.join(INDEX_FILE_NAME)) {
+            Ok(_) => true,
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
     /// Load and strictly verify a persisted radix cache from `dir`.
     ///
     /// Rejects wrong `model_sha256`, bad magic/version, truncated or trailing

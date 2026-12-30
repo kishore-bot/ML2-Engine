@@ -8,6 +8,11 @@
 //! and no ISA dependent path, so results are bit-identical across machines.
 use super::{Kind, decode_half, packed::Block};
 
+#[path = "extra_lut.rs"]
+mod lut;
+#[allow(unused_imports, dead_code)]
+pub(super) use lut::{lut_enabled, q2k_dot_lut, q3k_dot_lut};
+
 fn half(b: &[u8], at: usize) -> f32 {
     decode_half([b[at], b[at + 1]])
 }
@@ -112,6 +117,13 @@ pub(super) fn decode(kind: Kind, b: &[u8], row: &mut [f32]) {
 
 /// Q2_K and Q3_K rows against a Q8_K activation.
 pub(super) fn k(x: &[Block], kind: Kind, row: &[u8]) -> Result<f32, &'static str> {
+    if lut::lut_enabled() {
+        return if kind == Kind::Q2K {
+            lut::q2k_blocks(x, row)
+        } else {
+            lut::q3k_blocks(x, row)
+        };
+    }
     let width = if kind == Kind::Q2K { 84 } else { 110 };
     if row.len() != x.len() * width {
         return Err("K width mismatch");

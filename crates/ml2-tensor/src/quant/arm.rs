@@ -6,6 +6,8 @@ pub(super) mod repack;
 pub(super) mod screen;
 pub(super) mod sdot;
 pub(super) mod shared;
+pub(crate) mod sme2;
+pub(crate) mod sve2;
 use super::packed::{Block, arm_reference, reference_affine};
 use crate::cpu::{decode_half, decode_half_pair_hw};
 use std::arch::{aarch64::*, asm};

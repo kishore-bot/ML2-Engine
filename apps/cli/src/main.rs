@@ -70,7 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (key, options) in [
         ("ML2_SCHEDULE", &["dynamic", "static"][..]),
         ("ML2_PLACEMENT", &["os", "fast", "pinned"][..]),
-        ("ML2_ARM_ISA", &["auto", "neon", "dotprod", "i8mm"][..]),
+        (
+            "ML2_ARM_ISA",
+            &["auto", "neon", "dotprod", "i8mm", "sve2", "sme2"][..],
+        ),
     ] {
         if let Some(value) = env::var_os(key)
             && !value.to_str().is_some_and(|v| options.contains(&v))
