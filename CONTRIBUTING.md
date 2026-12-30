@@ -2,6 +2,15 @@
 
 Thank you for helping. Small, focused changes are the easiest to review.
 
+## How a change gets in
+
+1. Fork the repository and make a branch in your fork.
+2. Open a pull request to `prod-release`. Keep passwords, keys, model files and personal data out of it.
+3. The owner starts the checks after reading the change. This also applies after each new push.
+4. The owner reviews and merges it.
+
+Changes to `.github/`, `scripts/`, build files or dependencies are read with extra care, so please say why they are needed. Report security problems [in private](SECURITY.md), not in a pull request.
+
 ## Before you send a change
 
 ~~~sh
