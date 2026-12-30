@@ -15,6 +15,7 @@
 //! those of `PackedK::dot`, so scores match it to the bit.
 use super::fill::Fill;
 use super::packed::{Block, PackedK, arm_reference};
+use super::screen::dotprod;
 use crate::cpu::decode_half;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -291,6 +292,11 @@ fn kernel_one(groups: &[Wide], x: &[OneBlock]) -> [f32; WIDE] {
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::repack::q4_8x1(groups, x) };
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::sdot::q4_8x1(groups, x) };
+    }
     reference_one(groups, x)
 }
 
@@ -328,6 +334,11 @@ fn kernel_wide(groups: &[Wide], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
     if i8mm() {
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::repack::q4_8x4(groups, x) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::sdot::q4_8x4(groups, x) };
     }
     reference_wide(groups, x)
 }
@@ -374,12 +385,18 @@ pub fn q4_repack_enabled() -> bool {
         && !arm_reference()
 }
 
-/// Whether this CPU runs the kernels of the resident eight-row copies, and
+/// Whether this CPU has kernels for the resident eight-row layouts, with I8MM or
+/// with SDOT alone. Others would run the slow portable ones.
+fn fast() -> bool {
+    i8mm() || dotprod()
+}
+
+/// Whether this CPU runs the kernels of the resident eight-row layouts, and
 /// nothing asked for another route. `ML2_ARM_REPACK=0` turns them off.
 pub fn repack_by_default() -> bool {
     cfg!(target_os = "android")
         && std::env::var_os("ML2_ARM_REPACK").is_none()
-        && i8mm()
+        && fast()
         && !arm_reference()
 }
 
@@ -627,6 +644,8 @@ impl<'a> Q4kRef<'a> {
         let end = first + count;
         let path = if i8mm() {
             "i8mm_usdot_repack"
+        } else if dotprod() {
+            "dotprod_sdot_repack"
         } else {
             "scalar_repack"
         };
@@ -674,6 +693,8 @@ impl<'a> Q4kRef<'a> {
         let end = first + count;
         let path = if i8mm() {
             "i8mm_smmla_repack"
+        } else if dotprod() {
+            "dotprod_sdot_repack"
         } else {
             "scalar_repack"
         };
@@ -900,7 +921,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn smmla_8x4_matches_reference_and_existing_tiles() {
-        if !i8mm() || arm_reference() {
+        if !fast() || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {
@@ -1008,7 +1029,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn one_token_gemv_matches_affine_decode_bits() {
-        if !i8mm() || arm_reference() {
+        if !fast() || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {
@@ -1085,7 +1106,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn usdot_one_token_matches_smmla_tile_and_dot() {
-        if !i8mm() || arm_reference() {
+        if !fast() || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {

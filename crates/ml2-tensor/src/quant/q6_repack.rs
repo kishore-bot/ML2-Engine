@@ -14,6 +14,7 @@
 //! rounding step per block, which lets USMMLA merge columns.
 use super::fill::Fill;
 use super::packed::{Block, PackedK, arm_reference, finish, fuse_q6};
+use super::screen::dotprod;
 use crate::cpu::decode_half;
 
 const WIDE: usize = 8;
@@ -272,6 +273,11 @@ fn kernel_batch<const N: usize>(
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::q6_repack::q6_8xn(groups, x) };
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { x.map(|x| super::arm::sdot::q6_8x4(groups, x)) };
+    }
     x.map(|x| reference_batch(groups, x))
 }
 
@@ -288,6 +294,11 @@ fn kernel_one(groups: &[Wide6], x: &[OneBlock]) -> [f32; WIDE] {
     if i8mm() {
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::q6_repack::q6_8x1(groups, x) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::sdot::q6_8x1(groups, x) };
     }
     reference_one(groups, x)
 }
@@ -437,6 +448,8 @@ impl<'a> Q6kRef<'a> {
         let end = first + count;
         let path = if i8mm() {
             "i8mm_usdot_repack_q6"
+        } else if dotprod() {
+            "dotprod_sdot_repack_q6"
         } else {
             "scalar_repack_q6"
         };
@@ -484,6 +497,8 @@ impl<'a> Q6kRef<'a> {
         let end = first + count;
         let path = if i8mm() {
             "i8mm_smmla_repack_q6"
+        } else if dotprod() {
+            "dotprod_sdot_repack_q6"
         } else {
             "scalar_repack_q6"
         };
@@ -857,7 +872,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn smmla_8x4_matches_reference_and_the_current_kernels() {
-        if !i8mm() || arm_reference() {
+        if !(i8mm() || dotprod()) || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {
@@ -909,7 +924,7 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn usdot_8x1_matches_reference_and_the_current_decode_path() {
-        if !i8mm() || arm_reference() {
+        if !(i8mm() || dotprod()) || arm_reference() {
             return;
         }
         for blocks in [1, 3, 7] {

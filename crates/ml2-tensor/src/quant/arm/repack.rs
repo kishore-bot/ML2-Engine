@@ -171,7 +171,7 @@ pub(super) unsafe fn six(group: &Wide, g: usize) -> uint8x16_t {
 
 /// Table indices that widen bytes `at` to four i32 lanes. Out of range
 /// indices give zero.
-const fn lanes(at: [u8; 4]) -> [u8; 16] {
+pub(super) const fn lanes(at: [u8; 4]) -> [u8; 16] {
     let mut out = [255; 16];
     let mut i = 0;
     while i < 4 {
