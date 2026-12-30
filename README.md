@@ -1,7 +1,7 @@
 # ML2 Engine
 
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="ML2 Engine. Fast language models on Android ARM64, written in Rust" width="100%">
+  <img src="docs/assets/banner.svg" alt="ML2 Engine. Fast language models on Android phones and tablets, written in Rust. A chip sends the words of a reply to a tablet" width="100%">
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
   <a href="#-use-it-in-an-app">📱 Use it in an app</a> ·
   <a href="#-supported-models">🧠 Models</a> ·
   <a href="#-documentation">📚 Documentation</a> ·
-  <a href="CONTRIBUTING.md">🤝 Contributing</a>
+  <a href="#-contribute-safely">🤝 Contribute</a>
 </p>
 
 ML2 runs GGUF models on an Android phone or tablet. The processor does the work, and on the Snapdragon SM7675 and some other chips the GPU helps with replies of Q4_0, Q8_0 and Q4_K_M models. It needs no llama.cpp, OpenCL, Vulkan or vendor SDK. You can use it as a command line program, a C library or a Kotlin library.
@@ -51,6 +51,10 @@ Xiaomi Pad 7 tablet (Snapdragon SM7675), Q4_K_M models, against llama.cpp of 19 
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speed-dark.svg">
   <img src="docs/assets/speed-light.svg" alt="Bar chart of reply speed in tokens per second. ML2 is faster than llama.cpp in all seven cases">
 </picture>
+
+<p align="center">
+  <img src="docs/assets/race.svg" alt="60 tokens of a reply in real time after a 7,151-token prompt: ML2 needs 4.7 seconds, llama.cpp 8.7 seconds" width="100%">
+</p>
 
 The first token of the reply also arrives sooner:
 
@@ -128,6 +132,10 @@ adb shell
 cd /data/local/tmp && chmod +x ml2
 ./ml2 model.gguf chat "What is the capital of France?"
 ~~~
+
+<p align="center">
+  <img src="docs/assets/terminal.svg" alt="A recorded run on a Xiaomi Pad 7: the first token after 59 ms and the whole reply, The capital of France is Paris, after 295 ms" width="100%">
+</p>
 
 The full form is `ml2 MODEL.gguf complete|chat TEXT [TOKENS [THREADS [CONTEXT]]]`. The defaults are 32 tokens, a thread count chosen from the processor and 2,048 positions. Use `@stdin` as the text to read it from standard input. Replies go to standard output and timings to standard error.
 
@@ -224,6 +232,20 @@ cargo test --locked --workspace --all-features
 ~~~
 
 Tests with real models are ignored by default. Set `ML2_SMOL`, `ML2_LFM`, `ML2_QWEN`, `ML2_QWEN25`, `ML2_LLAMA32` or `ML2_GEMMA3` to the matching GGUF file and add `-- --ignored --test-threads=1`.
+
+## 🤝 Contribute safely
+
+<p align="center">
+  <img src="docs/assets/contribute.svg" alt="Your fork, a pull request without secrets, the owner starts the checks, lints, tests and build run, the owner reviews and merges" width="100%">
+</p>
+
+Fork the project, change what you like in your fork, and open a pull request to `prod-release`. The [contributing guide](CONTRIBUTING.md) lists the checks.
+
+- 🔒 A pull request from outside runs no workflow until the owner starts it, and then without secrets and with read-only rights.
+- 👀 Pull requests need the owner's review and passing checks.
+- 🏷️ The history of `prod-release` and published version tags cannot be rewritten.
+- 📦 Get ML2 only from [Maven Central](https://central.sonatype.com/artifact/io.github.kishore-bot/ml2) or the [releases](../../releases) of this repository. The releases have `SHA256SUMS`. Forks are not checked by this project.
+- 🛡️ Report security problems [in private](../../security/advisories/new).
 
 ## 🚧 Known limits
 

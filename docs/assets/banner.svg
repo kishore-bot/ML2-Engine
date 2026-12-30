@@ -1,80 +1,57 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" role="img" aria-label="ML2 Engine. Fast language models on Android ARM64, written in Rust." font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
-<defs>
-<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1030"/><stop offset=".55" stop-color="#2a1263"/><stop offset="1" stop-color="#5b1457"/></linearGradient>
-<linearGradient id="t" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#5cc8ff"/><stop offset=".5" stop-color="#b79bff"/><stop offset="1" stop-color="#ff9a6b"/></linearGradient>
-<linearGradient id="c" gradientUnits="userSpaceOnUse" x1="970" y1="70" x2="1170" y2="270"><stop offset="0" stop-color="#38bdf8"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#fb7a4b"/></linearGradient>
-<radialGradient id="g1"><stop offset="0" stop-color="#ff6b9d" stop-opacity=".5"/><stop offset="1" stop-color="#ff6b9d" stop-opacity="0"/></radialGradient>
-<radialGradient id="g2"><stop offset="0" stop-color="#2dd4ff" stop-opacity=".35"/><stop offset="1" stop-color="#2dd4ff" stop-opacity="0"/></radialGradient>
-<clipPath id="r"><rect width="1280" height="340" rx="20"/></clipPath>
-</defs>
-<style>.p{animation:p 3.2s ease-in-out infinite}@keyframes p{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.p{animation:none}}</style>
-<g clip-path="url(#r)"><rect width="1280" height="340" fill="url(#bg)"/><ellipse cx="1070" cy="170" rx="330" ry="260" fill="url(#g1)"/><ellipse cx="160" cy="340" rx="420" ry="220" fill="url(#g2)"/></g>
-<rect x="991" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="991" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="91" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="91" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1021" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1021" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="121" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="121" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1051" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1051" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="151" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="151" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1081" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1081" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="181" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="181" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1111" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1111" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="211" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="211" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1141" y="42" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1141" y="278" width="8" height="20" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="942" y="241" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="1178" y="241" width="20" height="8" rx="3" fill="url(#c)" opacity=".8"/>
-<rect x="964" y="64" width="212" height="212" rx="24" fill="#0b1030" fill-opacity=".75" stroke="url(#c)" stroke-width="4"/>
-<rect class="p" style="animation-delay:0.0s" x="985" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.2s" x="1014" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.4s" x="1043" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.6s" x="1072" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.8s" x="1101" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="1130" y="85" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.2s" x="985" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.4s" x="1014" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.6s" x="1043" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.8s" x="1072" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="1101" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.2s" x="1130" y="114" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.4s" x="985" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.6s" x="1014" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.8s" x="1043" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="1072" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.2s" x="1101" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.4s" x="1130" y="143" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.6s" x="985" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.8s" x="1014" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="1043" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.2s" x="1072" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.4s" x="1101" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.6s" x="1130" y="172" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:0.8s" x="985" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="1014" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.2s" x="1043" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.4s" x="1072" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.6s" x="1101" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.8s" x="1130" y="201" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.0s" x="985" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.2s" x="1014" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.4s" x="1043" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.6s" x="1072" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:1.8s" x="1101" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<rect class="p" style="animation-delay:2.0s" x="1130" y="230" width="25" height="25" rx="6" fill="url(#c)"/>
-<text x="70" y="146" font-size="92" font-weight="800" letter-spacing="-3" fill="url(#t)">ML2 Engine</text>
-<text x="74" y="194" font-size="27" fill="#e9e5ff">Fast language models on Android ARM64, written in Rust</text>
-<rect x="74" y="222" width="74" height="36" rx="18" fill="#38bdf8" fill-opacity=".18" stroke="#38bdf8"/><text x="111.0" y="246" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">GGUF</text>
-<rect x="160" y="222" width="144" height="36" rx="18" fill="#a78bfa" fill-opacity=".18" stroke="#a78bfa"/><text x="232.0" y="246" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">I8MM + FP16</text>
-<rect x="316" y="222" width="94" height="36" rx="18" fill="#f472b6" fill-opacity=".18" stroke="#f472b6"/><text x="363.0" y="246" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">Kotlin</text>
-<rect x="422" y="222" width="44" height="36" rx="18" fill="#fb923c" fill-opacity=".18" stroke="#fb923c"/><text x="444.0" y="246" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">C</text>
-<rect x="478" y="222" width="164" height="36" rx="18" fill="#34d399" fill-opacity=".18" stroke="#34d399"/><text x="560.0" y="246" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">No GPU driver</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" role="img" aria-label="ML2 Engine. Fast language models on Android phones and tablets, written in Rust. A chip sends the words of a reply to a tablet." font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1030"/><stop offset=".55" stop-color="#2a1263"/><stop offset="1" stop-color="#5b1457"/></linearGradient><linearGradient id="t" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#5cc8ff"/><stop offset=".5" stop-color="#b79bff"/><stop offset="1" stop-color="#ff9a6b"/></linearGradient><linearGradient id="c" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset=".5" stop-color="#a78bfa"/><stop offset="1" stop-color="#fb7a4b"/></linearGradient><radialGradient id="g1"><stop offset="0" stop-color="#ff6b9d" stop-opacity=".45"/><stop offset="1" stop-color="#ff6b9d" stop-opacity="0"/></radialGradient><radialGradient id="g2"><stop offset="0" stop-color="#2dd4ff" stop-opacity=".35"/><stop offset="1" stop-color="#2dd4ff" stop-opacity="0"/></radialGradient><clipPath id="r"><rect width="1280" height="360" rx="20"/></clipPath></defs>
+<style>.p{animation:p 2.4s ease-in-out infinite}@keyframes p{50%{opacity:.25}}.m{animation:m 1.5s linear infinite}@keyframes m{0%{transform:translateX(0);opacity:0}15%,85%{opacity:1}100%{transform:translateX(66px);opacity:0}}.g{animation:g 9s ease-in-out infinite}@keyframes g{50%{transform:translateX(70px)}}@keyframes w0{0%,8.9%{opacity:0}9.5%,97%{opacity:1}100%{opacity:0}}.w0{animation:w0 9s linear infinite}@keyframes w1{0%,10.8%{opacity:0}11.4%,97%{opacity:1}100%{opacity:0}}.w1{animation:w1 9s linear infinite}@keyframes w2{0%,12.7%{opacity:0}13.3%,97%{opacity:1}100%{opacity:0}}.w2{animation:w2 9s linear infinite}@keyframes w3{0%,14.6%{opacity:0}15.2%,97%{opacity:1}100%{opacity:0}}.w3{animation:w3 9s linear infinite}@keyframes w4{0%,16.4%{opacity:0}17.0%,97%{opacity:1}100%{opacity:0}}.w4{animation:w4 9s linear infinite}@keyframes w5{0%,18.3%{opacity:0}18.9%,97%{opacity:1}100%{opacity:0}}.w5{animation:w5 9s linear infinite}@keyframes w6{0%,20.2%{opacity:0}20.8%,97%{opacity:1}100%{opacity:0}}.w6{animation:w6 9s linear infinite}@keyframes w7{0%,22.1%{opacity:0}22.7%,97%{opacity:1}100%{opacity:0}}.w7{animation:w7 9s linear infinite}@keyframes w8{0%,24.0%{opacity:0}24.6%,97%{opacity:1}100%{opacity:0}}.w8{animation:w8 9s linear infinite}@keyframes w9{0%,25.9%{opacity:0}26.5%,97%{opacity:1}100%{opacity:0}}.w9{animation:w9 9s linear infinite}@keyframes w10{0%,27.8%{opacity:0}28.4%,97%{opacity:1}100%{opacity:0}}.w10{animation:w10 9s linear infinite}@keyframes w11{0%,29.7%{opacity:0}30.3%,97%{opacity:1}100%{opacity:0}}.w11{animation:w11 9s linear infinite}@keyframes w12{0%,31.6%{opacity:0}32.2%,97%{opacity:1}100%{opacity:0}}.w12{animation:w12 9s linear infinite}@keyframes w13{0%,33.4%{opacity:0}34.0%,97%{opacity:1}100%{opacity:0}}.w13{animation:w13 9s linear infinite}@keyframes w14{0%,35.3%{opacity:0}35.9%,97%{opacity:1}100%{opacity:0}}.w14{animation:w14 9s linear infinite}@keyframes w15{0%,37.2%{opacity:0}37.8%,97%{opacity:1}100%{opacity:0}}.w15{animation:w15 9s linear infinite}@keyframes w16{0%,39.1%{opacity:0}39.7%,97%{opacity:1}100%{opacity:0}}.w16{animation:w16 9s linear infinite}@keyframes w17{0%,41.0%{opacity:0}41.6%,97%{opacity:1}100%{opacity:0}}.w17{animation:w17 9s linear infinite}@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+<g clip-path="url(#r)"><rect width="1280" height="360" fill="url(#bg)"/><ellipse class="g" cx="1010" cy="180" rx="360" ry="280" fill="url(#g1)"/><ellipse cx="160" cy="360" rx="420" ry="220" fill="url(#g2)"/></g>
+<text x="66" y="142" font-size="92" font-weight="800" letter-spacing="-3" fill="url(#t)">ML2 Engine</text>
+<text x="70" y="190" font-size="27" fill="#e9e5ff">Fast language models on Android</text><text x="70" y="224" font-size="27" fill="#e9e5ff">phones and tablets, written in Rust</text>
+<rect x="70" y="256" width="78" height="36" rx="18" fill="#38bdf8" fill-opacity=".18" stroke="#38bdf8"/><text x="109.0" y="280" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">GGUF</text>
+<rect x="158" y="256" width="88" height="36" rx="18" fill="#a78bfa" fill-opacity=".18" stroke="#a78bfa"/><text x="202.0" y="280" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">ARM64</text>
+<rect x="256" y="256" width="128" height="36" rx="18" fill="#fb923c" fill-opacity=".18" stroke="#fb923c"/><text x="320.0" y="280" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">Adreno GPU</text>
+<rect x="394" y="256" width="84" height="36" rx="18" fill="#f472b6" fill-opacity=".18" stroke="#f472b6"/><text x="436.0" y="280" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">Kotlin</text>
+<rect x="488" y="256" width="46" height="36" rx="18" fill="#34d399" fill-opacity=".18" stroke="#34d399"/><text x="511.0" y="280" font-size="17" font-weight="600" text-anchor="middle" fill="#fff">C</text>
+<path d="M622 118h10M656 82v10M656 252v10" stroke="#a78bfa" stroke-width="7" stroke-linecap="round" opacity=".7"/>
+<path d="M794 118H860" stroke="#a78bfa" stroke-opacity=".35" stroke-width="2"/><circle class="m" style="animation-delay:-0.00s" cx="796" cy="118" r="5" fill="#38bdf8"/>
+<path d="M622 144h10M682 82v10M682 252v10" stroke="#a78bfa" stroke-width="7" stroke-linecap="round" opacity=".7"/>
+<path d="M794 144H860" stroke="#a78bfa" stroke-opacity=".35" stroke-width="2"/><circle class="m" style="animation-delay:-0.62s" cx="796" cy="144" r="5" fill="#38bdf8"/>
+<path d="M622 170h10M708 82v10M708 252v10" stroke="#a78bfa" stroke-width="7" stroke-linecap="round" opacity=".7"/>
+<path d="M794 170H860" stroke="#a78bfa" stroke-opacity=".35" stroke-width="2"/><circle class="m" style="animation-delay:-1.24s" cx="796" cy="170" r="5" fill="#38bdf8"/>
+<path d="M622 196h10M734 82v10M734 252v10" stroke="#a78bfa" stroke-width="7" stroke-linecap="round" opacity=".7"/>
+<path d="M794 196H860" stroke="#a78bfa" stroke-opacity=".35" stroke-width="2"/><circle class="m" style="animation-delay:-0.36s" cx="796" cy="196" r="5" fill="#fb923c"/>
+<path d="M622 222h10M760 82v10M760 252v10" stroke="#a78bfa" stroke-width="7" stroke-linecap="round" opacity=".7"/>
+<path d="M794 222H860" stroke="#a78bfa" stroke-opacity=".35" stroke-width="2"/><circle class="m" style="animation-delay:-0.98s" cx="796" cy="222" r="5" fill="#fb923c"/>
+<rect x="636" y="96" width="152" height="152" rx="22" fill="#0b1030" stroke="url(#c)" stroke-width="4"/>
+<rect class="p" style="animation-delay:-2.40s" x="649" y="109" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-2.22s" x="675" y="109" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-2.04s" x="701" y="109" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.86s" x="727" y="109" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.68s" x="753" y="109" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-2.22s" x="649" y="135" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-2.04s" x="675" y="135" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.86s" x="701" y="135" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.68s" x="727" y="135" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.50s" x="753" y="135" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-2.04s" x="649" y="161" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.86s" x="675" y="161" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.68s" x="701" y="161" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.50s" x="727" y="161" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.32s" x="753" y="161" width="22" height="22" rx="6" fill="#38bdf8"/>
+<rect class="p" style="animation-delay:-1.86s" x="649" y="187" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.68s" x="675" y="187" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.50s" x="701" y="187" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.32s" x="727" y="187" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.14s" x="753" y="187" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.68s" x="649" y="213" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.50s" x="675" y="213" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.32s" x="701" y="213" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-1.14s" x="727" y="213" width="22" height="22" rx="6" fill="#fb923c"/>
+<rect class="p" style="animation-delay:-0.96s" x="753" y="213" width="22" height="22" rx="6" fill="#fb923c"/>
+<text x="712" y="292" font-size="17" font-weight="600" text-anchor="middle"><tspan fill="#7dd3fc">CPU</tspan><tspan fill="#e9e5ff"> + </tspan><tspan fill="#fdba74">GPU</tspan></text>
+<rect x="860" y="52" width="372" height="256" rx="24" fill="#05070f" stroke="#cbd5e1" stroke-opacity=".55" stroke-width="3"/><rect x="872" y="64" width="348" height="232" rx="14" fill="#111731"/><circle cx="866" cy="180" r="2" fill="#64748b"/>
+<rect x="984" y="80" width="222" height="40" rx="18" fill="#2563eb"/><text x="1095" y="106" font-size="19" text-anchor="middle" fill="#fff">Why is the sky blue?</text>
+<rect x="886" y="132" width="306" height="152" rx="18" fill="#1e2648"/>
+<text x="902" y="159" font-size="20" fill="#eef2ff"><tspan class="w0">The </tspan><tspan class="w1">sky </tspan><tspan class="w2">appears </tspan><tspan class="w3">blue </tspan></text>
+<text x="902" y="186" font-size="20" fill="#eef2ff"><tspan class="w4">because </tspan><tspan class="w5">sunlight </tspan><tspan class="w6">scatters </tspan></text>
+<text x="902" y="213" font-size="20" fill="#eef2ff"><tspan class="w7">more </tspan><tspan class="w8">in </tspan><tspan class="w9">the </tspan><tspan class="w10">atmosphere </tspan><tspan class="w11">when </tspan></text>
+<text x="902" y="240" font-size="20" fill="#eef2ff"><tspan class="w12">it </tspan><tspan class="w13">interacts </tspan><tspan class="w14">with </tspan><tspan class="w15">shorter </tspan></text>
+<text x="902" y="267" font-size="20" fill="#eef2ff"><tspan class="w16">blue </tspan><tspan class="w17">wavelengths. </tspan></text>
 </svg>
