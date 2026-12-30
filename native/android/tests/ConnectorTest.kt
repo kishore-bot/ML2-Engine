@@ -33,6 +33,12 @@ fun main(args: Array<String>) {
         check(text == sample.decodeToString())
     }
     check(Utf8Stream().push(byteArrayOf(0xf0.toByte()), 1, true) == "�")
+    // One stream serves requests that end one after the other, also without text.
+    val reused = Utf8Stream()
+    for (i in 0 until 3) {
+        check(reused.push(sample, sample.size, true) == sample.decodeToString())
+        check(reused.push(sample, 0, true) == "")
+    }
     check(runCatching { ModelSettings(outputLimit = 0) }.isFailure)
     check(runCatching { ModelSettings(batch = -1) }.isFailure)
     check(runCatching { DeviceCondition(thermalStatus = 7) }.isFailure)
@@ -127,12 +133,20 @@ fun main(args: Array<String>) {
         longArrayOf(7L, 3L, 0L, 5L, 3L, 1L, 250L, 50L, 0L, 0L, 0L),
         payload, partialStream
     )
-    check(evTail is Event.Text && evTail.text == "" && trTail is Event.Finished && trTail.generated == 5 && trTail.promptTokens == 3 && trTail.ended && trTail.firstTokenUs == 50L)
+    // The character that never got its second byte.
+    check(evTail is Event.Text && evTail.text == "\uFFFD" && trTail is Event.Finished && trTail.generated == 5 && trTail.promptTokens == 3 && trTail.ended && trTail.firstTokenUs == 50L)
     val (evCleanFin, trCleanFin) = decodeV2(
         longArrayOf(7L, 3L, 0L, 5L, 3L, 0L, 250L, 0L, 0L, 0L, 0L),
         payload, Utf8Stream()
     )
     check(trCleanFin == null && evCleanFin is Event.Finished && !evCleanFin.ended && evCleanFin.firstTokenUs == null)
+    val endedStream = Utf8Stream()
+    for (id in 1L..3L) {
+        val (end, tail) = decodeV2(
+            longArrayOf(id, 3L, 0L, 0L, 16L, 1L, 250L, 0L, 0L, 0L, 0L), payload, endedStream
+        )
+        check(tail == null && end is Event.Finished && end.id == id && end.promptTokens == 16)
+    }
     if (args.isEmpty()) return
     check(Ml2Model.probeAdreno() == AdrenoProbe(AdrenoAccess.UNSUPPORTED_PLATFORM, null, null))
     check(Ml2Model.checkAdrenoSubmission() ==
@@ -194,6 +208,18 @@ fun main(args: Array<String>) {
         check(it.complete(long) == cold)
         check(it.complete(long) == cold)
         it.setPrefixReuse(false)
+        check(it.complete(long) == cold)
+        // Prepared after finished requests, one after the other.
+        for (slot in 0 until 2) {
+            val file = java.io.File.createTempFile("ml2-prefix", null)
+            try {
+                val id = it.preparePrefix(long, file.path, slot, Mode.COMPLETE)
+                val end = it.next()
+                check(end is Event.Finished && end.id == id) { "Prefix ended with $end" }
+            } finally {
+                file.delete()
+            }
+        }
         check(it.complete(long) == cold)
     }
     Ml2Model.open(path, settings, DeviceCondition(thermalStatus = 3)).use {

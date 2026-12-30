@@ -5,7 +5,7 @@ The [Kotlin connector](../native/android/Ml2Model.kt) uses [C++26 JNI](../native
 ## Install
 
 ~~~kotlin
-implementation("io.github.kishore-bot:ml2:0.4.0")
+implementation("io.github.kishore-bot:ml2:0.5.0")
 ~~~
 
 The package needs Android 11 (API 30) and an ARM64 device. It includes the shrinking rule, so you can skip the build below.
@@ -35,6 +35,7 @@ fun generate(path: String, prompt: String, write: (String) -> Unit) {
                 is Event.Text -> write(event.text)
                 is Event.Finished -> return
                 is Event.Cancelled -> return
+                is Event.Calibrated -> Unit
                 is Event.Failed -> error(event.message)
             }
         }
@@ -64,6 +65,29 @@ model.endConversation()          // or beginConversation() for a new chat
 * Each turn resumes from the state the previous turn saved. Attention-only models reuse any shared token. Models with convolution layers (LFM2) reuse whole 16-token pages, so up to 15 tokens are evaluated again. The previous reply's tokens are reused from decoding. Every reply stays byte-identical to a fresh evaluation, so the first token of a later turn is faster but not free.
 * While a conversation is open, `setPrefixReuse` does not apply. Ending it restores the setting from before.
 
+## Control one request
+
+`submit(prompt, mode, limit, options)` takes a `RequestOptions`. Without it a request is greedy, as before.
+
+~~~kotlin
+val options = RequestOptions(
+    grammar = "root ::= \"yes\" | \"no\"",
+    stopStrings = listOf("\n\n"),
+    sampling = SamplingParams(temperature = 0.7f, topP = 0.9f, seed = 1L),
+    logprobs = true
+)
+model.submit(prompt, Mode.CHAT, 64, options)
+~~~
+
+* **Grammar.** GBNF text that starts at the rule `root`. Rule names use lowercase letters, digits, `-` and `_`.
+* **Stop strings.** Up to 32, each up to 256 bytes. The text stops before the first match.
+* **Sampling.** Temperature 0 is greedy. The same seed gives the same text.
+* **Log-probabilities.** `Event.Text` then carries `tokenId` and `logprob`, taken before the grammar limits the choice.
+* **Prompt slots.** `prefixSlot` keeps up to four prompt starts in memory at once, with `setPrefixReuse(true)`. `clearPrefixSlot` drops one.
+* **Raw prompts.** In `Mode.COMPLETE`, spellings such as `<|im_start|>` are read as control tokens since 0.5.0. Use `parseSpecial = false` for text from a user, so that it cannot add a turn. Chat mode always treats them as plain text.
+
+`submitTokens` takes prepared token IDs. `trimLight` frees caches and saved prompt starts but keeps the weights, so the next request starts fast. Grammar, sampling and log-probabilities turn guess-ahead off for that request. Conversations are always greedy.
+
 ## Optional Adreno access check
 
 Call `Ml2Model.probeAdreno()` from a worker in the caller process. The result includes `access`, `osError`, `modelLabel` and optional `identity`. When `access` is `UNVERIFIED`, inspect `identity?.chipId?.toString(16)`, `identity?.compatibility` and both property errors. This diagnostic requires no model session and leaves model settings unchanged. See the [Adreno notes](ADRENO_RUNTIME.md) for details.
@@ -72,7 +96,7 @@ Use `Ml2Model.checkAdrenoSubmission()` on a worker only when explicitly testing 
 
 ## Verify
 
-Run `bash native/android/test.sh` to check settings and split UTF-8. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. On 20 December 2026 the same test, without its two GPU checks, also passed on a Xiaomi Pad 7 tablet (Snapdragon SM7675) in a shell process. The [sample app](../apps/android/README.md) runs the connector inside a packaged app on the same tablet.
+Run `bash native/android/test.sh` to check settings, split UTF-8 and requests that end one after the other. With `ML2_SMOL` set to the verified SmolLM2 GGUF and Clang with C++26 support installed, the same command tests the Linux JNI boundary, load and request cancellation, trim, retry and byte parity against the CPU CLI at two threads, context 512, batch 8 and output caps 12 and 16. On 20 December 2026 the same test, without its two GPU checks, also passed on a Xiaomi Pad 7 tablet (Snapdragon SM7675) in a shell process. The [sample app](../apps/android/README.md) runs the connector inside a packaged app on the same tablet.
 
 ## Build settings
 
