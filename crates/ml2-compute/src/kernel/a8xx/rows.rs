@@ -403,8 +403,10 @@ fn small(shape: Shape) -> Image {
         for j in 0..count as u64 {
             let near_base = if q8_full {
                 if j > 0 {
+                    // The loads before may not have read `ROW` yet. Without SS
+                    // the Adreno 732 computed wrong rows.
                     code.extend([
-                        alu(ADD, ROW, ROW, IMMEDIATE | block_step),
+                        alu(ADD, ROW, ROW, IMMEDIATE | block_step) | SS,
                         NON_ALU_DELAY,
                         alu(ADD, SCALE_ROW, SCALE_ROW, IMMEDIATE | block_step),
                         NON_ALU_DELAY,
