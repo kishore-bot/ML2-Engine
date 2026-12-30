@@ -14,6 +14,8 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 - ML2 tries larger and smaller shares of the GPU on every chip, also on the Adreno 732, and keeps another one only if it is clearly faster.
 - Replies do without one or two threads where that is not slower. On the Xiaomi Pad 7 (four models, 295 to 343-token prompts, 200-token replies, 5 threads, medians of four runs taken in turn) a request took 14 to 15% less processor time at the same or a slightly higher speed. The one long first reply in which ML2 tries its settings was 1 to 2% slower. Battery use was not measured.
 - `ML2_ADAPT=0` keeps the first guess of these settings.
+- `ml2 hardware` also shows FP16, BF16, SVE, SVE2, SME and SME2. No kernel uses the last four.
+- Experiments, off by default and without a claimed gain: `ML2_LUT=1` (lookup tables for Q2_K and Q3_K), `ML2_SPEC_TREE=1` (a second guess when the first is wrong) and `ML2_RADIX_DIR` (a store for prompt pages that a Rust caller fills and reads itself. Requests do not use it).
 - The GPU program for Q8_0 waits for its loads before it moves on. Without that the Adreno 732 computed wrong rows. The check caught them, and the GPU was turned off. No release has this error.
 - A wrong result in one part of the GPU work ends the other part too, so the file that keeps the GPU off stays. A reply on a single thread no longer saves that the GPU does not help.
 
