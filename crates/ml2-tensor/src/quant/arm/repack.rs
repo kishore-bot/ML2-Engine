@@ -43,34 +43,39 @@ pub(in crate::quant) unsafe fn q4_4x4<G: Borrow<Group>>(
             let mut totals = [[vdupq_n_s32(0); 2]; 2];
             let mut mins = [vdupq_n_s32(0); 4];
             for plane in 0..4 {
-                // [nibble half][row pair][token pair]
-                let mut sums = [[[vdupq_n_s32(0); 2]; 2]; 2];
-                for chunk in 0..4 {
-                    let w0 = vld1q_u8(group.w[plane][chunk][0].as_ptr());
-                    let w1 = vld1q_u8(group.w[plane][chunk][1].as_ptr());
-                    let low = |w| vreinterpretq_s8_u8(vandq_u8(w, vdupq_n_u8(15)));
-                    let high = |w| vreinterpretq_s8_u8(vshrq_n_u8::<4>(w));
-                    let w = [[low(w0), low(w1)], [high(w0), high(w1)]];
-                    for half in 0..2 {
+                let mask = vdupq_n_u8(15);
+                // Keep only one nibble half live at a time to reduce NEON
+                // register pressure and eliminate spills in the chunk loop.
+                for half in 0..2 {
+                    // [row pair][token pair]
+                    let mut sums = [[vdupq_n_s32(0); 2]; 2];
+                    for chunk in 0..4 {
                         let at = 32 * (2 * plane + half) + 8 * chunk;
-                        for t in 0..2 {
-                            let act = vcombine_s8(
-                                vld1_s8(a[2 * t].values.as_ptr().add(at)),
-                                vld1_s8(a[2 * t + 1].values.as_ptr().add(at)),
-                            );
-                            for r in 0..2 {
-                                sums[half][r][t] = mmla(sums[half][r][t], w[half][r], act);
-                            }
+                        let act0 = vcombine_s8(
+                            vld1_s8(a[0].values.as_ptr().add(at)),
+                            vld1_s8(a[1].values.as_ptr().add(at)),
+                        );
+                        let act1 = vcombine_s8(
+                            vld1_s8(a[2].values.as_ptr().add(at)),
+                            vld1_s8(a[3].values.as_ptr().add(at)),
+                        );
+                        for r in 0..2 {
+                            let raw = vld1q_u8(group.w[plane][chunk][r].as_ptr());
+                            let w = if half == 0 {
+                                vreinterpretq_s8_u8(vandq_u8(raw, mask))
+                            } else {
+                                vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw))
+                            };
+                            sums[r][0] = mmla(sums[r][0], w, act0);
+                            sums[r][1] = mmla(sums[r][1], w, act1);
                         }
                     }
-                }
-                for half in 0..2 {
                     let g = 2 * plane + half;
                     let scales = widen(group.scales[g]);
                     let scales = [vzip1q_s32(scales, scales), vzip2q_s32(scales, scales)];
                     for r in 0..2 {
                         for t in 0..2 {
-                            totals[r][t] = vmlaq_s32(totals[r][t], sums[half][r][t], scales[r]);
+                            totals[r][t] = vmlaq_s32(totals[r][t], sums[r][t], scales[r]);
                         }
                     }
                     let lanes = [a[0].sums[g], a[1].sums[g], a[2].sums[g], a[3].sums[g]];

@@ -72,7 +72,7 @@ pub struct TokenEvent<'a> {
 }
 use std::{
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -196,6 +196,10 @@ pub struct Session {
     conversation: Option<Conversation>,
     /// Prefix reuse setting before the conversation began.
     reuse_before_conversation: bool,
+    /// Optional persistent content-addressed radix prefix cache and its directory.
+    radix: Option<(radix::RadixCache, PathBuf)>,
+    /// Lossless 2-branch draft-tree fork hits recorded by the last `decode` call.
+    last_tree_forks: usize,
 }
 
 /// Transcript of a multi-turn chat, as token IDs. Only completed turns are in it.
@@ -210,6 +214,9 @@ enum Prompt<'a> {
     Input(Input<'a>),
     Ids(Vec<i32>),
 }
+/// Default persistent radix cache budget when `ML2_RADIX_MIB` is unset.
+const DEFAULT_RADIX_MIB: usize = 256;
+
 /// Decode-phase width from `ML2_DECODE_THREADS`. Zero, unparsable or above
 /// the session budget leaves the full width.
 fn decode_threads(value: Option<&str>, threads: usize) -> usize {
@@ -217,6 +224,101 @@ fn decode_threads(value: Option<&str>, threads: usize) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| (1..=threads).contains(n))
         .unwrap_or(threads)
+}
+
+/// Persistent radix cache byte budget from `ML2_RADIX_MIB`. Zero or unparsable
+/// falls back to `DEFAULT_RADIX_MIB` MiB.
+fn parse_radix_bytes(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_RADIX_MIB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Whether `ML2_SPEC_TREE=1` enables lossless 2-branch `DraftTree` drafting.
+fn parse_spec_tree(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Decode a 64-character hex SHA-256 string into raw bytes, falling back to
+/// hashing the string itself if it is not valid 32-byte hex.
+fn model_sha256_bytes(hex: &str) -> [u8; 32] {
+    let bytes = hex.as_bytes();
+    if bytes.len() == 64 {
+        let mut out = [0u8; 32];
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        let mut ok = true;
+        for (i, slot) in out.iter_mut().enumerate() {
+            match (nibble(bytes[i * 2]), nibble(bytes[i * 2 + 1])) {
+                (Some(hi), Some(lo)) => *slot = (hi << 4) | lo,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    radix::sha256(bytes)
+}
+
+/// Open an existing verified radix cache from `dir`, or initialize a fresh one
+/// when `index.ml2radx` does not yet exist. Corruption, wrong model hash, or
+/// mismatched `page_tokens` are surfaced as errors.
+fn open_radix_cache(
+    dir: &Path,
+    model_sha256: [u8; 32],
+    page_tokens: usize,
+    max_bytes: usize,
+) -> Result<radix::RadixCache, Error> {
+    if radix::RadixCache::has_index(dir) {
+        let mut cache =
+            radix::RadixCache::load_from_dir(dir, model_sha256).map_err(Error::Model)?;
+        if cache.page_tokens() != page_tokens {
+            return Err(Error::Model(format!(
+                "radix cache page_tokens mismatch: expected {page_tokens}, got {}",
+                cache.page_tokens()
+            )));
+        }
+        if cache.max_bytes() != max_bytes {
+            cache.set_max_bytes(max_bytes);
+        }
+        Ok(cache)
+    } else {
+        radix::RadixCache::new(model_sha256, page_tokens, max_bytes).map_err(Error::Model)
+    }
+}
+
+/// Resolve one strictly linear causal verify pass against a `DraftTree`.
+///
+/// Because `RequestContext::verify` uses a causal mask (without modifying
+/// `ml2-decoder` attention masks), we verify `tree.primary` linearly and call
+/// `speculate::accepted_tree(tree, verified, None)` so output stays 100%
+/// lossless against exact greedy argmax. When the primary draft misses exactly
+/// at `tree.fork_at` and the model's greedy argmax equals `tree.alt`, we report
+/// a fork hit and return `tree.alt_continuation` to pre-seed the next step's
+/// verify pass without spending an extra lookup/watch step.
+fn resolve_tree_step(
+    tree: &speculate::DraftTree,
+    verified: &[usize],
+) -> (usize, Option<Vec<i32>>, bool) {
+    let (_took_alt, m) = speculate::accepted_tree(tree, verified, None);
+    let hit_fork = tree.fork_at < tree.primary.len()
+        && m == tree.fork_at
+        && tree
+            .alt
+            .is_some_and(|alt_tok| usize::try_from(alt_tok).ok() == verified.get(m).copied());
+    let next_alt =
+        (hit_fork && !tree.alt_continuation.is_empty()).then(|| tree.alt_continuation.clone());
+    (m, next_alt, hit_fork)
 }
 impl Session {
     pub fn open(path: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
@@ -259,7 +361,7 @@ impl Session {
         if config.context > model.request_context_limit() {
             return Err(Error::Invalid("context exceeds model limit"));
         }
-        Ok(Self {
+        let mut session = Self {
             model,
             vocab,
             config,
@@ -280,7 +382,14 @@ impl Session {
             last_stop_string: None,
             conversation: None,
             reuse_before_conversation: false,
-        })
+            radix: None,
+            last_tree_forks: 0,
+        };
+        if let Some(dir) = std::env::var_os("ML2_RADIX_DIR").filter(|d| !d.is_empty()) {
+            let max_bytes = parse_radix_bytes(std::env::var("ML2_RADIX_MIB").ok().as_deref());
+            session.enable_radix_cache(Path::new(&dir), max_bytes)?;
+        }
+        Ok(session)
     }
     pub fn load_profile(&self) -> LoadProfile {
         self.model.load_profile()
@@ -359,6 +468,64 @@ impl Session {
         for slot in &mut self.prefixes {
             *slot = None;
         }
+    }
+    /// Enable the opt-in persistent content-addressed `RadixCache` bound to
+    /// this session's model identity and `PREFIX_PAGE`.
+    ///
+    /// Loads an existing verified index from `dir` when present, or starts a
+    /// fresh cache when `index.ml2radx` does not yet exist. Corrupt indexes,
+    /// wrong-model indexes, and mismatched `page_tokens` return an error.
+    pub fn enable_radix_cache(
+        &mut self,
+        dir: &Path,
+        max_bytes: usize,
+    ) -> Result<radix::CacheStats, Error> {
+        let model_sha = model_sha256_bytes(self.model_hash());
+        let cache = open_radix_cache(dir, model_sha, PREFIX_PAGE, max_bytes)?;
+        let stats = cache.stats();
+        self.radix = Some((cache, dir.to_path_buf()));
+        Ok(stats)
+    }
+    /// Disable and drop the in-memory `RadixCache` without deleting files on disk.
+    pub fn disable_radix_cache(&mut self) {
+        self.radix = None;
+    }
+    /// Persist the active `RadixCache` to its configured directory. Returns
+    /// `Ok(None)` when the radix cache is disabled.
+    pub fn save_radix_cache(&self) -> Result<Option<radix::SaveStats>, Error> {
+        let Some((cache, dir)) = self.radix.as_ref() else {
+            return Ok(None);
+        };
+        cache.save_to_dir(dir).map(Some).map_err(Error::Model)
+    }
+    /// Occupancy and deduplication statistics for the active `RadixCache`, or
+    /// `None` when disabled.
+    pub fn radix_stats(&self) -> Option<radix::CacheStats> {
+        self.radix.as_ref().map(|(cache, _)| cache.stats())
+    }
+    /// Insert tokenized prefix pages into the active `RadixCache`.
+    pub fn radix_insert_prefix(
+        &mut self,
+        tokens: &[u32],
+        pages: Vec<Vec<u8>>,
+    ) -> Result<radix::InsertStats, Error> {
+        let (cache, _) = self
+            .radix
+            .as_mut()
+            .ok_or(Error::Invalid("radix cache is not enabled"))?;
+        cache.insert(tokens, pages).map_err(Error::Model)
+    }
+    /// Look up the longest matching cached prefix for `tokens`, or `None` when
+    /// the radix cache is disabled.
+    pub fn radix_lookup_prefix(&mut self, tokens: &[u32]) -> Option<radix::PrefixMatch> {
+        let (cache, _) = self.radix.as_mut()?;
+        Some(cache.longest_prefix(tokens))
+    }
+    /// Number of lossless 2-branch `DraftTree` fork hits (where `primary`
+    /// missed at `fork_at` and the exact greedy argmax matched `alt`) recorded
+    /// during the last successful request when `ML2_SPEC_TREE=1`.
+    pub fn last_tree_forks(&self) -> usize {
+        self.last_tree_forks
     }
     /// Whether this checkpoint has a verified chat instruction template.
     pub fn has_chat_template(&self) -> bool {
@@ -770,6 +937,7 @@ impl Session {
     ) -> Result<Metrics, Error> {
         self.last_profile = None;
         self.last_stop_string = None;
+        self.last_tree_forks = 0;
         if options.prefix_slot >= MAX_PREFIX_SLOTS {
             return Err(Error::Invalid("prefix slot out of range"));
         }
@@ -881,6 +1049,12 @@ impl Session {
         } else {
             speculate::parse(std::env::var("ML2_SPEC_NGRAM").ok().as_deref())
         };
+        // Opt-in lossless 2-branch DraftTree mode (`ML2_SPEC_TREE=1`). Default
+        // stays on `drafter.draft` untouched to preserve existing greedy timings
+        // and DEAD_ENDS.md guarantees.
+        let spec_tree = spec > 0 && parse_spec_tree(std::env::var("ML2_SPEC_TREE").ok().as_deref());
+        let mut tree_forks = 0usize;
+        let mut pending_alt: Option<Vec<i32>> = None;
         let track_hist = spec > 0 || (!FIXED && options.sampling.repeat_penalty != 1.0);
         let mut hist: Vec<i32> = if track_hist { ids.clone() } else { Vec::new() };
         let (mut drafted, mut kept, mut passes) = (0usize, 0usize, 0usize);
@@ -950,10 +1124,30 @@ impl Session {
             let end = ctx.chunk_end((offset + budget.batch.min(batch)).min(ids.len()));
             // Copy drafts from earlier text. The verify pass emits at most
             // drafts + 1 tokens, which must fit the limit and the context.
+            let mut active_tree: Option<speculate::DraftTree> = None;
             let drafts = match token {
                 Some(_) if spec > 0 => {
                     let room = ctx.room().saturating_sub(1).min(limit - generated - 1);
-                    drafter.draft(&hist, spec.min(room))
+                    let max_draft = spec.min(room);
+                    if !spec_tree {
+                        drafter.draft(&hist, max_draft)
+                    } else if let Some(mut alt_drafts) = pending_alt.take() {
+                        alt_drafts.truncate(max_draft);
+                        alt_drafts
+                    } else if max_draft == 0 {
+                        Vec::new()
+                    } else if let Some(mut tree) = drafter.propose_tree(&hist) {
+                        tree.primary.truncate(max_draft);
+                        if tree.primary.is_empty() {
+                            Vec::new()
+                        } else {
+                            let primary = tree.primary.clone();
+                            active_tree = Some(tree);
+                            primary
+                        }
+                    } else {
+                        Vec::new()
+                    }
                 }
                 _ => Vec::new(),
             };
@@ -1066,7 +1260,16 @@ impl Session {
             // after them, and discard KV state for the rest.
             let mut emitted = vec![id];
             if !drafts.is_empty() {
-                let m = speculate::accepted(&drafts, &verified);
+                let m = if let Some(tree) = active_tree.as_ref() {
+                    let (acc, next_alt, hit_fork) = resolve_tree_step(tree, &verified);
+                    if hit_fork {
+                        tree_forks += 1;
+                        pending_alt = next_alt;
+                    }
+                    acc
+                } else {
+                    speculate::accepted(&drafts, &verified)
+                };
                 passes += 1;
                 drafted += drafts.len();
                 kept += m;
@@ -1156,13 +1359,23 @@ impl Session {
         }
         if stats {
             let ms = spent.map(|(time, n)| time.as_secs_f32() * 1000. / n.max(1) as f32);
-            eprintln!(
-                "\nspec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
-                 watched={} right={} step_and_pass_ms={ms:.1?} counts={:?}",
-                drafter.watched,
-                drafter.right,
-                spent.map(|(_, n)| n)
-            );
+            if spec_tree {
+                eprintln!(
+                    "\nspec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
+                     watched={} right={} tree_forks={tree_forks} step_and_pass_ms={ms:.1?} counts={:?}",
+                    drafter.watched,
+                    drafter.right,
+                    spent.map(|(_, n)| n)
+                );
+            } else {
+                eprintln!(
+                    "\nspec_ngram={spec} verify_passes={passes} drafted={drafted} accepted={kept} \
+                     watched={} right={} step_and_pass_ms={ms:.1?} counts={:?}",
+                    drafter.watched,
+                    drafter.right,
+                    spent.map(|(_, n)| n)
+                );
+            }
         }
         let weight_bytes_read = ctx.weight_bytes_read();
         let decode = ctx.take_profile();
@@ -1174,6 +1387,7 @@ impl Session {
             p.resident_at_end = self.model.weights_resident();
         }
         self.last_profile = profile;
+        self.last_tree_forks = tree_forks;
         Ok(Metrics {
             prompt_tokens: ids.len(),
             generated,
@@ -1357,5 +1571,169 @@ mod decode_threads_tests {
         assert_eq!(decode_threads(Some("0"), 4), 4);
         assert_eq!(decode_threads(Some("5"), 4), 4);
         assert_eq!(decode_threads(Some("x"), 4), 4);
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("ml2_runtime_{label}_{}_{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn radix_cache_enable_insert_persist_reload_and_stats() {
+        let dir = TempDir::new("radix_roundtrip");
+        let model_hex = "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d";
+        let model_sha = model_sha256_bytes(model_hex);
+        assert_eq!(radix::hex_encode(&model_sha), model_hex);
+        assert_eq!(parse_radix_bytes(None), DEFAULT_RADIX_MIB * 1024 * 1024);
+        assert_eq!(parse_radix_bytes(Some("64")), 64 * 1024 * 1024);
+        assert_eq!(
+            parse_radix_bytes(Some("0")),
+            DEFAULT_RADIX_MIB * 1024 * 1024
+        );
+        assert_eq!(
+            parse_radix_bytes(Some("bad")),
+            DEFAULT_RADIX_MIB * 1024 * 1024
+        );
+
+        // First boot on empty directory creates a fresh cache cleanly.
+        let mut cache = open_radix_cache(dir.path(), model_sha, PREFIX_PAGE, 1024 * 1024).unwrap();
+        assert_eq!(cache.stats().terminal_entries, 0);
+
+        let tokens: Vec<u32> = (1..=(PREFIX_PAGE * 2 + 3) as u32).collect();
+        let pages = vec![vec![0x11u8; 64], vec![0x22u8; 64], vec![0x33u8; 16]];
+        let ins = cache.insert(&tokens, pages).unwrap();
+        assert_eq!(ins.inserted_pages, 3);
+        assert_eq!(ins.unique_bytes, 144);
+
+        let hit = cache.longest_prefix(&tokens);
+        assert_eq!(hit.matched_tokens, tokens.len());
+        assert!(hit.exact && hit.is_terminal);
+        assert_eq!(hit.page_hashes.len(), 2);
+        assert!(hit.partial_page.is_some());
+
+        // Persist and reload into a fresh cache instance.
+        let saved = cache.save_to_dir(dir.path()).unwrap();
+        assert_eq!(saved.pages_written, 3);
+        assert_eq!(saved.pages_skipped, 0);
+
+        let mut reloaded =
+            open_radix_cache(dir.path(), model_sha, PREFIX_PAGE, 1024 * 1024).unwrap();
+        let stats = reloaded.stats();
+        assert_eq!(stats.terminal_entries, 1);
+        assert_eq!(stats.unique_pages, 3);
+        assert_eq!(stats.unique_bytes, 144);
+        assert_eq!(stats.max_bytes, 1024 * 1024);
+
+        let hit2 = reloaded.longest_prefix(&tokens);
+        assert_eq!(hit2.matched_tokens, tokens.len());
+        assert_eq!(hit2.page_hashes, hit.page_hashes);
+        assert_eq!(hit2.partial_page, hit.partial_page);
+    }
+
+    #[test]
+    fn radix_cache_rejects_wrong_model_corrupt_index_and_bad_page_tokens() {
+        let dir = TempDir::new("radix_reject");
+        let model_a =
+            model_sha256_bytes("2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d");
+        let model_b =
+            model_sha256_bytes("b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5");
+
+        let mut cache = open_radix_cache(dir.path(), model_a, PREFIX_PAGE, 64 * 1024).unwrap();
+        let tokens: Vec<u32> = (0..PREFIX_PAGE as u32).collect();
+        cache.insert(&tokens, vec![vec![0xAAu8; 32]]).unwrap();
+        cache.save_to_dir(dir.path()).unwrap();
+
+        // Wrong model hash rejected.
+        let err = open_radix_cache(dir.path(), model_b, PREFIX_PAGE, 64 * 1024).unwrap_err();
+        assert!(matches!(err, Error::Model(_)));
+
+        // Wrong page_tokens rejected.
+        let err = open_radix_cache(dir.path(), model_a, PREFIX_PAGE * 2, 64 * 1024).unwrap_err();
+        assert!(matches!(err, Error::Model(_)));
+
+        // Corrupt index checksum rejected.
+        let index_path = dir.path().join("index.ml2radx");
+        let mut raw = fs::read(&index_path).unwrap();
+        raw[0] ^= 0xFF;
+        fs::write(&index_path, raw).unwrap();
+        let err = open_radix_cache(dir.path(), model_a, PREFIX_PAGE, 64 * 1024).unwrap_err();
+        assert!(matches!(err, Error::Model(_)));
+    }
+
+    #[test]
+    fn spec_tree_parse_and_lossless_fallback_resolution() {
+        assert!(!parse_spec_tree(None));
+        assert!(!parse_spec_tree(Some("")));
+        assert!(!parse_spec_tree(Some("0")));
+        assert!(!parse_spec_tree(Some("2")));
+        assert!(!parse_spec_tree(Some("true")));
+        assert!(parse_spec_tree(Some("1")));
+        assert!(parse_spec_tree(Some(" 1 ")));
+
+        let tree = speculate::DraftTree {
+            primary: vec![10, 20, 30],
+            fork_at: 1,
+            alt: Some(99),
+            alt_continuation: vec![100, 101],
+        };
+
+        // Primary misses at fork_at=1 and model picks alt=99: pre-seed alt continuation,
+        // emit only the exact greedy prefix (1 accepted primary token + argmax 99).
+        assert_eq!(
+            resolve_tree_step(&tree, &[10, 99, 30, 40]),
+            (1, Some(vec![100, 101]), true)
+        );
+        // Primary misses at fork_at=1 and model picks unrelated token 77: no fork hit.
+        assert_eq!(
+            resolve_tree_step(&tree, &[10, 77, 30, 40]),
+            (1, None, false)
+        );
+        // Primary matches past fork_at: no fork hit.
+        assert_eq!(
+            resolve_tree_step(&tree, &[10, 20, 30, 40]),
+            (3, None, false)
+        );
+        // Truncated primary with fork_at == primary.len() never fires a false fork hit.
+        let truncated = speculate::DraftTree {
+            primary: vec![10],
+            fork_at: 1,
+            alt: Some(99),
+            alt_continuation: vec![100],
+        };
+        assert_eq!(resolve_tree_step(&truncated, &[10, 99]), (1, None, false));
+
+        // Non-hex model ID hashes deterministically.
+        let h1 = model_sha256_bytes("custom-model-id");
+        let h2 = model_sha256_bytes("custom-model-id");
+        let h3 = model_sha256_bytes("other-model-id");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

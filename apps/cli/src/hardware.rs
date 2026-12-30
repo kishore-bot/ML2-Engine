@@ -56,13 +56,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let identity = gpu.identity.as_ref();
     let info = identity.and_then(|id| id.info.as_ref().ok());
     let ram = ml2_policy::system_memory();
-    #[cfg(target_arch = "aarch64")]
-    let (neon, i8mm) = (
-        std::arch::is_aarch64_feature_detected!("neon"),
-        std::arch::is_aarch64_feature_detected!("i8mm"),
-    );
-    #[cfg(not(target_arch = "aarch64"))]
-    let (neon, i8mm) = (false, false);
+    let detected = ml2_runtime::arm_isa::detect_hardware();
+    let experimental_isa = ml2_runtime::arm_isa::capabilities().experimental_isa;
     let report = json!({
         "schema_version": 1,
         "soc_model": model,
@@ -89,9 +84,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "available_parallelism": cpu.available,
             "automatic_threads": settings.threads,
             "automatic_placement": settings.core_set.name(),
-            "neon": neon,
+            "neon": detected.neon,
             "dotprod": cpu.dotprod,
-            "i8mm": i8mm,
+            "i8mm": detected.i8mm,
+            "fp16": detected.fp16,
+            "bf16": detected.bf16,
+            "sve": detected.sve,
+            "sve2": detected.sve2,
+            "sme": detected.sme,
+            "sme2": detected.sme2,
+            "sve_vl_bytes": detected.sve_vl_bytes,
+            "experimental_isa": experimental_isa,
         },
         "gpu": {
             "kgsl_access": gpu.access.name(),
