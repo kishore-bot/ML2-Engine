@@ -63,7 +63,11 @@ impl Default for RequestOptions {
     }
 }
 
-/// Token event emitted by `generate_with` and `generate_tokens_with`.
+/// ID of an event that carries only text held back for a stop string.
+pub const NO_TOKEN: usize = usize::MAX;
+
+/// Token event emitted by `generate_with` and `generate_tokens_with`. Each
+/// generated token has one, also if it adds no text yet.
 #[derive(Clone, Copy, Debug)]
 pub struct TokenEvent<'a> {
     pub id: usize,
@@ -207,6 +211,23 @@ pub struct Session {
 struct Conversation {
     ids: Vec<i32>,
     turns: usize,
+    /// The transcript before the last turn.
+    before: Option<Vec<i32>>,
+}
+
+/// Give back the saved states no running request uses, before `weights` gives
+/// back matrices that every token reads. True if anything was freed.
+fn free_idle(
+    prefixes: &mut [Option<SavedPrefix>],
+    missing: u64,
+    weights: impl FnOnce(u64) -> bool,
+) -> bool {
+    let freed: u64 = prefixes
+        .iter_mut()
+        .filter_map(Option::take)
+        .map(|p| p.bytes() as u64)
+        .sum();
+    (freed < missing && weights(missing - freed)) || freed > 0
 }
 
 /// What `decode` evaluates: text formatted by the runtime, or prepared IDs.
@@ -712,6 +733,7 @@ impl Session {
     /// Discard the transcript and its saved state.
     pub fn end_conversation(&mut self) {
         if self.conversation.take().is_some() {
+            self.prefixes[self.active_slot] = None;
             self.set_prefix_reuse(self.reuse_before_conversation);
         }
     }
@@ -785,10 +807,21 @@ impl Session {
             next.push(i32::try_from(id).map_err(|_| Error::Invalid("token ID overflow"))?);
         }
         if let Some(conv) = self.conversation.as_mut() {
-            conv.ids = next;
+            conv.before = Some(std::mem::replace(&mut conv.ids, next));
             conv.turns += 1;
         }
         Ok(metrics)
+    }
+
+    /// Take the last completed turn out of the transcript, for a caller that
+    /// cancelled it too late. Works once per turn.
+    pub fn undo_turn(&mut self) {
+        if let Some(conv) = self.conversation.as_mut()
+            && let Some(ids) = conv.before.take()
+        {
+            conv.ids = ids;
+            conv.turns -= 1;
+        }
     }
 
     /// Evaluate prepared prompt IDs from an empty state. It takes no saved
@@ -982,7 +1015,9 @@ impl Session {
         });
         // Charge only the positions reachable by this request.
         let positions = ids.len() + limit;
-        let mut budget = self.control.budget_or(|n| self.model.relieve(n))?;
+        let mut budget = self
+            .control
+            .budget_or(|n| free_idle(&mut self.prefixes, n, |n| self.model.relieve(n)))?;
         budget.threads = budget.threads.min(self.phase_threads[0]);
         let admitted = self.admission(positions, ids.len(), budget.batch)?;
         let batch = admitted.batch;
@@ -1079,7 +1114,10 @@ impl Session {
         let mut prefill = None;
         while generated < limit {
             check()?;
-            let mut next = match self.control.budget_or(|n| ctx.relieve(n)) {
+            let mut next = match self
+                .control
+                .budget_or(|n| free_idle(&mut self.prefixes, n, |n| ctx.relieve(n)))
+            {
                 Ok(b) => b,
                 Err(e) => {
                     ctx.release_reclaimable_weights();
@@ -1310,15 +1348,11 @@ impl Session {
                 } else {
                     let out = stops.push(piece);
                     stop_hit = out.hit;
-                    if !out.emit.is_empty() || picked_logprob.is_some() {
-                        sink(TokenEvent {
-                            id,
-                            piece: &out.emit,
-                            logprob: picked_logprob,
-                        })
-                    } else {
-                        true
-                    }
+                    sink(TokenEvent {
+                        id,
+                        piece: &out.emit,
+                        logprob: picked_logprob,
+                    })
                 };
                 if !keep_going {
                     return Err(Error::Cancelled);
@@ -1349,7 +1383,7 @@ impl Session {
             let tail = stops.flush();
             if !tail.is_empty()
                 && !sink(TokenEvent {
-                    id: 0,
+                    id: NO_TOKEN,
                     piece: &tail,
                     logprob: None,
                 })

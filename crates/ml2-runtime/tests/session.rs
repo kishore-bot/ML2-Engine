@@ -353,7 +353,7 @@ fn ngram_speculation_matches_plain_greedy() {
         "one two three four one two three four one two three four one two three",
         "The board voted to approve the budget and then",
     ] {
-        let plain = run(prompt, None);
+        let plain = run(prompt, Some("0"));
         assert!(!plain.is_empty());
         for n in ["2", "4", "8"] {
             assert_eq!(run(prompt, Some(n)), plain, "n={n} prompt={prompt}");

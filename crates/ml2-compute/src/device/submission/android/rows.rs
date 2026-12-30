@@ -361,7 +361,8 @@ impl Rows {
     pub fn end(&mut self) -> bool {
         self.learning = false;
         let whole = self.ready.is_some() && self.at == self.script.len();
-        if self.at != 0 && !whole {
+        // A job that began but was never finished counts too.
+        if (self.at != 0 || self.running.is_some()) && !whole {
             self.drain();
         }
         self.at = 0;

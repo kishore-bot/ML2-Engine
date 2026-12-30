@@ -54,6 +54,15 @@ fn conversation(session: &mut Session, fresh: &mut Session, limit: usize) -> Vec
         );
         out.push((reply, session.reused_tokens()));
     }
+    // A turn taken back leaves no trace, and works once.
+    let (ids, turns) = (session.conversation_prompt("x").unwrap(), USERS.len());
+    let (first, _) = turn(session, USERS[0], limit).unwrap();
+    session.undo_turn();
+    session.undo_turn();
+    assert_eq!(session.conversation_turns(), turns);
+    assert_eq!(session.conversation_prompt("x").unwrap(), ids);
+    let (again, _) = turn(session, USERS[0], limit).unwrap();
+    assert_eq!(first, again);
     session.end_conversation();
     out
 }
@@ -82,7 +91,7 @@ fn check_checkpoint(name: &str) {
     // Baseline: two threads, guess-ahead off.
     // SAFETY: the model tests are ignored and run with --test-threads 1,
     // so no other test reads the variable at the same time.
-    unsafe { std::env::remove_var("ML2_SPEC_NGRAM") };
+    unsafe { std::env::set_var("ML2_SPEC_NGRAM", "0") };
     let mut session = Session::open(&path, config(2, 512)).unwrap();
     let mut fresh = Session::open(&path, config(2, 512)).unwrap();
     let base = conversation(&mut session, &mut fresh, 24);

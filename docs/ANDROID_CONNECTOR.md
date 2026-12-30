@@ -79,7 +79,7 @@ val options = RequestOptions(
 model.submit(prompt, Mode.CHAT, 64, options)
 ~~~
 
-* **Grammar.** GBNF text that starts at the rule `root`. Rule names use lowercase letters, digits, `-` and `_`.
+* **Grammar.** GBNF text that starts at the rule `root`. Rule names use letters, digits, `-` and `_`.
 * **Stop strings.** Up to 32, each up to 256 bytes. The text stops before the first match.
 * **Sampling.** Temperature 0 is greedy. The same seed gives the same text.
 * **Log-probabilities.** `Event.Text` then carries `tokenId` and `logprob`, taken before the grammar limits the choice.

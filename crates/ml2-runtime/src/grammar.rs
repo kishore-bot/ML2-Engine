@@ -140,11 +140,11 @@ impl<'a> Parser<'a> {
     }
 
     fn is_rule_name_start(b: u8) -> bool {
-        b.is_ascii_lowercase() || b == b'_'
+        b.is_ascii_alphanumeric() || b == b'_'
     }
 
     fn is_rule_name_cont(b: u8) -> bool {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+        Self::is_rule_name_start(b) || b == b'-'
     }
 
     fn parse_rule_name(&mut self) -> Result<String, Error> {
@@ -279,6 +279,13 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(b'"') => Ok(Ast::Literal(self.parse_string()?)),
             Some(b'[') => Ok(Ast::Class(self.parse_class()?)),
+            Some(b'.') => {
+                self.pos += 1;
+                Ok(Ast::Class(CharClass {
+                    negated: true,
+                    ranges: Vec::new(),
+                }))
+            }
             Some(b'(') => {
                 self.pos += 1;
                 self.skip_ws_and_comments();
@@ -293,6 +300,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_quantifier(&mut self, atom: Ast) -> Result<Ast, Error> {
+        let end = self.pos;
+        self.skip_hws();
         let (min, max) = match self.peek() {
             Some(b'?') => {
                 self.pos += 1;
@@ -307,7 +316,10 @@ impl<'a> Parser<'a> {
                 (1, None)
             }
             Some(b'{') => self.parse_brace_quantifier()?,
-            _ => return Ok(atom),
+            _ => {
+                self.pos = end;
+                return Ok(atom);
+            }
         };
         Ok(Ast::Repeat {
             inner: Box::new(atom),
@@ -413,7 +425,8 @@ impl<'a> Parser<'a> {
             b'\'' => Ok('\''),
             b'/' => Ok('/'),
             b'\\' => Ok('\\'),
-            b']' if in_class => Ok(']'),
+            b'[' => Ok('['),
+            b']' => Ok(']'),
             b'-' if in_class => Ok('-'),
             b'x' => {
                 let v = self.parse_hex(2)?;
@@ -1689,6 +1702,18 @@ mod tests {
             "root ::= \"\\q\"",                    // unknown escape
         ] {
             assert!(Grammar::parse(bad).is_err(), "expected error for: {bad}");
+        }
+    }
+
+    #[test]
+    fn reads_the_spellings_of_schema_converters() {
+        let g = Grammar::parse(
+            "root ::= userName \" \" . [\\[\\]] * 2nd ?\nuserName ::= [A-Z] +\n2nd ::= \"!\"",
+        )
+        .unwrap();
+        for (text, fits) in [("AB x[]!", true), ("A \u{1F33F}", true), ("a x", false)] {
+            let mut s = GrammarState::new(&g);
+            assert_eq!(s.advance_bytes(text.as_bytes()).is_ok(), fits, "{text}");
         }
     }
 

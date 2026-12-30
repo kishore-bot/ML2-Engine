@@ -6,6 +6,11 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 
 - **Changed:** raw completion prompts read spellings such as `<|im_start|>` as control tokens, also through the older calls. Text from a user could then add a turn to a prompt that an app builds itself. Turn it off with `parseSpecial = false` in Kotlin or `ML2_REQ_RAW_NO_SPECIAL` in C, or use chat mode, which is not affected.
 - **Fixed:** in Kotlin, `preparePrefix` after a finished request made the session unusable until it was opened again.
+- **Fixed:** a chat turn cancelled just as it finished was reported as cancelled but stayed in the conversation.
+- **Fixed:** in Kotlin, `cancel` threw an exception when the request had just ended.
+- **Fixed:** the end of a conversation now always frees its saved state. After `preparePrefix` or with prompt reuse on, it stayed in memory.
+- **Fixed:** `ML2_DISABLE_ADRENO=1` now also stops the GPU from helping with replies.
+- When memory runs short, ML2 frees unused prompt slots before it gives back weights.
 - Requests can have a grammar (GBNF), stop strings, sampling (temperature, top-k, top-p, min-p, repeat penalty, seed), log-probabilities, token IDs as the prompt and one of four prompt slots. See the [Kotlin](docs/ANDROID_CONNECTOR.md#control-one-request) and [C](docs/C_API.md) guides. The Kotlin calls were tested on a computer and on the Xiaomi Pad 7, in a command line test.
 - `trimLight` frees caches but keeps the weights in memory.
 - A model without a known chat template can be opened for raw completion.

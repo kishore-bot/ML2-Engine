@@ -524,8 +524,14 @@ class Ml2Model private constructor(private var handle: Long, val settings: Model
         return event
     }
 
-    /** Cancel load ID 0 or an active generation. Drain to its terminal event before retry. */
-    @Synchronized fun cancel(id: Long) = checkStatus(Native.cancel(handle, id))
+    /**
+     * Cancel load ID 0 or an active generation. Drain to its terminal event before retry.
+     * Does nothing if that request is already over, so a stop button can call it at any time.
+     */
+    @Synchronized fun cancel(id: Long) {
+        val code = Native.cancel(handle, id)
+        if (code != 3) checkStatus(code)
+    }
 
     @Synchronized fun trim() = checkStatus(Native.trim(handle))
 
