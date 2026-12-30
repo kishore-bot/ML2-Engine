@@ -11,9 +11,9 @@
 //!
 //! Q4_0 rows stay packed in memory and are unpacked in registers with exact
 //! `×16` integer scaling (matching `Packed32::dot` after `vcvtq_n_f32_s32::<4>`).
-//! Prompts score pairs of token groups simultaneously as `4×8` tiles so each
-//! weight load (and Q4_0 nibble unpack) is reused across four token pairs.
+//! Several token groups share one unpacking of each eight rows instead.
 use super::fill::Fill;
+use super::screen::dotprod;
 use super::{Packed32, arm_reference};
 use crate::cpu::decode_half;
 use crate::gguf::Kind;
@@ -304,6 +304,11 @@ fn kernel_batch(groups: &[Wide8], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
         // SAFETY: NEON and I8MM were detected. All loads cover whole arrays.
         return unsafe { super::arm::q8::wide_batch(groups, x) };
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if dotprod() {
+        // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
+        return unsafe { super::arm::sdot::q8_8x4(groups, x) };
+    }
     reference_batch(groups, x)
 }
 
@@ -318,7 +323,7 @@ fn kernel_batch4(groups: &[Wide4], x: &[TokenBlock]) -> [[f32; TOKENS]; WIDE] {
 
 fn kernel_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if i8mm() {
+    if dotprod() {
         // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
         return unsafe { super::arm::q8::wide_one(groups, x) };
     }
@@ -327,7 +332,7 @@ fn kernel_one(groups: &[Wide8], x: &[OneBlock]) -> [f32; WIDE] {
 
 fn kernel_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; WIDE] {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if i8mm() {
+    if dotprod() {
         // SAFETY: NEON and DOTPROD were detected. All loads cover whole arrays.
         return unsafe { super::arm::q8::wide_one4(groups, x) };
     }
@@ -336,7 +341,7 @@ fn kernel_one4(groups: &[Wide4], x: &[OneBlock]) -> [f32; WIDE] {
 
 fn expand(groups: &[Wide4], out: &mut [Wide8]) {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if i8mm() {
+    if dotprod() {
         // SAFETY: NEON was detected. All loads and stores cover whole arrays.
         return unsafe { super::arm::q8::expand(groups, out) };
     }
@@ -434,7 +439,7 @@ impl<'a> Ref32<'a> {
         if count == 0 {
             return Ok(());
         }
-        let path = if i8mm() {
+        let path = if dotprod() {
             "dotprod_sdot_repack"
         } else {
             "scalar_repack"
@@ -480,12 +485,15 @@ impl<'a> Ref32<'a> {
         }
         let path = if i8mm() {
             "i8mm_smmla_repack"
+        } else if dotprod() {
+            "dotprod_sdot_repack"
         } else {
             "scalar_repack"
         };
         let end = first + count;
         let mut expanded = match self.groups {
-            Groups::Four(_) if tokens.len() >= 2 => vec![Wide8::ZERO; self.blocks],
+            // SDOT has no kernel that unpacks in registers.
+            Groups::Four(_) if tokens.len() >= 2 || !i8mm() => vec![Wide8::ZERO; self.blocks],
             _ => Vec::new(),
         };
         // Row groups outside so one stays cached for every token group.
