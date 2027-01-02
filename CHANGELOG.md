@@ -2,6 +2,11 @@
 
 All notable changes to ML2 Engine. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+- **Fixed:** a saved prompt prefix made with one `ML2_ATTN_HALF` or `ML2_ATTN_FP32` setting could be loaded with another, which changed scores slightly. Files saved by earlier versions are made again.
+- **Fixed:** with `ML2_KV_BITS` or `ML2_KV_TURBO` set, the memory estimate for Gemma 3 was too low. Gemma 3 always keeps its history in FP16.
+
 ## 0.5.0 (2026-12-30)
 
 - **Changed:** raw completion prompts read spellings such as `<|im_start|>` as control tokens, also through the older calls. Text from a user could then add a turn to a prompt that an app builds itself. Turn it off with `parseSpecial = false` in Kotlin or `ML2_REQ_RAW_NO_SPECIAL` in C, or use chat mode, which is not affected.

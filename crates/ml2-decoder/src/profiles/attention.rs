@@ -84,6 +84,16 @@ fn wide_enabled() -> bool {
     *FP32.get_or_init(|| std::env::var("ML2_ATTN_FP32").as_deref() == Ok("1"))
 }
 
+/// The switches in effect that move a score: FP32 scan, FP16 arithmetic. Saved
+/// prompt state is only valid under the same ones.
+pub(super) fn arithmetic() -> [bool; 2] {
+    #[cfg(target_arch = "aarch64")]
+    let half = arm::half();
+    #[cfg(not(target_arch = "aarch64"))]
+    let half = false;
+    [wide_enabled(), half]
+}
+
 // Only the standard, uncompressed FP16 path uses this optimization. Snapshot
 // the opt-out once per process, just like the other attention controls.
 fn reuse_enabled() -> bool {

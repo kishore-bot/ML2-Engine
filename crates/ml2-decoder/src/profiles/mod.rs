@@ -1231,7 +1231,11 @@ impl Model {
                     width
                 }
                 Mixer::Attention(a) => {
-                    state += kv::PagedKv::projected_bytes(a.key.rows, positions, batch)? as u128;
+                    // Gemma keeps FP16 rows whatever the history setting.
+                    state += match self.gemma {
+                        Some(_) => kv::PagedKv::estimate(a.key.rows, positions, 16, batch)?,
+                        None => kv::PagedKv::projected_bytes(a.key.rows, positions, batch)?,
+                    } as u128;
                     let q = a.query.rows as u128;
                     q + q.max(width)
                 }

@@ -1468,6 +1468,23 @@ fn gemma3_loads_with_turn_template_and_end_of_turn_stop() {
     );
 }
 
+/// Run with `ML2_KV_BITS=4` or `ML2_KV_TURBO=4` too: the setting must not
+/// change the estimate, because Gemma ignores it.
+#[test]
+fn gemma3_memory_estimate_counts_fp16_history() {
+    let model = open(&Spec::gemma3()).unwrap();
+    let (positions, batch) = (2048, 8);
+    let mut want = model.plan.blocks.len() * size_of::<super::Cache>();
+    for block in &model.plan.blocks {
+        let super::Mixer::Attention(a) = block.mixer else {
+            panic!("every Gemma block has attention");
+        };
+        want += super::kv::PagedKv::estimate(a.key.rows, positions, 16, batch).unwrap();
+    }
+    let (state, _) = model.sequence_bytes(positions, batch).unwrap();
+    assert_eq!(state, want as u64);
+}
+
 #[test]
 fn gemma3_turns_open_with_bos_and_close_with_end_of_turn() {
     let model = open(&Spec::gemma3()).unwrap();

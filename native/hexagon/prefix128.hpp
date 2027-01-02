@@ -52,7 +52,7 @@ class Prefix128 {
         const size_t slots = decoder.capacity - chunk;
         const size_t target = last ? decoder.capacity - 1 : slots;
         const size_t rows = decoder.interleaved ? planes * width : planes;
-        const size_t stride = (decoder.interleaved ? 1 : width) * past.bytes;
+        const size_t stride = static_cast<size_t>(decoder.interleaved ? 1 : width) * past.bytes;
         auto base = decoder.past.slot->bytes.get();
         // Reverse traversal prevents an expanded row from clobbering the
         // following compact row. Final delta may extend beyond compact slots.

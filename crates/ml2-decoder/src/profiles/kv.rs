@@ -437,7 +437,7 @@ impl PagedKv {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| "KV page size overflow".into())
     }
-    fn estimate(width: usize, limit: usize, bits: u8, batch: usize) -> Result<usize> {
+    pub(super) fn estimate(width: usize, limit: usize, bits: u8, batch: usize) -> Result<usize> {
         if width == 0
             || limit == 0
             || !(1..=MAX_BATCH).contains(&batch)

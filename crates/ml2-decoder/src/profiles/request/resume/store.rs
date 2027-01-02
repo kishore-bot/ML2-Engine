@@ -24,7 +24,7 @@
 //!
 //! The file contains the tokens of the text it was made from. It is readable
 //! by its owner only.
-use super::super::super::repack_cache::Sum;
+use super::super::super::{attention, repack_cache::Sum};
 use super::super::{Cache, Model, WEIGHT_HEADROOM, available_memory};
 use super::{Record, SavedPrefix, grain};
 use sha2::{Digest, Sha256};
@@ -115,6 +115,10 @@ fn stride(states: &[Cache]) -> usize {
 
 impl Model {
     fn prefix_identity(&self) -> [u8; 32] {
+        self.identity_with(attention::arithmetic())
+    }
+
+    fn identity_with(&self, attention: [bool; 2]) -> [u8; 32] {
         let settings = super::CpuSettings {
             threads: 0,
             ..self.cpu.settings()
@@ -122,7 +126,7 @@ impl Model {
         let tiled = std::env::var("ML2_ATTN_TILED").unwrap_or_default();
         // Change the last word whenever kernel arithmetic changes.
         Sha256::digest(format!(
-            "{}|{}|{settings:?}|{}|{}|{tiled}|q8-q4-block-sum",
+            "{}|{}|{settings:?}|{}|{}|{tiled}|{attention:?}|q8-q4-block-sum",
             self.digest,
             env!("CARGO_PKG_VERSION"),
             self.reader.ggml_repack,
@@ -318,6 +322,19 @@ mod tests {
         }
         let scores = ctx.logits().unwrap().iter().map(|v| v.to_bits()).collect();
         (start, scores, ctx.into_prefix())
+    }
+
+    #[test]
+    fn each_attention_arithmetic_has_its_own_files() {
+        let model = open(&Spec::llama()).unwrap();
+        let all = [[false, false], [false, true], [true, false], [true, true]];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(model.identity_with(*a), model.identity_with(*b));
+            }
+        }
+        let used = model.identity_with(attention::arithmetic());
+        assert_eq!(model.prefix_identity(), used);
     }
 
     #[test]
