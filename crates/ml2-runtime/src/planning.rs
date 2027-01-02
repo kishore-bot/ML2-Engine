@@ -49,7 +49,16 @@ impl Session {
         prompt: usize,
         cap: usize,
     ) -> Result<Admission, Error> {
-        let max = self.config.batch.min(cap).min(prompt);
+        let full = self.config.batch;
+        // Every batch reads most experts once, so reading them from the file
+        // costs less in fewer, larger batches. A caller that asked for short
+        // ones, or a reduced budget, keeps them.
+        let cap = if cap >= full && full >= crate::config::BATCH && self.model.streams_experts() {
+            self.config.context.min(ml2_decoder::MAX_BATCH)
+        } else {
+            cap.min(full)
+        };
+        let max = cap.min(prompt);
         if max == 0 {
             return Err(Error::Invalid("empty batch"));
         }

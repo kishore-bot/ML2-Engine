@@ -1212,6 +1212,11 @@ impl Reader {
                 return Err("projection batch shape mismatch".into());
             }
         }
+        if self.resident.is_empty() {
+            for &s in spans {
+                self.partial.used(s, inputs.len());
+            }
+        }
         match (spans, outs) {
             ([a], [o]) => self.project_cpu(pool, [*a], inputs, [&mut **o], update),
             ([a, b], [o, p]) => {

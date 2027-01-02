@@ -1144,6 +1144,40 @@ fn expert_logits_are_identical_across_threads_and_prompt_batching() {
     assert!(reference.unwrap().iter().all(|v| v.is_finite()));
 }
 
+/// Experts read from the file, kept in part and replaced, give the same bits as
+/// the whole model in memory, whatever the room.
+#[test]
+fn streamed_experts_match_resident_ones_at_any_cache_size() {
+    let prompt = [5, 9, 3, 200, 17, 5, 42, 8];
+    let run = |model: &mut Model, threads| {
+        let mut request = model.open_request(40, 8, threads, 0).unwrap();
+        request.evaluate(&prompt).unwrap();
+        let mut bits = Vec::new();
+        for step in 0..24 {
+            bits.extend(request.logits().unwrap().iter().map(|v| v.to_bits()));
+            request.evaluate(&[(step * 37 % 200) + 3]).unwrap();
+        }
+        bits
+    };
+    let want = run(&mut open(&Spec::lfm2moe()).unwrap(), 1);
+    let mut read = Vec::new();
+    for room in [0, 12, 16, 20, 24, 32, 64, 1024] {
+        for threads in [1, 4] {
+            let mut model = open(&Spec::lfm2moe()).unwrap();
+            model.reader.discard_resident();
+            model.retain_weights = false;
+            model.reader.partial.ceiling = room << 10;
+            assert!(model.streams_experts());
+            assert_eq!(run(&mut model, threads), want, "{room} KiB, {threads}");
+            assert!(model.reader.partial.bytes() <= room << 10);
+            read.push(model.reader.bytes);
+        }
+    }
+    println!("bytes read: {read:?}");
+    assert!(read.windows(2).all(|w| w[1] <= w[0]), "{read:?}");
+    assert!(read.last() < read.first(), "{read:?}");
+}
+
 /// Undoing part of a verify pass must leave the state of a request that never
 /// saw the dropped tokens, and the same saved prefix for the next one.
 #[test]

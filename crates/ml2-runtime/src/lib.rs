@@ -1159,7 +1159,14 @@ impl Session {
             };
             let token = pending.take();
             // Chunk layout does not change logits.
-            let end = ctx.chunk_end((offset + budget.batch.min(batch)).min(ids.len()));
+            // `batch` may be above the configured one; only a reduced budget
+            // shortens it.
+            let step = if budget.batch < cfg.batch {
+                budget.batch.min(batch)
+            } else {
+                batch
+            };
+            let end = ctx.chunk_end((offset + step).min(ids.len()));
             // Copy drafts from earlier text. The verify pass emits at most
             // drafts + 1 tokens, which must fit the limit and the context.
             let mut active_tree: Option<speculate::DraftTree> = None;

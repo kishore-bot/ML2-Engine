@@ -184,6 +184,7 @@ impl super::Model {
         let bias = self.tensor(layer.bias)?;
         let reader = &mut self.reader;
         let pool = &mut self.pool;
+        reader.partial.visit();
         mixture(&layer, &router, &bias, z, x, &mut |spans, input, outs| {
             reader.project_file(pool, spans, input, outs, |_, v| v)
         })

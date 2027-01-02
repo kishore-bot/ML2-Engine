@@ -4,6 +4,7 @@ All notable changes to ML2 Engine. Versions follow [semantic versioning](https:/
 
 ## Unreleased
 
+- LFM2-8B-A1B on devices where it does not fit in memory: the experts that the text uses most stay in memory and replace those it stopped using, up to the memory that is free. Before, the first ones read stayed, 1,024 matrices at most. Prompts are also read in larger batches there, so cancelling one can take longer. Text is unchanged, and there is nothing to set.
 - **Fixed:** a saved prompt prefix made with one `ML2_ATTN_HALF` or `ML2_ATTN_FP32` setting could be loaded with another, which changed scores slightly. Files saved by earlier versions are made again.
 - **Fixed:** with `ML2_KV_BITS` or `ML2_KV_TURBO` set, the memory estimate for Gemma 3 was too low. Gemma 3 always keeps its history in FP16.
 

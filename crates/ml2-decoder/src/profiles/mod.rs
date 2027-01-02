@@ -556,6 +556,13 @@ impl Model {
         !self.reader.resident.is_empty()
     }
 
+    /// Whether experts are read from the file, as far as they are not cached.
+    /// A larger prompt batch then reads each of them fewer times.
+    pub fn streams_experts(&self) -> bool {
+        !self.weights_resident()
+            && (self.plan.blocks.iter()).any(|b| matches!(b.ffn, Ffn::Experts(_)))
+    }
+
     /// Running hash of every scored vocabulary row in the latest generation.
     pub fn generation_logits_hash(&self) -> Option<u64> {
         self.reader
@@ -964,6 +971,7 @@ impl Model {
         }
         let grow = !self.weights_resident();
         self.reader.partial.pressure(available, grow);
+        self.reader.partial.pass();
         self.reader.panels.pressure(available);
         self.reader.sync_release();
         self.hot.pressure(available);
